@@ -54,6 +54,16 @@ table and the check commands; read it before you commit or open a PR.
    `### Removed`, `### Fixed`, `### Security`), newest first. No `[Unreleased]`
    section yet: create it above the newest release; never rename it to a
    version. English, and no private strategy logic, defaults or results.
+8. **A strategy document's latest report points at `final/`.** Every
+   `docs/concepts/<strategy>.md` — in this repository or in a mounted strategy
+   repository — links its latest report to the HTML dashboard kept in
+   `data/reports/YYYY-MM-DD-<topic>/final/`, created when it does not exist
+   yet. `final/` holds one page per strategy, the current book, so the
+   document's link never has to be chased through a session folder. While a
+   conversation is still choosing between builds — a changed default, another
+   option, a re-tune, a different candidate — copy the winning run's HTML into
+   `final/` again each time the choice moves, so the page there is always the
+   last decision, and keep the per-run pages beside their JSON under rule 5.
 
 ## Working approach
 
