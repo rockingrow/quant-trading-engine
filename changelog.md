@@ -145,6 +145,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A strategy document's latest report now links a `final/` dashboard.**
+  AUDIT.md rule 8 (digested in `AGENTS.md`) makes the latest-report line of
+  every `docs/concepts/<strategy>.md` point at the HTML dashboard kept in
+  `data/reports/YYYY-MM-DD-<topic>/final/`, created when it is missing, and
+  requires that page to be rewritten with the winning run whenever the chosen
+  build moves during a session — a re-tuned default, another option, a
+  different candidate. Per-run dashboards still sit beside their own JSON
+  (rules 5 and 6); `final/` is the copy that says which one became the book.
+
 - **The strategy runner is split into a coordinator and four collaborators.**
   `StrategyRunner` keeps the lifecycle, the ownership claim, the slots and the
   decision path; the signal outbox (`delivery.py`), restore, stale flush and

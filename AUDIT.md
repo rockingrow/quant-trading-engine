@@ -247,6 +247,35 @@ git diff --name-only dev | grep -qx 'changelog.md' \
 
 ---
 
+## 8. A strategy document's latest report points at `final/`
+
+A strategy's concept document — `docs/concepts/<strategy>.md` here, or the same
+file in a mounted strategy repository — is read months later, by someone asking
+"what does this book do now?". Its latest-report line must therefore resolve to
+one page that is still the current answer, not to whichever session folder
+happened to be newest when the line was written.
+
+- The link points at the HTML dashboard under
+  `data/reports/YYYY-MM-DD-<topic>/final/`. Create `final/` when it is not
+  there yet; it is a plain subfolder of the session folder from rule 5.
+- `final/` holds one page per strategy — the build that was decided on. Name it
+  after the strategy, not after the run.
+- **Keep it current while the conversation is still choosing.** Every time the
+  build moves — a re-tuned default, another option switched on, a different
+  candidate picked — copy that run's HTML into `final/` again, overwriting the
+  previous page. The file there is always the last decision.
+- The per-run dashboards stay beside their own JSON (rules 5 and 6). `final/`
+  is a copy of the winner, never a replacement for them.
+- A document whose latest-report line points straight at a run file, or at a
+  `final/` page from an earlier choice, is a wrong document.
+
+**Why:** a session produces many dashboards and only one of them ends up being
+the book. Without a fixed place for the winner, the document either links a run
+that was later rejected or links nothing, and the next person re-runs the whole
+study to find out which page mattered.
+
+---
+
 ## Before you call the work done
 
 - [ ] `make check` passes (Ruff + pytest)
@@ -263,3 +292,5 @@ git diff --name-only dev | grep -qx 'changelog.md' \
       footer (rule 4)
 - [ ] `changelog.md` has an entry under `## [Unreleased]`, created if it was
       missing, before the PR is opened (rule 7)
+- [ ] Each strategy document's latest report links the HTML dashboard in the
+      session's `final/`, refreshed whenever the chosen build changed (rule 8)
