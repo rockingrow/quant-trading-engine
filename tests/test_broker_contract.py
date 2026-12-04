@@ -88,6 +88,10 @@ def test_uxid_shape_matches_the_brokers_validator():
     assert len(uxid) == 16
     assert uxid.isupper()
     assert is_valid_uxid(uxid)
+    # Hex, not merely alphanumeric. The broker's `uxid_helper` matches
+    # `[0-9A-F]{16}`, so a wider set here is drift that only shows up as a
+    # terminated envelope on the broker's side.
+    assert set(uxid) <= set("0123456789ABCDEF")
 
 
 def test_lowercase_uxid_is_normalised_not_rejected():
@@ -96,7 +100,20 @@ def test_lowercase_uxid_is_normalised_not_rejected():
     assert normalised.signal_uxid == "9F2C4B7E18A3D605"
 
 
-@pytest.mark.parametrize("bad", ["short", "9f2c-4b7e-18a3-d605", "9F2C4B7E18A3D6055"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "short",
+        "9f2c-4b7e-18a3-d605",
+        "9F2C4B7E18A3D6055",
+        # Sixteen uppercase characters, and every one of them legal in the old
+        # `[0-9A-Z]` pattern — which is exactly how a strategy minting its own
+        # id got a payload past this validator and onto JetStream, where the
+        # broker terminated it without telling anyone.
+        "QTEGOLD000000001",
+        "GGGGGGGGGGGGGGGG",
+    ],
+)
 def test_malformed_uxid_fails_here_rather_than_as_a_422(bad):
     with pytest.raises(ValueError):
         BrokerSignal(**{**_entry().model_dump(), "signal_uxid": bad})

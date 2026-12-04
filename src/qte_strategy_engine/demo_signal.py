@@ -61,7 +61,12 @@ from qte_shared.strategies.strategy_base import (
     candles_to_frame,
 )
 from qte_shared.strategies.strategy_settings import resolve_warmup
-from qte_shared.timeframes import floor_to_bucket, normalize_timeframe, timeframe_seconds
+from qte_shared.timeframes import (
+    bucket_close,
+    floor_to_bucket,
+    normalize_timeframe,
+    timeframe_seconds,
+)
 
 log = get_logger(__name__)
 
@@ -457,13 +462,17 @@ def _payload(pair: DemoPair, intent: SignalIntent, candle: Candle) -> BrokerSign
     ``commit=False`` for the same reason the runner uses it: the cycle must not
     be remembered by anything, and here nothing is going to deliver a close for
     it either.
+
+    Stamped with the bar's close, as both drivers stamp it, so a drill's
+    envelope reads like the real thing instead of claiming a time one whole
+    timeframe before it was sent.
     """
     if intent.price is None:
         intent.price = candle.close
     return pair.factory.build(
         intent,
         symbol=pair.symbol,
-        moment=candle.open_time,
+        moment=bucket_close(candle.open_time, pair.timeframe),
         commit=False,
     )
 

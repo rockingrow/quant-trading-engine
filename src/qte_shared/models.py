@@ -25,11 +25,20 @@ from qte_shared.state_scope import MarketDataOrigin
 
 # ── Correlation ids ───────────────────────────────────────────────────────
 
-#: The broker accepts exactly 16 uppercase alphanumeric characters and 422s on
+#: The broker accepts exactly 16 uppercase **hex** characters and 422s on
 #: anything else, so QTE mints ids in that shape rather than discovering the
 #: constraint at delivery time.
+#:
+#: Hex, not alphanumeric: the id is a slice of a UUID4's hex, so a letter past
+#: ``F`` never occurs in one QTE mints. This pattern used to accept ``[0-9A-Z]``,
+#: which is wider than ``algo-trading-broker``'s own ``uxid_helper`` — a strategy
+#: that minted its own id with a letter G–Z passed validation here, was published
+#: to JetStream, and was then terminated by the broker's ``SignalWorker`` as an
+#: invalid payload. On the NATS transport that is silent: the stream acks the
+#: publish, so the outbox records ``sent`` and the cycle is opened against a
+#: trade no worker ever received. Keep the two character sets identical.
 UXID_LENGTH = 16
-UXID_PATTERN = re.compile(rf"^[0-9A-Z]{{{UXID_LENGTH}}}$")
+UXID_PATTERN = re.compile(rf"^[0-9A-F]{{{UXID_LENGTH}}}$")
 
 
 def new_uxid() -> str:
@@ -222,8 +231,8 @@ class BrokerSignal(BaseModel):
         normalised = text.upper()
         if not is_valid_uxid(normalised):
             raise ValueError(
-                f"signal_uxid must be exactly {UXID_LENGTH} uppercase alphanumeric "
-                f"characters, got {value!r}"
+                f"signal_uxid must be exactly {UXID_LENGTH} hex characters, "
+                f"got {value!r}"
             )
         return normalised
 

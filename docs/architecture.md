@@ -319,8 +319,12 @@ an unconfirmed close keeps the row it would do so again at every start. That
 one is reported and left for an operator.
 
 When the age flush *is* enabled, it closes with `R_SL`, named by the cycle's
-`signal_uxid`, because `FLAT` means "close everything on this strategy" and
-that path is closing exactly one cycle of a strategy still running. It also
+`signal_uxid`, rather than with `FLAT`: the flush ends one cycle of a strategy
+that keeps running, and `R_SL` says that on its face, where `FLAT` reads as the
+end of the strategy's day — the weekend sweep and the start-up orphan close use
+it for exactly that. Both are scoped the same way at the worker, by the
+`signal_uxid` they carry, so the choice is about what the action means and not
+about how much it closes. It also
 skips a pair whose delivery the outbox has not reconciled, since flushing over
 an ambiguous send would manufacture a second command against one cycle. And it
 decides from the slots rather than the table, deliberately: what a pair

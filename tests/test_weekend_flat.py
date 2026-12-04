@@ -47,6 +47,7 @@ from qte_shared.strategies.strategy_settings import (
     parse_settings_table,
     resolve_weekend_flat,
 )
+from qte_shared.timeframes import bucket_close
 from qte_strategy_engine.runner import StrategyRunner, StrategySlot
 
 UTC_ZONE = ZoneInfo("UTC")
@@ -814,7 +815,9 @@ def test_the_replay_closes_the_position_on_the_cut_off_bar():
     flats = [signal for signal in result.signals if signal.position.action is SignalAction.FLAT]
 
     assert flats, "the weekend window closed nothing"
-    assert flats[0].timestamp == moment_at("2026-09-18 17:00")
+    # Decided on the bar that opens at 17:00 — the first one the window covers —
+    # and stamped at that bar's close, which is what a payload carries.
+    assert flats[0].timestamp == bucket_close(moment_at("2026-09-18 17:00"), "H1")
     assert all(signal.position.action is SignalAction.FLAT for signal in flats)
 
 
@@ -850,11 +853,13 @@ def test_the_two_drivers_flatten_on_the_same_bar():
     policy = gold_policy()
 
     # The runner's rule, stated independently: the first bar the window covers.
+    # The gate is calibrated on bar open times, which is what the index holds;
+    # the signal is stamped at that bar's close.
     bars = bars_across_a_weekend().index
     first_covered = next(
         moment.to_pydatetime() for moment in bars if policy.covers(moment, UTC_ZONE)
     )
-    assert first_flat == first_covered
+    assert first_flat == bucket_close(first_covered, "H1")
 
 
 async def test_both_drivers_flatten_before_a_shortened_friday_session_ends():
@@ -883,21 +888,37 @@ async def test_both_drivers_flatten_before_a_shortened_friday_session_ends():
     for timestamp in timestamps:
         await feed_one_bar(runner, strategy_slot, timestamp)
 
+    # Each decision is stamped at the close of the bar it was made on, in both
+    # drivers — that identity is the parity this test exists for.
     expected = [
-        (timestamps[0], SignalAction.LONG),
-        (timestamps[1], SignalAction.FLAT),
-        (timestamps[4], SignalAction.LONG),
+        (bucket_close(timestamps[0], "M15"), SignalAction.LONG),
+        (bucket_close(timestamps[1], "M15"), SignalAction.FLAT),
+        (bucket_close(timestamps[4], "M15"), SignalAction.LONG),
     ]
     assert [(signal.timestamp, signal.position.action) for signal in result.signals] == expected
     assert [
         (signal.timestamp, signal.position.action) for signal in emitted_signals(runner)
     ] == expected
+    # The fill still belongs to the bar that opened at that time: the payload
+    # moved to the bar close, this replay's own accounting did not.
     assert result.positions[0].closed_at == timestamps[1]
-    assert all(
-        not policy.covers(signal.timestamp, UTC_ZONE)
-        for signal in result.signals
-        if signal.position.action.is_entry
-    )
+
+    # Checked against the decision, not the stamp. The gate judges the bar's
+    # open — the instant the strategy was handed — while the payload carries the
+    # bar's close, so a bar opening just before the window decides outside it
+    # and is stamped on the window's very edge. Which entries are allowed is
+    # unchanged; only the instant recorded on them moved.
+    #
+    # The bars are named from the fixture rather than recovered by subtracting a
+    # timeframe from the payload: deriving them back out of the stamp would
+    # assume the very mapping under test, and would keep passing if a driver
+    # regressed to stamping the open (every moment would simply shift one bar
+    # earlier and still fall outside this window).
+    entry_bars = [timestamps[0], timestamps[4]]
+    assert [signal.timestamp for signal in result.signals if signal.position.action.is_entry] == [
+        bucket_close(bar_open, "M15") for bar_open in entry_bars
+    ]
+    assert all(not policy.covers(bar_open, UTC_ZONE) for bar_open in entry_bars)
 
 
 @pytest.fixture(autouse=True)
