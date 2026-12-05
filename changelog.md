@@ -9,6 +9,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A cycle id with a letter past `F` no longer loses the trade in silence.**
+  `signal_uxid` was validated against `[0-9A-Z]{16}`, wider than the
+  `[0-9A-F]{16}` the broker accepts. Ids QTE mints itself are a slice of a UUID4
+  and were never affected, but a strategy minting its own could produce one the
+  broker refuses — and on the NATS transport that refusal is invisible here:
+  JetStream acks the publish, so the outbox records `sent` and the cycle is
+  opened, while the broker terminates the envelope as an invalid payload and no
+  worker ever receives the trade. Every close of that cycle then goes the same
+  way. The pattern is now hex, the error message says so, and
+  `tests/test_broker_contract.py` pins the character set against the broker's
+  own validator. A strategy that mints a non-hex id now has its intent dropped
+  with a logged reason instead.
+- **A signal carries the close of the bar it was decided on, not its open.**
+  A bar is keyed by its open time, so every bar-driven signal went out already
+  one whole timeframe old. The broker replays recent signals to a worker that
+  reconnects and the worker drops anything older than its retry window — 60
+  seconds by default — measured on this field, so a missed M15 signal (900
+  seconds old at birth) could never be caught up: the one safety net under the
+  broker's at-most-once fan-out to workers never fired. Both drivers now stamp
+  the bar's close, so a backtest still predicts the payload the broker receives,
+  and the `make demo-signal` drill stamps it too. `StrategyContext.now` is
+  deliberately unchanged — it stays the bar's open time, which is what the frame
+  is indexed on and what the weekend-flat gate is calibrated against in both
+  drivers, so no strategy changes behaviour and no backtest result moves. The
+  tick path already carried the tick's own time and is untouched.
+  Two consequences worth knowing. A stored position's `opened_at`/`updated_at`
+  are seeded from this field, so the stale-position flush
+  (`QTE_RUNNER__STALE_POSITION_MAX_AGE`) now ages an entry from one bar later.
+  And because the broker keys its de-duplication on a digest of the whole
+  payload, an ambiguous outbox row staged before this change and resent after it
+  is a new alert to the broker — reconcile anything left unsettled before
+  deploying.
+- **`FLAT` is documented as what the worker actually does with it.** The broker
+  contract and the architecture notes both described it as "close everything on
+  this strategy". The worker scopes it to the `(strategy, symbol)` the payload
+  names and, where it tracks positions per cycle, to the single ticket the
+  payload's `signal_uxid` resolves to — the same scope as `TP2` or `SL`, not a
+  wider one. The contract also now names the deployment precondition for
+  stacking cycles on one pair: the worker only makes `signal_uxid` part of its
+  position key with `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` on, which is off by
+  default, so the ids QTE sends are necessary but not sufficient. And it records
+  that `StrategyContext.now` stays the bar's open time while the payload's
+  `timestamp` is its close, which is deliberate rather than an inconsistency.
 - **Only one ingestion may own a Redis namespace.** Two `data-ingestion`
   processes on one namespace did not split the work, they lost it: they drain
   one candle outbox whose lock is process-local, and they bind one durable MT5

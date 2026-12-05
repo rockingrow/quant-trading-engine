@@ -55,7 +55,7 @@ from qte_shared.strategies.strategy_settings import (
     gate_entries,
     resolve_warmup,
 )
-from qte_shared.timeframes import TIMEFRAME_SECONDS, timeframe_seconds
+from qte_shared.timeframes import TIMEFRAME_SECONDS, bucket_close, timeframe_seconds
 
 log = get_logger(__name__)
 
@@ -394,7 +394,17 @@ class BacktestEngine:
             intent.price = close
 
         try:
-            signal = self.factory.build(intent, symbol=self.symbol, moment=bar_time)
+            # The bar's close, not its open, and for the same reason the runner
+            # stamps it there: that is when the decision was made. Keeping the
+            # two drivers on one instant is what lets a replayed payload stand
+            # in for the one the broker receives.
+            #
+            # The fills below stay on `bar_time`. They are this replay's own
+            # accounting — what the report and the metrics read — and the bar
+            # they belong to is the one that opened at that time.
+            signal = self.factory.build(
+                intent, symbol=self.symbol, moment=bucket_close(bar_time, self.timeframe)
+            )
         except ValueError as exc:
             if intent.action.is_entry:
                 self._rejected += 1

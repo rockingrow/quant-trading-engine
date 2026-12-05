@@ -111,6 +111,7 @@ from qte_shared.strategies.strategy_settings import (
 )
 from qte_shared.timeframes import (
     CLOCK_TOLERANCE,
+    bucket_close,
     normalize_timeframe,
 )
 from qte_strategy_engine.broker_sink import BrokerSink
@@ -724,6 +725,20 @@ class StrategyRunner:
             )
             return
 
+        # When the decision was made, and so what the payload carries. A bar is
+        # keyed by the time it *opened*, so stamping that put a signal on the
+        # wire already one whole timeframe old — and the broker's replay to a
+        # reconnecting worker drops anything older than its retry window (60s
+        # by default), which meant a missed M15 signal could never be caught
+        # up. The tick path already stamps the tick's own time; this is the
+        # bar path catching up with it.
+        #
+        # `context.now` deliberately stays the bar's open time: the frame is
+        # indexed on open times and the weekend gate below is calibrated
+        # against them in both drivers, so moving it would shift every
+        # strategy's calendar and change backtest results.
+        decided_at = bucket_close(candle.open_time, slot.timeframe)
+
         # The market this pair trades shuts before the next bar the strategy
         # could manage a position on, so its entries are dropped here rather
         # than in the strategy: the gate belongs to the calendar, and without
@@ -743,12 +758,12 @@ class StrategyRunner:
                 self._market_zone.key,
             )
         for intent in entry_gate.allowed:
-            await self.emit(slot, intent, candle.close, context.now)
+            await self.emit(slot, intent, candle.close, decided_at)
 
         if entry_gate.market_is_shut:
             # After the strategy's own exits, not before them: a bar that hit
             # the stop stopped out, and the flat is what is left over.
-            await self._flatten_for_the_weekend(slot, candle.close, context.now)
+            await self._flatten_for_the_weekend(slot, candle.close, decided_at)
 
     async def _bar_is_gated(self, slot: StrategySlot) -> bool:
         """Whether this pair is paused, re-read from Redis for this bar.

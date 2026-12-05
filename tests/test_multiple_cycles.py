@@ -101,7 +101,10 @@ def test_a_pair_that_says_nothing_stacks_a_second_entry():
 
 def test_a_pair_keeps_stacking_past_any_former_limit():
     factory = factory_for()
-    uxids = tuple(f"{letter}000000000000001" for letter in "ABCDEFG")
+    # Seven distinct ids, varied in the last digit rather than the first
+    # character: a cycle id is 16 uppercase hex characters, so "ABCDEFG" ran
+    # one letter past the alphabet the broker accepts.
+    uxids = tuple(f"A00000000000000{index}" for index in range(7))
     for uxid in uxids:
         factory.build(entry(uxid), symbol=SYMBOL, moment=MOMENT)
     assert factory.open_cycles(SYMBOL) == uxids
@@ -260,11 +263,11 @@ class ScriptedCycles(StrategyBase):
                 price=price,
                 sl=price - 50,
                 tp2=price + 50,
-                signal_uxid=f"CYCLE{self.bar_number:011d}",
+                signal_uxid=f"DECAF{self.bar_number:011d}",
             )
         if self.bar_number == 4:
             return SignalIntent(
-                action=SignalAction.TP2, price=price, signal_uxid="CYCLE00000000001"
+                action=SignalAction.TP2, price=price, signal_uxid="DECAF00000000001"
             )
         return None
 
@@ -307,7 +310,7 @@ class ClosesWithoutNaming(StrategyBase):
                 price=price,
                 sl=price - 50,
                 tp2=price + 50,
-                signal_uxid=f"CYCLE{self.bar_number:011d}",
+                signal_uxid=f"DECAF{self.bar_number:011d}",
             )
         return SignalIntent(action=SignalAction.TP2, price=price)
 
@@ -335,23 +338,23 @@ def test_a_refused_close_is_counted_apart_from_the_refused_entries():
 def test_the_replay_holds_every_cycle_the_strategy_opens_and_closes_them_by_name():
     result, strategy = replay({}, [2000.0] * 8)
     assert result.rejected == 0, "nothing is refused for being a further position"
-    assert strategy.seen[1] == ("CYCLE00000000000",)
+    assert strategy.seen[1] == ("DECAF00000000000",)
     assert strategy.seen[4] == (
-        "CYCLE00000000000",
-        "CYCLE00000000001",
-        "CYCLE00000000002",
-        "CYCLE00000000003",
+        "DECAF00000000000",
+        "DECAF00000000001",
+        "DECAF00000000002",
+        "DECAF00000000003",
     ), "all four entries stacked"
     assert strategy.seen[5] == (
-        "CYCLE00000000000",
-        "CYCLE00000000002",
-        "CYCLE00000000003",
+        "DECAF00000000000",
+        "DECAF00000000002",
+        "DECAF00000000003",
     ), "only the named cycle closed"
     assert [position.signal_uxid for position in result.positions] == [
-        "CYCLE00000000000",
-        "CYCLE00000000001",
-        "CYCLE00000000002",
-        "CYCLE00000000003",
+        "DECAF00000000000",
+        "DECAF00000000001",
+        "DECAF00000000002",
+        "DECAF00000000003",
     ]
     closed_by_strategy = result.positions[1]
     assert closed_by_strategy.exit_reason == "TP2"
@@ -366,11 +369,11 @@ def test_each_cycle_is_closed_by_its_own_bracket_or_by_name():
     closes = [2000.0, 2040.0, 2080.0, 2080.0, 2080.0, 2025.0, 2025.0]
     result, strategy = replay({}, closes)
     by_id = {position.signal_uxid: position for position in result.positions}
-    assert by_id["CYCLE00000000000"].exit_reason == "TP2"
+    assert by_id["DECAF00000000000"].exit_reason == "TP2"
     # Its target, 2090, is never reached: this TP2 is the strategy's, by name.
-    assert by_id["CYCLE00000000001"].exit_reason == "TP2"
-    assert by_id["CYCLE00000000002"].exit_reason == "SL"
-    assert by_id["CYCLE00000000003"].exit_reason == "SL"
+    assert by_id["DECAF00000000001"].exit_reason == "TP2"
+    assert by_id["DECAF00000000002"].exit_reason == "SL"
+    assert by_id["DECAF00000000003"].exit_reason == "SL"
     assert result.rejected == 0
 
 
@@ -393,9 +396,9 @@ def test_the_weekend_flat_closes_every_cycle_by_name():
     result = engine.run(bars([2000.0] * 8, start=friday_evening))
     flats = [signal for signal in result.signals if signal.position.action is SignalAction.FLAT]
     assert sorted(signal.signal_uxid for signal in flats) == [
-        "CYCLE00000000000",
-        "CYCLE00000000001",
-        "CYCLE00000000002",
+        "DECAF00000000000",
+        "DECAF00000000001",
+        "DECAF00000000002",
     ]
     assert all(not position.is_open for position in result.positions)
 
