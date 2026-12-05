@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `nats` up first and waits for them. It still never blocks on a dependency
   it could not reach, and still reports nothing it could not verify.
 
+## [1.0.0] - 2026-12-06
+
 ### Added
 
 - **A position chart under each cycle's Telegram message.** At the entry the

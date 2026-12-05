@@ -149,6 +149,13 @@ def makefile_list(variable):
     raise AssertionError(f"Makefile does not define {variable}")
 
 
+def grace_period_seconds(grace_period):
+    """A compose ``stop_grace_period`` as whole seconds."""
+    duration = re.fullmatch(r"(?:(\d+)m)?(?:(\d+)s)?", grace_period)
+    assert duration is not None, grace_period
+    return int(duration[1] or 0) * 60 + int(duration[2] or 0)
+
+
 @pytest.mark.parametrize("service_name", OWNERSHIP_CLAIMING_SERVICES)
 @pytest.mark.parametrize("overlay", [None, "docker-compose.prod.yml"])
 def test_claim_holders_outlive_dockers_default_kill_timeout(render_compose, overlay, service_name):
@@ -158,9 +165,7 @@ def test_claim_holders_outlive_dockers_default_kill_timeout(render_compose, over
     # claim is stranded and the next container is refused.
     document = render_compose({"QTE_ENV": "dev"}, overlay=overlay)
     grace_period = document["services"][service_name]["stop_grace_period"]
-    duration = re.fullmatch(r"(?:(\d+)m)?(?:(\d+)s)?", grace_period)
-    assert duration is not None, grace_period
-    assert int(duration[1] or 0) * 60 + int(duration[2] or 0) >= 60
+    assert grace_period_seconds(grace_period) >= 60
 
 
 def test_the_makefile_pre_stops_exactly_the_services_that_hold_a_claim(render_compose):
@@ -177,7 +182,13 @@ def test_the_makefile_pre_stops_exactly_the_services_that_hold_a_claim(render_co
     }
     assert with_grace_period == set(OWNERSHIP_CLAIMING_SERVICES)
     assert set(makefile_list("OWNER_CLAIM_SERVICES")) == with_grace_period
-    assert makefile_list("OWNER_STOP_TIMEOUT") == ("60",)
+    # At least the longest grace period it stands in for, not one exact value:
+    # `docker stop --timeout` shorter than the period the compose file promises
+    # kills the release the period was widened to allow.
+    stop_timeout = int(makefile_list("OWNER_STOP_TIMEOUT")[0])
+    for service_name in with_grace_period:
+        periods = document["services"][service_name]["stop_grace_period"]
+        assert stop_timeout >= grace_period_seconds(periods), service_name
 
 
 def test_the_ownership_pre_flight_starts_what_it_reads_the_claim_through():
