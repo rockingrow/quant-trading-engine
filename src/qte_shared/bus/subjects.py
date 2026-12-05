@@ -12,6 +12,8 @@ Two namespaces meet here and they belong to different owners:
   that reaches no worker. Same envelope, different namespace: the broker
   notifies Telegram and stops there. See
   :mod:`qte_strategy_engine.demo_signal`.
+* ``CHARTS.<strategy>`` — the broker's as well: a position chart image it
+  replies under its own broadcast message. Core NATS, never a worker's.
 """
 
 from __future__ import annotations
@@ -83,6 +85,16 @@ class Subjects:
         misspelled at either end.
         """
         return f"{prefix or settings.broker.demo_subject_prefix}.{strategy}"
+
+    @staticmethod
+    def broker_chart(strategy: str, prefix: str | None = None) -> str:
+        """``CHARTS.<strategy>`` — a position chart for the broker's broadcast.
+
+        Core NATS and its own first token, so it is in no JetStream stream and
+        reaches no worker: the broker stores the image and replies it under the
+        cycle's Telegram message. See :mod:`qte_strategy_engine.chart_notify`.
+        """
+        return f"{prefix or settings.broker.chart_subject_prefix}.{strategy}"
 
 
 subjects = Subjects()

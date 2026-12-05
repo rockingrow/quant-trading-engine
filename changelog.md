@@ -5,6 +5,156 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-06
+
+### Added
+
+- **A position chart under each cycle's Telegram message.** At the entry the
+  runner draws the bars leading up to it (M5 one day, M15 three days, H1 one
+  week, H4 two weeks, D1 one month, or what Redis holds) with the entry, stop
+  and targets as dashed levels and a price column carrying every level and the
+  window's extremes; at the close (`TP2`, `SL`, `R_SL`, `FLAT`) it redraws the
+  trade with a dashed entry-to-exit path, green for a target and red for a
+  stop, and replaces the entry picture in place (`editMessageMedia`). An entry
+  that has left Redis starts the path from the chart's corner. The image is
+  replied in QTE's own chats, published to the broker on core NATS
+  `CHARTS.<strategy>` (accepted cycles only), which attaches it to its public
+  and private broadcast message as a photo, and written to `data/chart_png/`. Drawing runs on its own worker and
+  in a thread, never on the signal path, and a picture ready before its
+  message waits and retries. New `charts` extra (mplfinance, installed in the
+  strategy-runner image), `QTE_CHART__*` settings, and `make demo-chart`, which
+  fakes a position over synthetic bars and sends both charts everywhere.
+
+### Fixed
+
+- **A cycle id with a letter past `F` no longer loses the trade in silence.**
+  `signal_uxid` was validated against `[0-9A-Z]{16}`, wider than the
+  `[0-9A-F]{16}` the broker accepts. Ids QTE mints itself are a slice of a UUID4
+  and were never affected, but a strategy minting its own could produce one the
+  broker refuses — and on the NATS transport that refusal is invisible here:
+  JetStream acks the publish, so the outbox records `sent` and the cycle is
+  opened, while the broker terminates the envelope as an invalid payload and no
+  worker ever receives the trade. Every close of that cycle then goes the same
+  way. The pattern is now hex, the error message says so, and
+  `tests/test_broker_contract.py` pins the character set against the broker's
+  own validator. A strategy that mints a non-hex id now has its intent dropped
+  with a logged reason instead.
+- **A signal carries the close of the bar it was decided on, not its open.**
+  A bar is keyed by its open time, so every bar-driven signal went out already
+  one whole timeframe old. The broker replays recent signals to a worker that
+  reconnects and the worker drops anything older than its retry window — 60
+  seconds by default — measured on this field, so a missed M15 signal (900
+  seconds old at birth) could never be caught up: the one safety net under the
+  broker's at-most-once fan-out to workers never fired. Both drivers now stamp
+  the bar's close, so a backtest still predicts the payload the broker receives,
+  and the `make demo-signal` drill stamps it too. `StrategyContext.now` is
+  deliberately unchanged — it stays the bar's open time, which is what the frame
+  is indexed on and what the weekend-flat gate is calibrated against in both
+  drivers, so no strategy changes behaviour and no backtest result moves. The
+  tick path already carried the tick's own time and is untouched.
+  Two consequences worth knowing. A stored position's `opened_at`/`updated_at`
+  are seeded from this field, so the stale-position flush
+  (`QTE_RUNNER__STALE_POSITION_MAX_AGE`) now ages an entry from one bar later.
+  And because the broker keys its de-duplication on a digest of the whole
+  payload, an ambiguous outbox row staged before this change and resent after it
+  is a new alert to the broker — reconcile anything left unsettled before
+  deploying.
+- **`FLAT` is documented as what the worker actually does with it.** The broker
+  contract and the architecture notes both described it as "close everything on
+  this strategy". The worker scopes it to the `(strategy, symbol)` the payload
+  names and, where it tracks positions per cycle, to the single ticket the
+  payload's `signal_uxid` resolves to — the same scope as `TP2` or `SL`, not a
+  wider one. The contract also now names the deployment precondition for
+  stacking cycles on one pair: the worker only makes `signal_uxid` part of its
+  position key with `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL` on, which is off by
+  default, so the ids QTE sends are necessary but not sufficient. And it records
+  that `StrategyContext.now` stays the bar's open time while the payload's
+  `timestamp` is its close, which is deliberate rather than an inconsistency.
+- **Only one ingestion may own a Redis namespace.** Two `data-ingestion`
+  processes on one namespace did not split the work, they lost it: they drain
+  one candle outbox whose lock is process-local, and they bind one durable MT5
+  consumer that hands each of them a different half of the bars. Ingestion now
+  takes a non-expiring `data-ingestion:owner` claim before it touches any
+  candle state, on the same terms as the runner's — a refusal otherwise, the
+  same automatic reclaim for a restart of the same container
+  (`QTE_INGESTION__RECLAIM_OWN_CLAIM`, `QTE_INGESTION__INSTANCE_FILE`), and the
+  same `ownership_refused` / `ownership_reclaimed` / `ownership_retained`
+  events. Redis closes last on shutdown, after the bus, so the claim is
+  released only once nothing of ours can still publish.
+- **The candle outbox acknowledges what it published, not a count.** The drain
+  removed its batch with a positional `LTRIM`, which was safe only under its
+  own process-local lock; a second writer made both drains trim the same
+  length, so the second deleted the batch behind the first — closes the staging
+  watermark can never admit again. The acknowledgement now compares the outbox
+  head against the bytes that went out and removes nothing on a mismatch,
+  logging `The candle outbox head changed under this drain` at `ERROR`. The
+  batch is published again instead, which the runner drops by candle open time.
+- **A Telegram cycle's message id is stored as soon as the message is sent.**
+  Every id was written once at the end of the delivery, and the write was
+  allowed to fail silently, so one Postgres hiccup after a successful send lost
+  the id — and the next action on that cycle sent a second message instead of
+  editing the first. A failed write is now reported at `ERROR`, naming the
+  duplicate it will cause.
+- **The history cache is written atomically.** `to_parquet` wrote straight onto
+  the cached file, so a process killed mid-write left a truncated one — and
+  because a merge reads that file back and an unreadable one reads as empty,
+  the next fetch silently replaced the whole cached range instead of extending
+  it. The write now goes to a staging file and is moved onto the target, and a
+  cache that cannot be read is reported before it is rebuilt.
+- **The decided-bar watermark cannot move backwards.** It was a plain `SET`,
+  monotonic only because its four callers happen to feed bars oldest first. A
+  mark nudged backwards would reopen a window the runner has already decided
+  on, so the stored value is compared first. A mark dated after now is the
+  exception and is always replaced: a synthetic feed running ahead of the clock
+  leaves one behind, nothing deletes this key, and treating the poisoned value
+  as merely "newer" would make it permanent. An unreadable mark is replaced
+  with a warning.
+- **Quarantining an undeliverable candle is one atomic step.** The move to
+  `outbox:candles:dead` and the trim that caps it were two commands, so a crash
+  in between left the list over its limit until the next quarantine.
+
+### Changed
+
+- **`qte-control owner` takes a `--service`.** It read and cleared the runner's
+  claim only, so the pre-deploy `owner check` — which exists so that a refused
+  start does not surface as a crash loop long after the build — could not see
+  ingestion's new claim, and the only documented remedy for one was a raw
+  `redis-cli DEL`. `status` and `check` now cover every claim by default,
+  `clear` takes one service at a time (`make owner-clear SERVICE=ingestion`),
+  and clearing ingestion's records an `ingestion_owner_cleared` event.
+- **`container_instance_token` moved to `qte_shared.instance`.** Both the
+  runner and ingestion claim a namespace with it now, and a service may not
+  import a sibling.
+
+- **Backtest drawdown, streaks and the equity curve follow the order trades
+  closed.** They walked the trades in the order they were opened, so with
+  several cycles open at once a later entry that closed first was booked last:
+  the max drawdown, the longest losing run and the dashboard's curve and
+  streaks could all come out wrong, and `period_end` (which also scales the
+  Sharpe ratio) was the close of the last trade *opened* rather than the last
+  one closed. They now step in exit order, ties kept in entry order; each curve
+  point keeps its trade's number from the table, and `period_start` is the
+  earliest entry. A trade whose `closed_at` is still null because it holds
+  size is dated by its newest filled leg rather than by its entry, so the
+  dashboard and the stored metrics cannot order the same run differently; the
+  P&L-by-period buckets and the CAGR span read that same instant. Reports of
+  strategies that stack cycles are worth regenerating.
+  `docs/backtest-report.md` now states that `metrics.equity_curve` steps in
+  close order while `trades` is listed in entry order, so the two are not to
+  be zipped.
+
+### Security
+
+- **Two vulnerable transitive dependencies are upgraded in `uv.lock`.**
+  `certifi` 2026.7.22 → 2026.11.20 (GHSA-6q48-6c7w-9gw2, critical): the older
+  bundle trusts emSign root CAs whose intermediate CA keys were compromised, and
+  it is the trust store of the HTTP client that reaches Tiingo, the Telegram Bot
+  API and the broker's HTTP transport. `Mako` 1.4.1 → 1.4.3
+  (GHSA-5639-2j2p-m4mx, CVE-2026-102991, medium): a path traversal through a
+  drive-letter URI on Windows in `TemplateLookup`; it arrives with Alembic and
+  nothing here imports it. No constraint in `pyproject.toml` changes, and the
+  images pick both up on their next build.
+
 ## [0.1.2] - 2026-11-08
 
 ### Fixed
@@ -55,6 +205,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than raised.
 
 ### Changed
+
+- **A strategy document's latest report now links a `final/` dashboard.**
+  AUDIT.md rule 8 (digested in `AGENTS.md`) makes the latest-report line of
+  every `docs/concepts/<strategy>.md` point at the HTML dashboard kept in
+  `data/reports/YYYY-MM-DD-<topic>/final/`, created when it is missing, and
+  requires that page to be rewritten with the winning run whenever the chosen
+  build moves during a session — a re-tuned default, another option, a
+  different candidate. Per-run dashboards still sit beside their own JSON
+  (rules 5 and 6); `final/` is the copy that says which one became the book.
 
 - **The strategy runner is split into a coordinator and four collaborators.**
   `StrategyRunner` keeps the lifecycle, the ownership claim, the slots and the
@@ -925,5 +1084,6 @@ interfaces may still move.
   token is only enforced on the HTTP path, which is the one to use across any
   boundary you do not control.
 
+[1.0.0]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v1.0.0
 [0.1.1]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v0.1.1
 [0.0.1]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v0.0.1

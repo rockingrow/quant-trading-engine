@@ -117,8 +117,15 @@ Closes are expressed in the size QTE holds, not the size the strategy thinks it
 holds: the ratio between the two is remembered on the cycle, every close the
 strategy emits is multiplied by it, and the result is clamped to what remains.
 A close naming no size gets one — `TP1` takes `tp1_percent` of the **entry**
-quantity, everything else takes the remainder. `FLAT` is the exception: it means
-"close everything on this strategy" and carries no size by contract.
+quantity, everything else takes the remainder. `FLAT` is the exception: it
+closes the whole remaining size and carries none by contract.
+
+`FLAT` is not wider than the other closes, despite the name. The worker scopes
+it to the `(strategy, symbol)` the payload names, and — when it tracks positions
+per cycle (see [below](#the-trade-cycle)) — to the one ticket that payload's
+`signal_uxid` resolves to, leaving the strategy's other cycles on that symbol
+running. A `FLAT` whose `signal_uxid` matches no tracked position closes nothing
+rather than falling back to a symbol-wide close.
 
 `qte-backtest run` uses the same sizer, so a backtested trade is the size the
 runner would have sent.
@@ -132,10 +139,40 @@ runner would have sent.
 | Used for | de-duplication at the worker | correlating a close with its entry |
 
 QTE only ever sets `signal_uxid`. An entry mints it; every TP/SL/FLAT that
-follows reuses it. It is exactly 16 uppercase alphanumeric characters — the
-broker 422s anything else, so `qte_shared.models` validates the shape locally
-before a trade decision depends on it. (The broker's own examples are lowercase;
-QTE normalises rather than rejecting, so either spelling round-trips.)
+follows reuses it. It is exactly 16 uppercase **hex** characters, `[0-9A-F]` —
+the broker's `uxid_helper` 422s anything else, so `qte_shared.models` validates
+the shape locally before a trade decision depends on it. (The broker's own
+examples are lowercase; QTE normalises rather than rejecting, so either spelling
+round-trips.)
+
+Hex, not merely alphanumeric. A strategy that mints its own id must keep to that
+set: an id with a letter G–Z used to pass QTE's own validator, and on the NATS
+transport the loss was silent — JetStream acked the publish, so the outbox
+recorded `sent` and the cycle was opened, while the broker's `SignalWorker`
+terminated the envelope as invalid and no worker ever saw the trade. Use
+`qte_shared.models.new_uxid()`.
+
+## What time a signal carries
+
+`timestamp` is the moment the decision was made: the **close** of the bar the
+strategy decided on, which is one timeframe after the `open_time` the bar is
+keyed by. Both drivers stamp that same instant, so a replayed payload is the
+payload the broker would receive. A tick-driven signal carries the tick's own
+time, and a signal the runner raises between bars — the weekend sweep, a stale
+or orphan close — carries the wall clock.
+
+The clock a strategy sees is a different one. `StrategyContext.now` is the bar's
+**open** time, because the frame handed to the strategy is indexed on open times
+and the weekend calendar gate is calibrated against them in both drivers. So
+`context.now` and the `timestamp` of the payload that decision produces differ
+by one timeframe, by design: the first is where the strategy is in the series,
+the second is when the order left.
+
+It is not cosmetic. The broker replays recent signals to a worker that
+reconnects, and the worker drops any entry older than its retry window (60
+seconds by default) measured against this field. A signal stamped with its bar's
+open time is already one whole timeframe old when it is published, so on M15 or
+slower it could never be replayed.
 
 ## The trade cycle
 
@@ -152,6 +189,16 @@ and the weekend flat, the start-up orphan close and the optional stale-position
 flush each send one close per cycle. The
 worker must keep the positions apart by that id, on a hedging account: a netting
 account would merge them into one position and lose every bracket but the last.
+
+That is a deployment precondition, not something the payload can enforce. The
+worker only makes `signal_uxid` part of the key it tracks a position by when it
+is configured to hold several positions per symbol — `FOREX_ALLOW_MULTI_POSITIONS_PER_SYMBOL`
+on `algo-trading-worker`, which is off by default and itself requires that
+worker's verified hedging mode. With it off, the worker addresses positions by
+`(strategy, symbol)` alone: the second cycle QTE opens on a pair is rejected
+there, and a close naming one cycle acts on whichever position that pair-level
+key resolves to. Stacking cycles on one pair therefore needs the toggle on at
+the worker, not only the ids QTE already sends.
 The only entry QTE still refuses is one reusing the id of a cycle already
 open.
 
@@ -286,6 +333,22 @@ stored in the buffer `SignalWorker` drains and fanned out like any other signal.
 Nothing on this subject is durable (no stream backs it), nothing is persisted
 into the broker's `signals` table, and `token` is unverified here for the same
 reason it is unverified on `SIGNALS.<strategy>`.
+
+### `CHARTS.<strategy>` — the position chart, not a signal
+
+A picture, never an order. At a cycle's entry and at its close the runner
+publishes a JSON envelope on core NATS `CHARTS.<strategy>`
+(`ALGO_BROKER__CHART_SUBJECT_PREFIX`): `schema_version` `1`, `strategy`,
+`symbol`, `timeframe` (`M15`), `signal_uxid`, `kind` (`entry`/`exit`),
+`action`, `created_at`, a plain-text `caption`, `demo`, and the PNG in
+base64 as `image_png`. The broker stores it on disk and attaches it to the
+cycle's broadcast message, which becomes a photo with the cycle's body as its
+caption (cut to 1024 characters); the exit picture replaces the entry one. The
+broker does not show `caption` — it is for QTE's own chats. Only a signal the
+broker accepted (delivery `sent`) is published — a shadow cycle has no broker
+message to carry it. Built in `src/qte_strategy_engine/chart_notify.py`; the
+broker side is its `broker/services/chart_service.py`. Both sides have to
+change together.
 
 ## What QTE does not do
 

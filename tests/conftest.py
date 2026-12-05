@@ -30,6 +30,11 @@ def pytest_configure(config):
             isolated.delenv(variable)
     isolated.setenv("QTE_ENV", "dev")
     isolated.setenv("QTE_STATE__MODE", "dev")
+    # The position chart is opt-in per test: enabled by default in a
+    # deployment, it would otherwise open Redis and NATS from any test that
+    # starts a Telegram notifier, and write PNGs into data/chart_png.
+    isolated.setenv("QTE_CHART__ENABLED", "false")
+    isolated.setenv("QTE_CHART__EXPORT_PNG", "false")
     isolated.setenv("QTE_MARKET_DATA__CONFIG_FILE", str(Path(directory.name) / "missing.toml"))
     isolated.setenv("QTE_ENGINE__MAPPING_FILE", str(Path(directory.name) / "mapping.toml"))
     isolated.setattr("dotenv.load_dotenv", lambda *arguments, **keywords: False)

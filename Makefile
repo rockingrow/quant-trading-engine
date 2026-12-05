@@ -759,28 +759,43 @@ ping: ## Ask the running runners to identify themselves
 demo-signal: ## Fire a demo open cycle at the broker, Telegram only [STRATEGY=] [SYMBOL=]
 	uv run qte-control demo-signal $(if $(STRATEGY),--strategy $(STRATEGY),) $(if $(SYMBOL),--symbol $(SYMBOL),)
 
-owner-status: ## Show which runner holds the ownership claim for this namespace
-	uv run qte-control owner status
+# The position chart drill: synthetic bars, a fake entry and a fake close, and
+# both charts sent everywhere a real cycle's go — PNGs into data/chart_png/, a
+# DEMO card with the chart as its reply (then replaced by the exit chart) in
+# QTE's own chats, and the cycle plus its charts on the broker's SIGNALS_DEMO
+# and CHARTS subjects. Nothing reaches a worker and no engine state is touched.
+# SCENARIO=out-of-cache draws the exit as if the entry bar had left Redis.
+# PNG=0, TELEGRAM=0 or BROKER=0 skips that destination.
+# See src/qte_strategy_engine/demo_chart.py.
+demo-chart: ## Fake a position and send its entry/exit charts [SYMBOL= TF= SIDE= EXIT= SCENARIO= PNG=0 TELEGRAM=0 BROKER=0]
+	uv run qte-control demo-chart $(if $(SYMBOL),--symbol $(SYMBOL),) $(if $(TF),--timeframe $(TF),) $(if $(SIDE),--side $(SIDE),) $(if $(EXIT),--exit $(EXIT),) $(if $(SCENARIO),--scenario $(SCENARIO),) $(if $(filter 0,$(PNG)),--no-png,) $(if $(filter 0,$(TELEGRAM)),--no-telegram,) $(if $(filter 0,$(BROKER)),--no-broker,)
 
-owner-check: ## Report a claim no runner answers for; exit 1 when one is stale
-	uv run qte-control owner check
+owner-status: ## Show who holds each service ownership claim for this namespace [SERVICE=]
+	uv run qte-control owner status $(if $(SERVICE),--service $(SERVICE),)
 
-# YES=1 skips the typed-namespace prompt and nothing else: the refusal while a
-# runner answers the ping, and the compare-and-delete against the holder it
+owner-check: ## Report a claim nothing answers for; exit 1 when one is stale [SERVICE=]
+	uv run qte-control owner check $(if $(SERVICE),--service $(SERVICE),)
+
+# One claim at a time, the runner's unless SERVICE= names another: the command
+# asks for one key's namespace to be typed back.
+#
+# YES=1 skips the typed-namespace prompt and nothing else: the refusal while the
+# service answers the ping, and the compare-and-delete against the holder it
 # printed, both still apply. It is here because that prompt needs a TTY, and a
 # `make` run from a deploy script or an agent terminal does not always have
 # one — without it the clear reads an empty line and aborts.
-owner-clear: ## Remove a stale runner claim after an unclean exit (YES=1 skips the prompt)
-	uv run qte-control owner clear $(if $(YES),--yes,)
+owner-clear: ## Remove a stale claim after an unclean exit [SERVICE=ingestion] (YES=1 skips the prompt)
+	uv run qte-control owner clear --service $(or $(SERVICE),runner) $(if $(YES),--yes,)
 
-# A claim an unclean exit left behind refuses every new runner container, and
-# the refusal only shows up as a crash loop minutes after the build started —
-# by which time the container that could explain it is gone. Checked before the
-# build instead. SKIP_OWNER_CHECK=1 is for the incident where ingestion has to
-# be redeployed while the runner's claim is still stale.
+# A claim an unclean exit left behind refuses every new container of that
+# service, and the refusal only shows up as a crash loop minutes after the build
+# started — by which time the container that could explain it is gone. Checked
+# before the build instead, for every claim the stack takes.
+# SKIP_OWNER_CHECK=1 is for the incident where one service has to be redeployed
+# while another's claim is still stale.
 owner-preflight:
 	@if [ -n "$(SKIP_OWNER_CHECK)" ]; then \
-		echo "Runner ownership check skipped (SKIP_OWNER_CHECK is set)"; \
+		echo "Ownership check skipped (SKIP_OWNER_CHECK is set)"; \
 	else \
 		uv run qte-control owner check; \
 	fi
@@ -791,5 +806,5 @@ owner-preflight:
 	db-upgrade db-downgrade db-revision db-current db-history db-check \
 	download backtest chart doc-reference reports csv-import costs \
 	sim sim-status sim-replay warmup warmup-cache sim-bar bar signal sim-walk sim-stop sim-reset sim-watch \
-	status shadow-status shadow-on shadow-off ping demo-signal owner-status owner-check owner-clear \
+	status shadow-status shadow-on shadow-off ping demo-signal demo-chart owner-status owner-check owner-clear \
 	owner-preflight

@@ -57,6 +57,39 @@ update, never a signal. See
 [architecture notes](architecture.md) — *Why one Telegram message per
 position, edited in place*.
 
+### The position chart
+
+Each cycle also gets a candlestick picture, replied under its message:
+
+- **at the entry** — the bars leading up to it (M5: 1 day, M15: 3 days,
+  H1: 1 week, H4: 2 weeks, D1: 1 month, or whatever Redis holds if less), the
+  entry, stop and targets as dashed lines (blue, red, green) with their price
+  above the line, and a right-hand column with every level plus the window's
+  highest and lowest price;
+- **at the close** (`TP2`, `SL`, `R_SL`, `FLAT`) — the same chart carried on
+  to the exit bar with a dashed path from the entry to the exit, green for a
+  target and red for a stop. It *replaces* the entry picture in place; a cycle
+  never carries two. When the entry bar has already left Redis the path
+  starts from the chart's left corner: bottom-left if the first bar on the
+  chart opened above the entry, top-left if below.
+
+The image goes three ways, each switchable: a reply in QTE's own chats (both
+audiences; QTE's messages stay text and keep their full body and JSON dump),
+the broker on `CHARTS.<strategy>` (which puts the picture *inside* its PUBLIC
+and PRIVATE broadcast message, the body becoming a caption of at most 1024
+characters — only for cycles it accepted), and a copy in
+`data/chart_png/<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png`. Drawing
+runs on its own worker and in a thread, never on the signal path; a picture
+that is ready before its message waits and retries
+(`QTE_CHART__REPLY_RETRY_SECONDS`). The runner image needs the `charts` extra
+(mplfinance). Settings: `QTE_CHART__*` in `.env.example`.
+
+`make demo-chart` fakes a position over synthetic bars and sends both charts
+everywhere a real cycle's go — the PNGs, a DEMO card in QTE's chats with the
+entry chart replied and then replaced, and the cycle on the broker's
+`SIGNALS_DEMO` and `CHARTS` subjects. `SCENARIO=out-of-cache` draws the
+corner case; `PNG=0`, `TELEGRAM=0`, `BROKER=0` skip a destination.
+
 ### Errors in the same chat
 
 `QTE_TELEGRAM__LOG_ERRORS_ENABLED=true` forwards every `ERROR` log line the
