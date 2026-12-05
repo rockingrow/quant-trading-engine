@@ -52,7 +52,7 @@ LOOKBACK: dict[str, timedelta] = {
 }
 DEFAULT_LOOKBACK_BARS = 200
 
-WATERMARK_TEXT = "Made by Rockingrow"
+WATERMARK_TEXT = "@Rockingrow"
 #: Points for the "SYMBOL · TF · SIDE" title.
 TITLE_FONT_SIZE = 13
 #: The watermark: centred, a little smaller than the title, black at 30%
