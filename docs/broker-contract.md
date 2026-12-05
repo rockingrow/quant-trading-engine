@@ -334,6 +334,22 @@ Nothing on this subject is durable (no stream backs it), nothing is persisted
 into the broker's `signals` table, and `token` is unverified here for the same
 reason it is unverified on `SIGNALS.<strategy>`.
 
+### `CHARTS.<strategy>` — the position chart, not a signal
+
+A picture, never an order. At a cycle's entry and at its close the runner
+publishes a JSON envelope on core NATS `CHARTS.<strategy>`
+(`ALGO_BROKER__CHART_SUBJECT_PREFIX`): `schema_version` `1`, `strategy`,
+`symbol`, `timeframe` (`M15`), `signal_uxid`, `kind` (`entry`/`exit`),
+`action`, `created_at`, a plain-text `caption`, `demo`, and the PNG in
+base64 as `image_png`. The broker stores it on disk and attaches it to the
+cycle's broadcast message, which becomes a photo with the cycle's body as its
+caption (cut to 1024 characters); the exit picture replaces the entry one. The
+broker does not show `caption` — it is for QTE's own chats. Only a signal the
+broker accepted (delivery `sent`) is published — a shadow cycle has no broker
+message to carry it. Built in `src/qte_strategy_engine/chart_notify.py`; the
+broker side is its `broker/services/chart_service.py`. Both sides have to
+change together.
+
 ## What QTE does not do
 
 - It does not subscribe to `{strategy}`, `ADMIN`, `SYSTEM` or `TRADE`. Those are

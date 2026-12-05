@@ -254,7 +254,9 @@ def test_the_dockerfile_selects_extras_rather_than_packages():
 def test_compose_gives_each_service_only_the_extras_it_opens():
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert 'QTE_EXTRAS: "tiingo simulator"' in compose, "ingestion reads the vendor feed"
-    assert 'QTE_EXTRAS: "broker"' in compose, "the runner posts to algo-trading-broker"
+    assert 'QTE_EXTRAS: "broker charts"' in compose, (
+        "the runner posts to algo-trading-broker and draws the position chart"
+    )
     assert 'QTE_EXTRAS: "simulator"' in compose, "the simulator serves a WebSocket"
     selected = re.findall(r'QTE_EXTRAS:\s*"([^"]*)"', compose)
     assert selected, "no service selects its extras"

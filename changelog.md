@@ -5,7 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-06
+
+### Added
+
+- **A position chart under each cycle's Telegram message.** At the entry the
+  runner draws the bars leading up to it (M5 one day, M15 three days, H1 one
+  week, H4 two weeks, D1 one month, or what Redis holds) with the entry, stop
+  and targets as dashed levels and a price column carrying every level and the
+  window's extremes; at the close (`TP2`, `SL`, `R_SL`, `FLAT`) it redraws the
+  trade with a dashed entry-to-exit path, green for a target and red for a
+  stop, and replaces the entry picture in place (`editMessageMedia`). An entry
+  that has left Redis starts the path from the chart's corner. The image is
+  replied in QTE's own chats, published to the broker on core NATS
+  `CHARTS.<strategy>` (accepted cycles only), which attaches it to its public
+  and private broadcast message as a photo, and written to `data/chart_png/`. Drawing runs on its own worker and
+  in a thread, never on the signal path, and a picture ready before its
+  message waits and retries. New `charts` extra (mplfinance, installed in the
+  strategy-runner image), `QTE_CHART__*` settings, and `make demo-chart`, which
+  fakes a position over synthetic bars and sends both charts everywhere.
 
 ### Fixed
 
@@ -1066,5 +1084,6 @@ interfaces may still move.
   token is only enforced on the HTTP path, which is the one to use across any
   boundary you do not control.
 
+[1.0.0]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v1.0.0
 [0.1.1]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v0.1.1
 [0.0.1]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v0.0.1

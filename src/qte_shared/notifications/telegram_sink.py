@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import re
 from enum import Enum
 from typing import Any, NamedTuple
@@ -276,7 +277,112 @@ class TelegramSink:
             return EditOutcome.MISSING
         return EditOutcome.FAILED
 
+    async def send_photo(
+        self,
+        target: ChatTarget,
+        image_png: bytes,
+        caption: str,
+        *,
+        reply_to_message_id: str | None = None,
+    ) -> str | None:
+        """Post a PNG to *target*, as a reply when *reply_to_message_id* is given.
+
+        ``allow_sending_without_reply`` keeps a chart whose message was deleted
+        from being lost to a 400: it lands as a plain photo instead. Returns the
+        photo's ``message_id``, which an exit chart later edits in place.
+        """
+        if not self._ready(target):
+            return None
+        fields = self._media_fields(target)
+        fields["caption"] = caption
+        fields["parse_mode"] = "HTML"
+        if reply_to_message_id:
+            fields["reply_parameters"] = json.dumps(
+                {"message_id": int(reply_to_message_id), "allow_sending_without_reply": True}
+            )
+        response = await self._call_multipart(
+            "sendPhoto", fields, {"photo": ("chart.png", image_png, "image/png")}
+        )
+        if response is None:
+            return None
+        if response.status_code != 200:
+            log.error("Telegram sendPhoto failed chat_id=%s: %s", target.label, response.text)
+            return None
+        message_id = _result_field(response, "message_id")
+        return str(message_id) if message_id is not None else None
+
+    async def edit_photo(
+        self, target: ChatTarget, message_id: str, image_png: bytes, caption: str
+    ) -> EditOutcome:
+        """Replace the image (and caption) of a photo this bot sent.
+
+        ``editMessageMedia`` with a fresh upload: the Bot API allows a new file
+        on any non-inline message and sets no time limit on a bot editing its
+        own. The caption is always sent, because what the API does with an
+        omitted one is undocumented.
+        """
+        if not self._ready(target):
+            return EditOutcome.FAILED
+        fields = self._media_fields(target)
+        fields["message_id"] = message_id
+        fields["media"] = json.dumps(
+            {"type": "photo", "media": "attach://chart", "caption": caption, "parse_mode": "HTML"}
+        )
+        response = await self._call_multipart(
+            "editMessageMedia", fields, {"chart": ("chart.png", image_png, "image/png")}
+        )
+        if response is None:
+            return EditOutcome.FAILED
+        if response.status_code == 200:
+            return EditOutcome.OK
+        body = (response.text or "").lower()
+        if "message is not modified" in body:
+            return EditOutcome.OK
+        log.error(
+            "Telegram editMessageMedia failed chat_id=%s message_id=%s: %s",
+            target.label,
+            message_id,
+            response.text,
+        )
+        if any(marker in body for marker in MESSAGE_GONE_MARKERS):
+            return EditOutcome.MISSING
+        return EditOutcome.FAILED
+
     # ── Internals ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _media_fields(target: ChatTarget) -> dict[str, Any]:
+        """Form fields for a multipart call: everything is a string there."""
+        fields: dict[str, Any] = {"chat_id": target.chat_id}
+        if target.message_thread_id is not None:
+            fields["message_thread_id"] = str(target.message_thread_id)
+        return fields
+
+    async def _call_multipart(
+        self, method: str, fields: dict[str, Any], files: dict[str, tuple[str, bytes, str]]
+    ) -> httpx.Response | None:
+        """One multipart Bot API call (an upload). ``None`` is a transport failure."""
+        client = self._client
+        owns_client = client is None
+        if client is None:
+            client = httpx.AsyncClient(timeout=self._timeout)
+        try:
+            return await client.post(
+                f"https://api.telegram.org/bot{self.bot_token}/{method}",
+                data=fields,
+                files=files,
+                # An upload is ~100 KB, not a few hundred bytes of JSON; a slow
+                # uplink needs more than the text timeout to push it out.
+                timeout=max(self._timeout, 30.0),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - notifications never reach the trade path
+            log.error("Telegram %s raised for chat_id=%s: %s", method, fields["chat_id"], exc)
+            return None
+        finally:
+            if owns_client:
+                await client.aclose()
 
     def _ready(self, target: ChatTarget) -> bool:
         if httpx is None or not self.enabled:
