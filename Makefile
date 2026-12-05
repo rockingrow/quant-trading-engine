@@ -355,8 +355,14 @@ start: market-plan strategy-requirements log-directory ## Start app images; migr
 	@echo "Stack is up. Data-ingestion / strategy-runner block until db-migrate exits 0."
 	@echo "For the simulator and source mounts, use make dev."
 
+# The file set every production call shares, so `owner-preflight` reads the
+# same project -- and so the same Redis namespace and volumes -- that the
+# deploy is about to start. The base file alone resolves QTE_ENV from the
+# environment and falls back to dev, which is a different namespace.
+PROD_COMPOSE_FILES := -f docker-compose.yml -f docker-compose.prod.yml
+
 start-prod: owner-preflight market-plan strategy-requirements log-directory ## Build and start production services with QTE_ENV=prod
-	docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build db-migrate data-ingestion strategy-runner $(TAILSCALE_SERVICES) $(TELEGRAM_BOT_SERVICES)
+	docker compose $(PROD_COMPOSE_FILES) up -d --build db-migrate data-ingestion strategy-runner $(TAILSCALE_SERVICES) $(TELEGRAM_BOT_SERVICES)
 
 # ── Acting on the stack that is actually running ────────────────────────
 #
@@ -413,18 +419,27 @@ endef
 
 # `docker stop` sends SIGKILL ten seconds after SIGTERM, and a `down` addressed
 # by project name alone cannot read stop_grace_period out of the compose file.
-# Keep this in step with strategy-runner's stop_grace_period in
+# Keep this in step with the stop_grace_period of both services in
 # docker-compose.yml: killed before it has drained NATS and released its Redis
-# ownership claim, the runner strands the claim and the next deploy is refused
+# ownership claim, either one strands the claim and the next deploy is refused
 # until an operator clears it.
-RUNNER_STOP_TIMEOUT := 60
+OWNER_STOP_TIMEOUT := 60
+
+# Every service that takes a Redis ownership claim, in the order they come
+# down: the runner first, so it stops deciding trades while ingestion is still
+# feeding it closed bars, then ingestion itself. A service missing from this
+# list is stopped by `down` below on Docker's ten-second default, which is the
+# bug this list exists to prevent -- ingestion was absent and stranded its
+# claim on a deploy, taking the next container's start with it.
+OWNER_CLAIM_SERVICES := strategy-runner data-ingestion
 
 stop: down ## Stop the running stack, dev or prod (volumes survive) — alias of `down`
 
-# Sequential on purpose. The runner goes first, on its full grace period and
-# while Redis and NATS still answer, so it can release its ownership claim;
-# only then does the rest of the project come down. `down` on its own stops
-# services in reverse dependency order, but on the default ten-second timeout.
+# Sequential on purpose. Every service holding an ownership claim goes first,
+# in OWNER_CLAIM_SERVICES order, each on its full grace period and while Redis
+# and NATS still answer, so it can release that claim; only then does the rest
+# of the project come down. `down` on its own stops services in reverse
+# dependency order, but on the default ten-second timeout.
 #
 # A failed release stops the teardown instead of being overrun by it: `down`
 # would SIGKILL the runner ten seconds in and strand the claim, and because
@@ -441,21 +456,22 @@ down: ## Stop the running stack, dev or prod (volumes survive)
 		exit 0; \
 	fi; \
 	echo "Stopping $$project"; \
-	runner_ids=$$(docker ps --quiet \
-		--filter "label=com.docker.compose.project=$$project" \
-		--filter "label=com.docker.compose.service=strategy-runner" \
-		--filter "label=com.docker.compose.oneoff=False"); \
-	if [ -n "$$runner_ids" ]; then \
-		echo "  strategy-runner first, up to $(RUNNER_STOP_TIMEOUT)s, so it releases its ownership claim"; \
-		for runner_id in $$runner_ids; do \
-			if ! docker stop --timeout $(RUNNER_STOP_TIMEOUT) "$$runner_id" >/dev/null; then \
-				echo "Could not stop strategy-runner $$runner_id in $$project - $$project is still up" >&2; \
+	for service in $(OWNER_CLAIM_SERVICES); do \
+		service_ids=$$(docker ps --quiet \
+			--filter "label=com.docker.compose.project=$$project" \
+			--filter "label=com.docker.compose.service=$$service" \
+			--filter "label=com.docker.compose.oneoff=False"); \
+		[ -n "$$service_ids" ] || continue; \
+		echo "  $$service first, up to $(OWNER_STOP_TIMEOUT)s, so it releases its ownership claim"; \
+		for service_id in $$service_ids; do \
+			if ! docker stop --timeout $(OWNER_STOP_TIMEOUT) "$$service_id" >/dev/null; then \
+				echo "Could not stop $$service $$service_id in $$project - $$project is still up" >&2; \
 				echo "Taking the rest down now would SIGKILL it and strand its ownership claim." >&2; \
 				echo "Stop that container by hand, then run make down again." >&2; \
 				exit 1; \
 			fi; \
 		done; \
-	fi; \
+	done; \
 	docker compose -p "$$project" down
 
 # What `restart` needs on top of a project name, in the two snippets below, so
@@ -793,12 +809,30 @@ owner-clear: ## Remove a stale claim after an unclean exit [SERVICE=ingestion] (
 # before the build instead, for every claim the stack takes.
 # SKIP_OWNER_CHECK=1 is for the incident where one service has to be redeployed
 # while another's claim is still stale.
+#
+# The check reads the claim out of Redis and pings for a process that answers
+# for it, so it needs both to be reachable. On the `make stop` -> `make
+# start-prod` redeploy they are not: the stack is down, the check reported
+# "not checked" for everything and the deploy went ahead into the very crash
+# loop it exists to prevent. So the two stateless dependencies come up first.
+# They hold no claim of their own, they are what the claim is read and verified
+# through, and the deploy was going to start them seconds later anyway. The
+# claim survives in Redis across the whole teardown because its volume does.
+#
+# Not blocking when a dependency is still unreachable is deliberate and stays
+# that way: `owner check` prints "not checked" and exits 0 for that case, since
+# an operator bringing a broken stack back up must not be stopped by the
+# machinery meant to warn them. It never reports a stale claim it could not
+# verify -- an unreachable NATS rules nothing out rather than meaning "nothing
+# is running" -- so this cannot send anyone to clear a claim that is live.
 owner-preflight:
 	@if [ -n "$(SKIP_OWNER_CHECK)" ]; then \
 		echo "Ownership check skipped (SKIP_OWNER_CHECK is set)"; \
-	else \
-		uv run qte-control owner check; \
-	fi
+		exit 0; \
+	fi; \
+	docker compose $(PROD_COMPOSE_FILES) up -d --wait --wait-timeout 60 redis-cache nats >/dev/null 2>&1 || \
+		echo "Could not start redis-cache and nats for the ownership check - it may report nothing" >&2; \
+	uv run qte-control owner check
 
 .PHONY: help install install-dev lock test lint format check tiingo mt5 binance simulator market-plan \
 	build build-prod log-directory up start stop down restart restart-preflight dev dev-restart logs logging logging-broker nuke tailscale-status \

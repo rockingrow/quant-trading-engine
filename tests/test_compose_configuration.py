@@ -135,15 +135,64 @@ def test_explicit_container_dsn_reaches_every_application(render_compose, monkey
         assert PostgresSettings().dsn == explicit_dsn
 
 
+# Every service that claims a Redis namespace and so has to outlive Docker's
+# default kill timeout to release it. Ingestion was missing one and stranded
+# its claim on a deploy, refusing every container that followed.
+OWNERSHIP_CLAIMING_SERVICES = ("strategy-runner", "data-ingestion")
+
+
+def makefile_list(variable):
+    """The words the Makefile assigns to ``variable`` with ``:=``."""
+    for line in (REPO_ROOT / "Makefile").read_text(encoding="utf-8").splitlines():
+        if line.startswith(f"{variable} :="):
+            return tuple(line.split(":=", 1)[1].split())
+    raise AssertionError(f"Makefile does not define {variable}")
+
+
+@pytest.mark.parametrize("service_name", OWNERSHIP_CLAIMING_SERVICES)
 @pytest.mark.parametrize("overlay", [None, "docker-compose.prod.yml"])
-def test_the_runner_outlives_dockers_default_kill_timeout(render_compose, overlay):
-    # Killed ten seconds into shutdown, the runner never releases its Redis
-    # ownership claim and the next container is refused.
+def test_claim_holders_outlive_dockers_default_kill_timeout(render_compose, overlay, service_name):
+    # Killed ten seconds into shutdown, neither service reaches the release of
+    # its Redis ownership claim -- it comes last, after the tasks are cancelled,
+    # the feeds or the sink are stopped and Telegram has been told -- so the
+    # claim is stranded and the next container is refused.
     document = render_compose({"QTE_ENV": "dev"}, overlay=overlay)
-    grace_period = document["services"]["strategy-runner"]["stop_grace_period"]
+    grace_period = document["services"][service_name]["stop_grace_period"]
     duration = re.fullmatch(r"(?:(\d+)m)?(?:(\d+)s)?", grace_period)
     assert duration is not None, grace_period
     assert int(duration[1] or 0) * 60 + int(duration[2] or 0) >= 60
+
+
+def test_the_makefile_pre_stops_exactly_the_services_that_hold_a_claim(render_compose):
+    # `make down` addresses the project by name, which cannot read
+    # stop_grace_period out of the compose file, so it stops these by hand on
+    # OWNER_STOP_TIMEOUT first. A service with a grace period but missing from
+    # that list is killed at ten seconds anyway and the longer period in the
+    # compose file is a promise nothing keeps.
+    document = render_compose({"QTE_ENV": "dev"})
+    with_grace_period = {
+        service_name
+        for service_name, definition in document["services"].items()
+        if "stop_grace_period" in definition
+    }
+    assert with_grace_period == set(OWNERSHIP_CLAIMING_SERVICES)
+    assert set(makefile_list("OWNER_CLAIM_SERVICES")) == with_grace_period
+    assert makefile_list("OWNER_STOP_TIMEOUT") == ("60",)
+
+
+def test_the_ownership_pre_flight_starts_what_it_reads_the_claim_through():
+    # The check reads the claim from Redis and pings NATS for a process that
+    # answers for it. On the `make stop` -> `make start-prod` redeploy both are
+    # down, so it reported "not checked" and the deploy walked into the crash
+    # loop it exists to prevent.
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    preflight = makefile.split("\nowner-preflight:\n", 1)[1].split("\n\n", 1)[0]
+    assert "redis-cache nats" in preflight
+    assert "--wait" in preflight
+    assert "qte-control owner check" in preflight
+    # Started on the production file set, or the base file alone resolves
+    # QTE_ENV to dev and the check reads a different namespace than the deploy.
+    assert "$(PROD_COMPOSE_FILES)" in preflight
 
 
 def test_default_startup_excludes_simulator_and_production_overlay_sets_mode(render_compose):

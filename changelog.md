@@ -5,7 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0] - 2026-12-06
+## [Unreleased]
+
+### Fixed
+
+- **A redeploy no longer strands the ingestion ownership claim and refuses every
+  container that follows.** `data-ingestion` carried no `stop_grace_period`, so
+  Docker killed it ten seconds into a shutdown that cancels the flush and
+  history tasks, closes every history source, stops the feeds and announces the
+  stop to Telegram before it releases its Redis claim — the release never ran.
+  The claim is deliberately permanent, so it survived the teardown in Redis and
+  then refused every new container with `Ingestion ownership is already held in
+  this Redis namespace`, a crash loop that only an operator's `make owner-clear`
+  could end. It now has the same 60s period the runner has, and `make down`
+  pre-stops every claim holder on that timeout rather than the runner alone —
+  addressed by project name, `down` cannot read `stop_grace_period` out of the
+  compose file, so a longer period there was a promise nothing kept.
+- **`make start-prod` now sees a stale ownership claim instead of deploying into
+  the crash loop.** `owner-preflight` reads the claim from Redis and pings NATS
+  for a process answering for it, but it ran before `docker compose up` — on the
+  `make stop` → `make start-prod` redeploy both were down, so it printed
+  `ownership not checked` for every claim and exited 0, and the guardrail never
+  fired in the one flow that produces the problem. It now brings `redis-cache`
+  and `nats` up first and waits for them. It still never blocks on a dependency
+  it could not reach, and still reports nothing it could not verify.
 
 ### Added
 
