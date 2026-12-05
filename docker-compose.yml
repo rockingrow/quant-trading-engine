@@ -244,6 +244,15 @@ services:
       # pyarrow: the boot-time warm-up cache degrades to "no cache" without it.
       args: {QTE_EXTRAS: "tiingo simulator"}
     command: ["qte-ingestion"]
+    # The same reason the runner below carries one, and the same number.
+    # Ingestion's shutdown cancels the flush and history tasks, closes every
+    # history source, stops the feeds, then announces the stop to Telegram --
+    # a network call with its own timeout -- and only after all of that does it
+    # release its Redis ownership claim. Docker's default SIGKILL ten seconds
+    # in lands in the middle of that sequence, so the claim is stranded and
+    # every later data-ingestion container is refused until an operator clears
+    # it by hand.
+    stop_grace_period: 60s
 
   strategy-runner:
     <<: *app

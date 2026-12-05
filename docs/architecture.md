@@ -132,9 +132,11 @@ the trading namespace while runners are active.
 
 Three things keep that rule from turning every unclean exit into an outage:
 
-- **A shutdown that is allowed to finish.** `strategy-runner` sets
-  `stop_grace_period: 60s`. Docker's default kills ten seconds after SIGTERM,
-  before the runner has drained NATS and released the claim. The targets that
+- **A shutdown that is allowed to finish.** `strategy-runner` and
+  `data-ingestion` both set `stop_grace_period: 60s`. Docker's default kills
+  ten seconds after SIGTERM, before either has drained NATS and released the
+  claim — the release is the last thing each does, after the tasks are
+  cancelled, the sink or the feeds are stopped and Telegram has been told. The targets that
   take a stack down honour that, and none of them derives the project name it
   acts on: the name differs between the base file and the production overlay,
   so a derived one addressed the wrong stack — `make stop` silently stopped
@@ -143,9 +145,12 @@ Three things keep that rule from turning every unclean exit into an outage:
   `PROJECT=`, else `COMPOSE_PROJECT_NAME` (which outranks the files' own
   `name:`, and is how `docs/simulator.md` has an operator run a second
   rehearsal stack), and only otherwise ask the daemon for the one running
-  `qte-` project. `make stop` and `make down` then stop the runner first, on
-  its full grace period and while Redis and NATS still answer, before
-  bringing the rest of the project down. `make restart` has to build, so it
+  `qte-` project. `make stop` and `make down` then stop every claim holder
+  first — the runner, then ingestion (`OWNER_CLAIM_SERVICES`) — each on its
+  full grace period and while Redis and NATS still answer, before bringing
+  the rest of the project down. By project name `down` cannot read
+  `stop_grace_period` out of the compose file, so a service left off that
+  list is killed at ten seconds whatever the file says. `make restart` has to build, so it
   needs the compose files and not just the name; it reads back the ones
   compose stamped on the project's containers, which both applies the right
   overlay and lets `up --force-recreate` read `stop_grace_period` out of
@@ -192,7 +197,14 @@ Three things keep that rule from turning every unclean exit into an outage:
   into the build, by which time the container that could explain it is gone. A
   claim whose runner answers is the normal state mid-deploy and passes, and an
   unreachable Redis or NATS reports nothing rather than blocking — the deploy is
-  what brings those back up. `SKIP_OWNER_CHECK=1` is for the incident where
+  what brings those back up. That last part is why the pre-flight brings
+  `redis-cache` and `nats` up itself and waits for them before it reads
+  anything: on the `make stop` → `make start-prod` redeploy the stack is down,
+  so every claim came back "not checked" and the guardrail passed a stale claim
+  straight into the crash loop it exists to prevent. The two hold no claim of
+  their own, they are what a claim is read and verified through, and the deploy
+  was going to start them anyway; the claim itself survives the teardown
+  because Redis keeps its volume. `SKIP_OWNER_CHECK=1` is for the incident where
   ingestion has to be redeployed while the runner's claim is still stale.
 
 A refused start logs `Runner ownership is already held` with the namespace and
