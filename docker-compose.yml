@@ -250,11 +250,20 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # The broker's HTTP client and nothing else. No vendor socket (the runner
-      # reads candles off NATS) and no pyarrow, so replaying history stays a
-      # host job via `make backtest`, not something the live container can do.
-      args: {QTE_EXTRAS: "broker"}
+      # The broker's HTTP client, and mplfinance for the position chart. No
+      # vendor socket (the runner reads candles off NATS) and no pyarrow, so
+      # replaying history stays a host job via `make backtest`, not something
+      # the live container can do.
+      args: {QTE_EXTRAS: "broker charts"}
     command: ["qte-strategy-runner"]
+    volumes:
+      - ./__strategies__:/app/__strategies__:ro
+      - ./config:/app/config:ro
+      - ./data/parquet:/app/data/parquet
+      - ./data/reports:/app/data/reports
+      - ./logs:/app/logs
+      # Copies of the position charts (QTE_CHART__EXPORT_PNG), on the host.
+      - ./data/chart_png:/app/data/chart_png
     # Docker's default is SIGKILL ten seconds after SIGTERM. The runner has to
     # cancel its tasks, drain NATS and stop the sink before it releases its
     # Redis ownership claim; killed first, it leaves the claim behind and the

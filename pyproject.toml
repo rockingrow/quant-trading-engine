@@ -69,6 +69,16 @@ bot = [
 parquet = [
     "pyarrow>=16.0",
 ]
+# The position chart the runner posts under each cycle's Telegram message and
+# hands to the broker (qte_strategy_engine.position_chart). mplfinance is a new
+# production dependency: candlesticks with dashed level lines and a right-hand
+# price axis are its whole job, it renders headless on matplotlib's Agg backend,
+# and the alternatives (plotly + kaleido, lightweight-charts) need a browser in
+# the image. Only the runner installs it; without it no chart is drawn and the
+# text message is unaffected. 0.12.10b0 is the project's current release line.
+charts = [
+    "mplfinance>=0.12.10b0",
+]
 
 [project.scripts]
 qte-backtest = "qte_backtest.__main__:main"

@@ -759,6 +759,17 @@ ping: ## Ask the running runners to identify themselves
 demo-signal: ## Fire a demo open cycle at the broker, Telegram only [STRATEGY=] [SYMBOL=]
 	uv run qte-control demo-signal $(if $(STRATEGY),--strategy $(STRATEGY),) $(if $(SYMBOL),--symbol $(SYMBOL),)
 
+# The position chart drill: synthetic bars, a fake entry and a fake close, and
+# both charts sent everywhere a real cycle's go — PNGs into data/chart_png/, a
+# DEMO card with the chart as its reply (then replaced by the exit chart) in
+# QTE's own chats, and the cycle plus its charts on the broker's SIGNALS_DEMO
+# and CHARTS subjects. Nothing reaches a worker and no engine state is touched.
+# SCENARIO=out-of-cache draws the exit as if the entry bar had left Redis.
+# PNG=0, TELEGRAM=0 or BROKER=0 skips that destination.
+# See src/qte_strategy_engine/demo_chart.py.
+demo-chart: ## Fake a position and send its entry/exit charts [SYMBOL= TF= SIDE= EXIT= SCENARIO= PNG=0 TELEGRAM=0 BROKER=0]
+	uv run qte-control demo-chart $(if $(SYMBOL),--symbol $(SYMBOL),) $(if $(TF),--timeframe $(TF),) $(if $(SIDE),--side $(SIDE),) $(if $(EXIT),--exit $(EXIT),) $(if $(SCENARIO),--scenario $(SCENARIO),) $(if $(filter 0,$(PNG)),--no-png,) $(if $(filter 0,$(TELEGRAM)),--no-telegram,) $(if $(filter 0,$(BROKER)),--no-broker,)
+
 owner-status: ## Show who holds each service ownership claim for this namespace [SERVICE=]
 	uv run qte-control owner status $(if $(SERVICE),--service $(SERVICE),)
 
@@ -795,5 +806,5 @@ owner-preflight:
 	db-upgrade db-downgrade db-revision db-current db-history db-check \
 	download backtest chart doc-reference reports csv-import costs \
 	sim sim-status sim-replay warmup warmup-cache sim-bar bar signal sim-walk sim-stop sim-reset sim-watch \
-	status shadow-status shadow-on shadow-off ping demo-signal owner-status owner-check owner-clear \
+	status shadow-status shadow-on shadow-off ping demo-signal demo-chart owner-status owner-check owner-clear \
 	owner-preflight

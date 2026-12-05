@@ -17,6 +17,11 @@ live factory and publishes it on the broker's demo subject, which reaches the
 broker's Telegram notification and no worker — see
 :mod:`qte_strategy_engine.demo_signal`.
 
+``demo-chart`` fakes one position over synthetic bars and sends its entry and
+exit charts: a PNG pair in ``data/chart_png/``, a DEMO card with the chart
+replied and then replaced in QTE's chats, and the same cycle on the broker's
+demo and chart subjects — see :mod:`qte_strategy_engine.demo_chart`.
+
 The execution namespace selects paper or live at startup. Shadow mode pauses
 live delivery without converting broker positions into simulated ones. Its
 control message travels on the namespace-qualified NATS control subject.
@@ -45,6 +50,13 @@ from qte_shared.config import settings
 from qte_shared.db import EventRepository
 from qte_shared.logging_setup import configure_logging, get_logger
 from qte_strategy_engine import connectivity
+from qte_strategy_engine.demo_chart import (
+    EXIT_ACTIONS,
+    SCENARIO_IN_CACHE,
+    SCENARIO_OUT_OF_CACHE,
+    render_report,
+    run_demo_chart,
+)
 from qte_strategy_engine.demo_signal import run_demo
 
 log = get_logger(__name__)
@@ -153,6 +165,34 @@ def build_parser() -> argparse.ArgumentParser:
     demo.add_argument(
         "--symbol",
         help="Only this symbol; without it each strategy uses the first symbol it is mapped to",
+    )
+
+    chart = subparsers.add_parser(
+        "demo-chart",
+        help="Fake one position with synthetic bars and send its entry and exit charts "
+        "(PNG, QTE's Telegram chats, the broker's demo + chart subjects)",
+    )
+    chart.add_argument("--symbol", default="XAUUSD", help="Symbol drawn (default XAUUSD)")
+    chart.add_argument("--timeframe", default="M15", help="Timeframe drawn (default M15)")
+    chart.add_argument("--side", choices=["LONG", "SHORT"], default="LONG")
+    chart.add_argument(
+        "--exit",
+        dest="exit_action",
+        choices=list(EXIT_ACTIONS),
+        default="TP2",
+        help="How the fake position closes (default TP2)",
+    )
+    chart.add_argument(
+        "--scenario",
+        choices=[SCENARIO_IN_CACHE, SCENARIO_OUT_OF_CACHE],
+        default=SCENARIO_IN_CACHE,
+        help="out-of-cache draws the exit as if the entry bar had left Redis",
+    )
+    chart.add_argument("--no-png", action="store_true", help="Do not write data/chart_png/")
+    chart.add_argument("--no-telegram", action="store_true", help="Skip QTE's own chats")
+    chart.add_argument("--no-broker", action="store_true", help="Skip the broker")
+    chart.add_argument(
+        "--pause", type=float, default=3.0, help="Seconds between the entry and the close"
     )
     return parser
 
@@ -455,6 +495,27 @@ async def _run_demo_signal(strategy: str | None, symbol: str | None) -> int:
         _die(f"Could not fire the demo signal at {settings.broker_nats_url}.", exc)
 
 
+async def _run_demo_chart(args: argparse.Namespace) -> int:
+    """``demo-chart``: print what reached where; non-zero only if nothing did."""
+    try:
+        result = await run_demo_chart(
+            symbol=args.symbol,
+            timeframe=args.timeframe,
+            side=args.side,
+            exit_action=args.exit_action,
+            scenario=args.scenario,
+            export=not args.no_png,
+            telegram=not args.no_telegram,
+            broker=not args.no_broker,
+            pause_seconds=args.pause,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    print(render_report(result))
+    delivered = result.png_paths or result.telegram_messages or result.broker_subjects
+    return 0 if delivered else 1
+
+
 async def _show_status() -> int:
     """Print one line per link; the return value is the process exit code."""
     reports = await connectivity.collect_reports()
@@ -486,6 +547,9 @@ def main() -> None:
 
     if args.command == "demo-signal":
         raise SystemExit(asyncio.run(_run_demo_signal(args.strategy, args.symbol)))
+
+    if args.command == "demo-chart":
+        raise SystemExit(asyncio.run(_run_demo_chart(args)))
 
     if args.command == "owner":
         claims = claims_for(args.service)

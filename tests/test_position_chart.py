@@ -1,0 +1,191 @@
+"""Executable spec for the position chart picture.
+
+Pins what the picture shows rather than how it looks: which bars make the
+window (the lookback before the entry, the cache edge, the exit bar), where the
+exit path starts when the entry has left the cache, how close labels are kept
+apart, and that a render produces a PNG with no Telegram or Redis behind it.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from qte_shared.models import Candle
+from qte_strategy_engine.position_chart import (
+    ChartExit,
+    ChartLevels,
+    charts_available,
+    lookback_for,
+    price_decimals,
+    render_position_chart,
+    select_window,
+    spread_labels,
+)
+
+BAR = timedelta(minutes=15)
+FIRST_OPEN = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+def _candles(count: int, *, start_price: float = 2340.0) -> list[Candle]:
+    candles = []
+    price = start_price
+    for index in range(count):
+        close_price = price + (0.8 if index % 3 else -0.5)
+        candles.append(
+            Candle(
+                symbol="XAUUSD",
+                timeframe="M15",
+                open_time=FIRST_OPEN + BAR * index,
+                open=price,
+                high=max(price, close_price) + 0.4,
+                low=min(price, close_price) - 0.4,
+                close=close_price,
+            )
+        )
+        price = close_price
+    return candles
+
+
+def _levels(candles: list[Candle], entry_index: int, *, side: str = "LONG") -> ChartLevels:
+    entry_bar = candles[entry_index]
+    return ChartLevels(
+        side=side,
+        entry=entry_bar.close,
+        # Stamped at the bar's close, as the runner stamps a signal.
+        entry_time=entry_bar.open_time + BAR,
+        sl=entry_bar.close - 5,
+        tp1=entry_bar.close + 5,
+        tp2=entry_bar.close + 10,
+    )
+
+
+def test_lookback_follows_the_operator_table():
+    assert lookback_for("M5") == timedelta(days=1)
+    assert lookback_for("15") == timedelta(days=3)
+    assert lookback_for("H1") == timedelta(weeks=1)
+    assert lookback_for("H4") == timedelta(weeks=2)
+    assert lookback_for("D1") == timedelta(days=30)
+
+
+def test_entry_window_ends_on_the_entry_bar_and_reaches_back_three_days():
+    candles = _candles(500)
+    levels = _levels(candles, 400)
+
+    window = select_window(candles, "M15", levels)
+
+    assert window.candles[-1] == candles[400]
+    assert window.entry_index == len(window.candles) - 1
+    # Three days of M15 bars before the entry bar, plus the entry bar itself.
+    assert len(window.candles) == 3 * 96 + 1
+    assert window.exit_index is None
+
+
+def test_entry_window_takes_the_whole_cache_when_it_is_shorter_than_the_lookback():
+    candles = _candles(120)
+    levels = _levels(candles, 119)
+
+    window = select_window(candles, "M15", levels)
+
+    assert window.candles == candles
+    assert window.entry_index == 119
+
+
+def test_exit_window_runs_from_the_lookback_to_the_exit_bar():
+    candles = _candles(500)
+    levels = _levels(candles, 300)
+    exit_at = ChartExit("TP2", levels.tp2, candles[420].open_time + BAR)
+
+    window = select_window(candles, "M15", levels, exit_at)
+
+    assert window.candles[-1] == candles[420]
+    assert window.exit_index == len(window.candles) - 1
+    assert window.candles[window.entry_index] == candles[300]
+
+
+def test_exit_window_reports_an_entry_that_left_the_cache():
+    candles = _candles(500)
+    levels = _levels(candles, 100)
+    cached = candles[200:]
+    exit_at = ChartExit("SL", levels.sl, candles[450].open_time + BAR)
+
+    window = select_window(cached, "M15", levels, exit_at)
+
+    assert window.entry_index is None
+    assert window.candles[0] == candles[200]
+    assert window.candles[-1] == candles[450]
+
+
+def test_a_signal_stamped_a_moment_early_still_finds_its_bar():
+    candles = _candles(50)
+    levels = _levels(candles, 40)
+    early = ChartLevels(
+        side="LONG", entry=levels.entry, entry_time=levels.entry_time - timedelta(seconds=2)
+    )
+
+    window = select_window(candles, "M15", early)
+
+    assert window.candles[window.entry_index] == candles[40]
+
+
+def test_exit_win_is_by_action_then_by_price():
+    levels = ChartLevels(side="SHORT", entry=100.0, entry_time=FIRST_OPEN)
+    assert ChartExit("TP2", 90.0, FIRST_OPEN).is_win(levels)
+    # A trailed stop that locked profit is still drawn as a stop.
+    assert not ChartExit("R_SL", 95.0, FIRST_OPEN).is_win(levels)
+    assert ChartExit("FLAT", 99.0, FIRST_OPEN).is_win(levels)
+    assert not ChartExit("FLAT", 101.0, FIRST_OPEN).is_win(levels)
+
+
+def test_price_decimals_follow_the_price_level():
+    assert price_decimals([1.08452]) == 5
+    assert price_decimals([155.123]) == 3
+    assert price_decimals([2345.1]) == 2
+
+
+def test_spread_labels_keeps_order_and_minimum_gap():
+    placed = spread_labels([10.0, 10.1, 10.05, 20.0], 1.0, 0.0, 30.0)
+
+    by_price = sorted(zip([10.0, 10.1, 10.05, 20.0], placed, strict=True))
+    positions = [position for _, position in by_price]
+    assert positions == sorted(positions)
+    assert all(
+        upper - lower >= 1.0 - 1e-9 for lower, upper in zip(positions, positions[1:], strict=False)
+    )
+    # A label already clear of the others stays on its price.
+    assert placed[3] == 20.0
+
+
+def test_spread_labels_pulls_a_stack_back_under_the_axis_top():
+    placed = spread_labels([29.9, 29.95, 30.0], 1.0, 0.0, 30.0)
+
+    assert max(placed) <= 30.0
+    assert min(placed) >= 27.0
+
+
+@pytest.mark.skipif(not charts_available(), reason="needs the charts extra")
+@pytest.mark.parametrize("scenario", ["entry", "exit", "out-of-cache"])
+def test_render_produces_a_png(scenario):
+    candles = _candles(500)
+    levels = _levels(candles, 300)
+    exit_at = None
+    history = candles[:301]
+    if scenario != "entry":
+        exit_at = ChartExit("TP2", levels.tp2, candles[420].open_time + BAR)
+        history = candles[:421] if scenario == "exit" else candles[350:421]
+
+    window = select_window(history, "M15", levels, exit_at)
+    image = render_position_chart(
+        window, symbol="XAUUSD", timeframe="M15", levels=levels, exit_at=exit_at, dpi=60
+    )
+
+    assert image.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_render_refuses_an_empty_window():
+    levels = ChartLevels(side="LONG", entry=1.0, entry_time=FIRST_OPEN)
+    with pytest.raises(ValueError):
+        render_position_chart(
+            select_window([], "M15", levels), symbol="X", timeframe="M15", levels=levels
+        )

@@ -53,6 +53,7 @@ from qte_shared.notifications.telegram_sink import (
     parse_chat_targets,
 )
 from qte_shared.timeframes import normalize_timeframe
+from qte_strategy_engine.chart_notify import PositionChartNotifier
 from qte_strategy_engine.db.repository import TelegramCycleRecord, TelegramCycleRepository
 
 log = get_logger(__name__)
@@ -416,6 +417,7 @@ class TelegramLifecycleNotifier:
         self,
         sink: TelegramSink | None = None,
         cycles: TelegramCycleRepository | None = None,
+        charts: PositionChartNotifier | None = None,
     ) -> None:
         self._sink = sink or TelegramSink()
         self._cycles = cycles or TelegramCycleRepository()
@@ -423,6 +425,15 @@ class TelegramLifecycleNotifier:
             BROADCAST_AUDIENCE: parse_chat_targets(settings.telegram.broadcast_chat_ids),
             PRIVATE_AUDIENCE: parse_chat_targets(settings.telegram.private_chat_ids),
         }
+        # The chart rides along with the text but on its own worker, and it
+        # runs even when this notifier has no chat of its own: the broker's
+        # broadcast still wants the picture. Built only when enabled, so a
+        # deployment with charts off opens nothing for them.
+        if charts is None and settings.chart.enabled:
+            charts = PositionChartNotifier(
+                sink=self._sink, cycles=self._cycles, audiences=self._audiences
+            )
+        self._charts = charts
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=settings.telegram.queue_capacity
         )
@@ -441,6 +452,11 @@ class TelegramLifecycleNotifier:
     # ── Lifecycle ─────────────────────────────────────────────────────
 
     async def start(self) -> None:
+        if self._charts is not None:
+            try:
+                await self._charts.start()
+            except Exception as exc:  # noqa: BLE001 - a chart outage must not stop the runner
+                log.error("Position charts could not start: %s", exc)
         if not self.active:
             log.info(
                 "Telegram lifecycle notifications are off "
@@ -478,6 +494,8 @@ class TelegramLifecycleNotifier:
             worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await worker
+        if self._charts is not None:
+            await self._charts.stop(drain_timeout=drain_timeout)
         await self._sink.stop()
 
     # ── Producing ─────────────────────────────────────────────────────
@@ -514,7 +532,7 @@ class TelegramLifecycleNotifier:
         from the emit path, where awaiting anything that talks to Telegram
         would put a third-party HTTP timeout in front of the next bar.
         """
-        if self._worker is None:
+        if self._worker is None and self._charts is None:
             return
         event = lifecycle_event(
             signal,
@@ -527,6 +545,8 @@ class TelegramLifecycleNotifier:
         event["symbol"] = signal.symbol
         event["timeframe"] = signal.timeframe
         event["signal_uxid"] = signal.signal_uxid
+        if self._charts is not None:
+            self._charts.note(event)
         self.enqueue(event)
 
     # ── Consuming ─────────────────────────────────────────────────────

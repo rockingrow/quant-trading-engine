@@ -142,6 +142,11 @@ class BrokerSettings(BaseSettings):
     #: core NATS and answers with a Telegram notification only; nothing
     #: published here can reach a trading worker.
     demo_subject_prefix: str = "SIGNALS_DEMO"
+    #: Namespace for position charts — see
+    #: :mod:`qte_strategy_engine.chart_notify`. Core NATS, outside the
+    #: ``SIGNALS`` stream: an image commands nothing, and the broker attaches
+    #: it to the cycle's broadcast message.
+    chart_subject_prefix: str = "CHARTS"
     publish_timeout: float = 5.0
     # Shadow mode is the safety catch from phase 6: the runner does everything
     # it would do live — build the signal, log it, audit it — but stops short of
@@ -604,6 +609,43 @@ class TelegramSettings(BaseSettings):
             return ZoneInfo("UTC")
 
 
+class ChartSettings(BaseSettings):
+    """The position chart drawn at each entry and redrawn at the close.
+
+    See :mod:`qte_strategy_engine.chart_notify`. The chart is a picture of a
+    trade that has already been sent, so every switch here is about where the
+    picture goes, never about the signal: with all of them off the runner
+    trades exactly the same.
+
+    * ``enabled`` — draw at all. Off, nothing is queued and nothing is read.
+    * ``export_png`` — keep a copy of every image in ``png_dir`` (git-ignored),
+      which is what lets an operator look at a chart without opening Telegram.
+    * ``publish_to_broker`` — hand the image to ``algo-trading-broker`` on
+      ``CHARTS.<strategy>`` so its own broadcast messages get it too. Only
+      a signal the broker actually took (delivery ``sent``) has a broker
+      message to reply to, so a shadow-mode cycle is never published.
+    * ``reply_retry_seconds`` — how long a chart waits for the message it
+      replies to. The text goes out on its own queue and may land after the
+      image is ready; the chart retries until it can reply, then gives up.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="QTE_CHART__", extra="ignore")
+
+    enabled: bool = True
+    export_png: bool = True
+    png_dir: Path = REPO_ROOT / "data" / "chart_png"
+    publish_to_broker: bool = True
+    reply_retry_seconds: float = Field(default=600.0, gt=0)
+    queue_capacity: int = Field(default=200, gt=0)
+    #: How long a cycle's entry levels and photo ids are kept in Redis. The
+    #: exit chart is drawn from them, so a position held longer than this gets
+    #: no exit chart.
+    cycle_ttl_seconds: int = Field(default=45 * 24 * 3600, gt=0)
+    #: Image resolution. 110 dpi on the 12 x 6.6 inch figure is ~1300 px wide,
+    #: which Telegram shows without recompressing it into mush.
+    dpi: int = Field(default=110, ge=60, le=300)
+
+
 class StateSettings(BaseSettings):
     """Execution mode is explicit and independent of the hot delivery pause."""
 
@@ -638,6 +680,7 @@ class Settings(BaseSettings):
     market_stream: MarketStreamSettings = Field(default_factory=MarketStreamSettings)
     engine: EngineSettings = Field(default_factory=EngineSettings)
     telegram: TelegramSettings = Field(default_factory=TelegramSettings)
+    chart: ChartSettings = Field(default_factory=ChartSettings)
 
     @property
     def state_scope(self) -> StateScope:

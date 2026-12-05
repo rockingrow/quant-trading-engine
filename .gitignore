@@ -275,6 +275,9 @@ __marimo__/
 /data/reports/*
 !/data/reports/.gitkeep
 
+# Position chart PNGs (QTE_CHART__EXPORT_PNG). One per entry and per close.
+/data/chart_png/
+
 # Audit write-ups. Keep the directory on GitHub but not its contents.
 /data/audits/*
 !/data/audits/.gitkeep
