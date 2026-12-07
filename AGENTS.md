@@ -135,6 +135,7 @@ package; never scan from the repository root.
 | Live feed, resampling, Redis and NATS | `src/qte_ingestion/{service,resampler}.py` |
 | Live loop, broker delivery, control CLI | `src/qte_strategy_engine/{runner,broker_sink,preflight,control}.py` |
 | The runner's collaborators: the signal outbox, restore/stale/orphan, warm-up and catch-up, the control plane; what they share | `src/qte_strategy_engine/{delivery,recovery,history_sync,control_plane,runner_context,slot}.py`, `tests/test_runner_collaborators.py` |
+| The broker's resting stop/target fills, inferred from closed bars and booked without sending (`bracket_filled`, `QTE_RUNNER__BRACKET_WATCH`) | `src/qte_shared/strategies/brackets.py`, `src/qte_strategy_engine/bracket_watch.py`, `tests/test_{brackets,bracket_watch}.py` |
 | Outbox statuses and the transitions `mark_delivery` allows | `src/qte_strategy_engine/delivery_status.py`, `tests/test_delivery_status.py` |
 | `make status` / `qte-control status`: read-only probes of Redis, Postgres, NATS, runner, ingestion, MT5 ingester, broker | `src/qte_strategy_engine/connectivity.py`, `tests/test_connectivity.py` |
 | `make demo-signal` / `qte-control demo-signal`: one open cycle per mounted strategy on the broker's demo subject (Telegram only, never a worker) | `src/qte_strategy_engine/demo_signal.py`, `tests/test_demo_signal.py` |

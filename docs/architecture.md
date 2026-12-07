@@ -833,6 +833,50 @@ the stop and the target, the simulator takes the **stop**. Without tick data
 there is no ordering, and assuming the favourable one is precisely how a losing
 strategy backtests profitably.
 
+## Why the runner infers bracket fills
+
+An entry hands its stop and targets to the broker, which rests them and fills
+them without telling QTE — there is no execution feedback (see
+[the broker contract](broker-contract.md#what-qte-does-not-do)). The replay's
+fill simulator closes the bracket and the replay forgets the cycle; the live
+runner, until it learnt to infer fills, forgot a cycle only when QTE itself sent
+a close. Every cycle a resting order closed stayed open in its book forever, and
+live and backtest disagreed about what was open from the first fill on.
+
+`qte_shared.strategies.brackets` is the simulator's rule restated over an
+`OpenPosition`, and a parity test walks both bar for bar.
+`qte_strategy_engine.bracket_watch` applies it to every closed bar that joins a
+slot's window, before the strategy decides on it — live, caught up, or kept as
+history only — and on start over the bars Redis still holds since each restored
+cycle's entry. It books the fill and sends nothing: the broker already acted.
+
+What the bid bar can say, on the MT5 feed: a long's stop and targets fill at
+the bid, which the bar records, and a rising ask reaches a short's stop before
+the bid does. **A short's target is the exception.** It is a buy filled at the
+ask, and a falling bid reaches the level first. Booking a bare touch would drop a
+short the broker still holds: no later strategy exit or weekend flat would be
+sent for it. So the watch books it only once the bid has cleared the target by a
+spread margin — a price distance per symbol (`QTE_RUNNER__BRACKET_SHORT_MARGINS`),
+else `QTE_RUNNER__BRACKET_SHORT_MARGIN_BPS` of the price, with wider built-in
+distances for `USOIL` and `XAGUSD`. This is the one place the live book departs from the
+replay's rule.
+
+The margin is wrong in the other direction by design. A target the broker fills
+inside it is not booked: the runner logs a warning once, and the cycle stays open
+until a later bar clears the margin, price reaches the stop (booked, then, as a
+stop the broker never filled), or the strategy exits. A spread wider than the
+margin — a rollover, a news print — can still book a short early, and a feed
+whose bars are not bid prices is off by their distance from the bid, on long
+targets too.
+
+What it cannot see: a level decided on a tick the bar does not show (inside a
+spread, through a gap); a late backfill that inserts a bar between bars already
+fed; and fills older than the oldest bar Redis holds at start, which are logged
+and left open. `bracket_checked_through` on the cycle makes a re-walk after a
+restart idempotent — a TP1 is never booked twice, and the stop it moved is never
+tested against the bars before it. `QTE_RUNNER__BRACKET_WATCH=off` turns the
+whole thing off.
+
 ## Why fill costs live in a profile file, not in the environment
 
 `QTE_ACCOUNT__SPREAD` is one number for the whole engine, and a cost is not a

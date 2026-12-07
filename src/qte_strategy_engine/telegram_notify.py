@@ -163,6 +163,40 @@ def lifecycle_event(
     }
 
 
+#: Marks an action QTE did not send: a resting order the broker filled, booked
+#: by :mod:`qte_strategy_engine.bracket_watch` from the runner's own bar.
+BRACKET_SOURCE = "bracket"
+BRACKET_NOTE = "Filled by the broker's resting order — inferred from the bar, not confirmed"
+
+
+def bracket_event(
+    *,
+    signal_uxid: str,
+    action: SignalAction,
+    level: float,
+    quantity: float | None,
+    filled_by: datetime,
+) -> dict[str, Any]:
+    """The record of one bracket fill, in the shape :func:`lifecycle_event` writes.
+
+    Its ``delivery_id`` is derived from the cycle and the action, so a start-up
+    walk that books the same fill again updates this line instead of adding one.
+    """
+    return {
+        "delivery_id": f"{BRACKET_SOURCE}:{signal_uxid}:{action.value}",
+        "action": action.value,
+        "timestamp": filled_by.astimezone(UTC).isoformat(),
+        "price": level,
+        "quantity": quantity,
+        "source": BRACKET_SOURCE,
+        "delivery_status": BRACKET_SOURCE,
+    }
+
+
+def _is_bracket_event(event: dict) -> bool:
+    return event.get("source") == BRACKET_SOURCE
+
+
 def _event_action(event: dict) -> SignalAction | None:
     try:
         return SignalAction(str(event.get("action")))
@@ -237,7 +271,7 @@ def _joined_fields(event: dict, fields: tuple[tuple[str, str], ...]) -> str:
 def _delivery_warning(event: dict) -> str:
     """The line that says the broker never took this action, or ``""``."""
     status = str(event.get("delivery_status") or "")
-    if status in ACCEPTED_DELIVERY:
+    if status in ACCEPTED_DELIVERY or _is_bracket_event(event):
         return ""
     detail = str(event.get("detail") or "").strip()
     suffix = f" — {clipped(escaped(detail), MAX_DETAIL_CHARS)}" if detail else ""
@@ -272,6 +306,8 @@ def _action_block(event: dict) -> str:
     numbers = _joined_fields(event, (("Price", "price"), ("Quantity", "quantity")))
     if numbers:
         lines.append(numbers)
+    if _is_bracket_event(event):
+        lines.append(escaped(BRACKET_NOTE))
     moment = _format_moment(event.get("timestamp"))
     if moment:
         lines.append(moment)
@@ -547,6 +583,36 @@ class TelegramLifecycleNotifier:
         event["signal_uxid"] = signal.signal_uxid
         if self._charts is not None:
             self._charts.note(event)
+        self.enqueue(event)
+
+    def note_bracket_fill(
+        self,
+        *,
+        strategy: str,
+        symbol: str,
+        timeframe: str,
+        signal_uxid: str,
+        bracket_fill: Any,
+        filled_by: datetime,
+    ) -> None:
+        """Queue the message update for a fill the broker made on its own.
+
+        Same queue and same message as :meth:`note_signal`; no chart, because the
+        broker's own message already reflects the close it made.
+        """
+        if self._worker is None:
+            return
+        event = bracket_event(
+            signal_uxid=signal_uxid,
+            action=bracket_fill.action,
+            level=bracket_fill.level,
+            quantity=bracket_fill.quantity,
+            filled_by=filled_by,
+        )
+        event["strategy"] = strategy
+        event["symbol"] = symbol
+        event["timeframe"] = timeframe
+        event["signal_uxid"] = signal_uxid
         self.enqueue(event)
 
     # ── Consuming ─────────────────────────────────────────────────────

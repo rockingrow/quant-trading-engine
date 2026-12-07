@@ -429,9 +429,26 @@ class SignalFactory:
                 f"{intent.action.value} for {symbol} has no cycle to close — "
                 "the strategy emitted an exit with no matching entry"
             )
-        if position is not None:
-            self._size_close(intent, position)
-            self._carry_entry_context(intent, position)
+        if position is None:
+            # Named, but not held: the cycle is already over — closed by an exit
+            # QTE sent, or by its own resting bracket (the replay's fill
+            # simulator, the live runner's bracket watch). Without a position
+            # there is nothing to size the close against, and the broker
+            # already closed what it names.
+            raise ValueError(
+                f"{intent.action.value} for {symbol} names cycle {uxid}, which is no longer "
+                "open — its bracket or an earlier exit already closed it"
+            )
+        if intent.action is SignalAction.TP1 and position.tp1_filled:
+            # One partial per cycle. A resting TP1 already filled — booked by the
+            # fill simulator or the bracket watch before the strategy decided on
+            # the bar — and a second would close another share of a position
+            # the broker has already reduced.
+            raise ValueError(
+                f"TP1 for {symbol} cycle {uxid} is already filled — refusing a second partial"
+            )
+        self._size_close(intent, position)
+        self._carry_entry_context(intent, position)
         if intent.risk_percent is None:
             intent.risk_percent = self.sizer.risk_percent
         return uxid

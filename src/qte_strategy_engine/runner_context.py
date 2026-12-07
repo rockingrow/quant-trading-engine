@@ -113,6 +113,9 @@ class RunnerHooks(Protocol):
     async def feed_candle_serialized(self, slot: StrategySlot, candle: Candle) -> None:
         """Feed one closed bar to its slot and let the strategy decide on it."""
 
+    async def apply_bracket(self, slot: StrategySlot, candle: Candle) -> None:
+        """Book the resting-order fills of a bar kept as history, undecided."""
+
 
 def provider_is_synthetic(provider_name: str | None = None) -> bool:
     """Whether *provider_name* invents its prices, as the dev simulator does.

@@ -562,17 +562,50 @@ def test_a_restarted_runner_closes_what_it_was_holding_at_the_right_size():
 
 
 def test_a_close_for_a_cycle_we_no_longer_hold_does_not_disturb_the_current_one():
+    # Built while its cycle was open, committed after that cycle was gone.
     factory = _priced()
+    earlier = _open(factory)
     stale = factory.build(
-        SignalIntent(action=SignalAction.SL, price=2300.0, signal_uxid="AAAAAAAAAAAAAAAA"),
+        SignalIntent(action=SignalAction.SL, price=2300.0, signal_uxid=earlier.signal_uxid),
         symbol="XAUUSD",
         moment=NOW,
+        commit=False,
     )
-    assert stale.signal_uxid == "AAAAAAAAAAAAAAAA"
+    factory.forget_cycle("XAUUSD", earlier.signal_uxid)
 
     current = _open(factory)
     factory.commit(stale)
     assert factory.open_cycle("XAUUSD") == current.signal_uxid
+
+
+def test_a_close_naming_a_cycle_that_is_already_over_is_refused():
+    # Its bracket closed it (the fill simulator, the live bracket watch): there
+    # is nothing to size the close against, and nothing left at the broker.
+    factory = _priced()
+    closed = _open(factory)
+    factory.forget_cycle("XAUUSD", closed.signal_uxid)
+
+    with pytest.raises(ValueError, match="no longer open"):
+        factory.build(
+            SignalIntent(action=SignalAction.SL, price=2300.0, signal_uxid=closed.signal_uxid),
+            symbol="XAUUSD",
+            moment=NOW,
+        )
+
+
+def test_a_second_tp1_on_one_cycle_is_refused():
+    # A resting TP1 already filled and was booked before the strategy decided:
+    # its own TP1 on the same bar would close a second share.
+    factory = _priced()
+    entry = _open(factory, tp1=2340.0)
+    factory.open_position("XAUUSD").tp1_filled = True
+
+    with pytest.raises(ValueError, match="already filled"):
+        factory.build(
+            SignalIntent(action=SignalAction.TP1, price=2340.0, signal_uxid=entry.signal_uxid),
+            symbol="XAUUSD",
+            moment=NOW,
+        )
 
 
 def test_a_rejected_entry_does_not_leave_its_scale_behind_for_the_next_one():
