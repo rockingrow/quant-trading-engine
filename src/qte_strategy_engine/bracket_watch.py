@@ -23,10 +23,14 @@ Postgres through :meth:`DeliveryPipeline.track_cycle`, an ``engine_events`` row
 ``bracket_filled``, and the cycle's Telegram message. It never stages an outbox
 row and never calls the broker — the broker already acted.
 
-The bar is not the broker's tick: what that gets wrong, including a short's
-target booked within a spread of the level, is in
-:mod:`qte_shared.strategies.brackets`. A late backfill that inserts a bar
-between bars already fed is not re-checked either.
+A short's target is bought at the ask, and the bars are bid, so it is booked
+only once the bid clears it by that symbol's margin
+(:meth:`RunnerSettings.short_target_margin`). This is the one place live departs
+from the replay's rule. A target the bid reaches inside the margin is logged and
+left open: if the broker did fill it, the cycle stays here until a later bar
+clears the margin, reaches the stop (and is then booked as a stop), or the
+strategy exits. A late backfill that inserts a bar between bars already fed is
+not re-checked either.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ from qte_shared.strategies.brackets import (
     apply_bar,
     first_bar_to_check,
     is_finished,
+    target_inside_margin,
 )
 from qte_shared.timeframes import bucket_close
 from qte_strategy_engine.db.repository import BRACKET_FILLED_EVENT
@@ -74,6 +79,9 @@ class BracketWatch:
         #: after start, merged history — still tells a legacy cycle's entry bar
         #: (stamped at its *open*) from the bars after it.
         self._entry_staged_at: dict[str, datetime] = {}
+        #: (uxid, target) already reported as reached inside the margin, so a
+        #: price that lingers there is said once.
+        self._reported_inside_margin: set[tuple[str, float]] = set()
 
     @property
     def enabled(self) -> bool:
@@ -154,7 +162,16 @@ class BracketWatch:
 
     async def _apply(self, slot: StrategySlot, position: OpenPosition, candle: Candle) -> bool:
         """Apply one bar to one cycle; persist and report a fill. Whether it ended."""
-        fills = apply_bar(position, open_time=candle.open_time, high=candle.high, low=candle.low)
+        short_margin = self._settings.short_target_margin(slot.symbol, candle.close)
+        fills = apply_bar(
+            position,
+            open_time=candle.open_time,
+            high=candle.high,
+            low=candle.low,
+            short_margin=short_margin,
+        )
+        if not any(bracket_fill.terminal for bracket_fill in fills):
+            self._note_inside_margin(slot, position, candle, short_margin)
         if not fills:
             return False
         position.bracket_checked_through = candle.open_time
@@ -175,6 +192,29 @@ class BracketWatch:
         for bracket_fill in fills:
             await self._report(slot, position, bracket_fill, bar_close)
         return finished
+
+    def _note_inside_margin(
+        self, slot: StrategySlot, position: OpenPosition, candle: Candle, short_margin: float
+    ) -> None:
+        """Say once that a short's target was reached but not by enough to book."""
+        level = target_inside_margin(position, low=candle.low, short_margin=short_margin)
+        if level is None or (position.signal_uxid, level) in self._reported_inside_margin:
+            return
+        self._reported_inside_margin.add((position.signal_uxid, level))
+        log.warning(
+            "Short target %s of %s %s uxid=%s was reached by the bid on the %s bar %s (low %s) "
+            "but not cleared by the %.6g spread margin: not booked. Check the broker; if it "
+            "filled there, this cycle stays open here until price clears the margin or "
+            "reaches the stop",
+            level,
+            slot.strategy.name,
+            slot.symbol,
+            position.signal_uxid,
+            slot.timeframe,
+            candle.open_time.isoformat(),
+            candle.low,
+            short_margin,
+        )
 
     async def _report(
         self,

@@ -84,6 +84,15 @@ created_at DESC`). A cycle older than the bars Redis holds is checked only from
 the oldest one, and the log says so. `QTE_RUNNER__BRACKET_WATCH=off` stops the
 inference; see [architecture notes](architecture.md#why-the-runner-infers-bracket-fills).
 
+A short's target is booked only once the bar's low clears it by a spread margin.
+When the log says a target "was reached by the bid … but not cleared", look at
+the broker: it may or may not have filled. If a symbol's spread is wider than the
+default margin (3 basis points of the price), give it its own price distance:
+
+```
+QTE_RUNNER__BRACKET_SHORT_MARGINS={"XAUUSD": 0.8, "USOIL": 0.08}
+```
+
 ## When NATS is down
 
 Closed candles are staged in Redis before they are published, and a staged

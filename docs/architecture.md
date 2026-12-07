@@ -853,11 +853,21 @@ cycle's entry. It books the fill and sends nothing: the broker already acted.
 What the bid bar can say, on the MT5 feed: a long's stop and targets fill at
 the bid, which the bar records, and a rising ask reaches a short's stop before
 the bid does. **A short's target is the exception.** It is a buy filled at the
-ask, and a falling bid reaches the level first, so a low within one spread of the
-target books a fill the broker has not made. If price turns there, the broker
-still holds a short QTE has dropped: no later strategy exit or weekend flat is
-sent for it, and only its resting stop and target protect it. A feed whose bars
-are not bid prices widens this by their distance from the bid.
+ask, and a falling bid reaches the level first. Booking a bare touch would drop a
+short the broker still holds: no later strategy exit or weekend flat would be
+sent for it. So the watch books it only once the bid has cleared the target by a
+spread margin — a price distance per symbol (`QTE_RUNNER__BRACKET_SHORT_MARGINS`),
+else `QTE_RUNNER__BRACKET_SHORT_MARGIN_BPS` of the price, with wider built-in
+distances for `USOIL` and `XAGUSD`. This is the one place the live book departs from the
+replay's rule.
+
+The margin is wrong in the other direction by design. A target the broker fills
+inside it is not booked: the runner logs a warning once, and the cycle stays open
+until a later bar clears the margin, price reaches the stop (booked, then, as a
+stop the broker never filled), or the strategy exits. A spread wider than the
+margin — a rollover, a news print — can still book a short early, and a feed
+whose bars are not bid prices is off by their distance from the bid, on long
+targets too.
 
 What it cannot see: a level decided on a tick the bar does not show (inside a
 spread, through a gap); a late backfill that inserts a bar between bars already

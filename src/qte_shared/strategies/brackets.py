@@ -22,10 +22,10 @@ What the raw bar can and cannot say live, on MT5's bid bars:
 * a long's stop and targets are sells, filled at the bid the bar records;
 * a short's are buys, filled at the ask. A rising ask reaches the stop before the
   bid does, so the broker fills no later than the bar shows it;
-* a falling **bid reaches a short's target before the ask does**. A low within
-  one spread of the target books a fill the broker has not made. If price turns
-  there, the broker still holds a short this book has dropped, protected only by
-  its resting orders. This is a known limit of the rule, not covered here.
+* a falling **bid reaches a short's target before the ask does**, so a bare touch
+  would book a fill the broker has not made and drop a short it still holds. A
+  caller reading bid bars passes ``short_margin``, the spread the bid has to
+  clear the target by. It is zero by default, which is the replay's own rule.
 """
 
 from __future__ import annotations
@@ -63,6 +63,15 @@ def touched(level: float | None, direction: int, high: float, low: float, *, is_
     return low <= level if stop_below else high >= level
 
 
+def _target_reached(
+    level: float | None, direction: int, high: float, low: float, short_margin: float
+) -> bool:
+    """A target's touch rule; a short's has to be cleared by *short_margin*."""
+    if level is not None and direction == -1:
+        level -= short_margin
+    return touched(level, direction, high, low, is_stop=False)
+
+
 def _direction(position: OpenPosition) -> int | None:
     if position.action is SignalAction.LONG:
         return 1
@@ -72,7 +81,12 @@ def _direction(position: OpenPosition) -> int | None:
 
 
 def apply_bar(
-    position: OpenPosition, *, open_time: datetime, high: float, low: float
+    position: OpenPosition,
+    *,
+    open_time: datetime,
+    high: float,
+    low: float,
+    short_margin: float = 0.0,
 ) -> list[BracketFill]:
     """Book whatever of *position*'s bracket the bar filled; mutate it in place.
 
@@ -80,7 +94,8 @@ def apply_bar(
     nothing. After a terminal fill the caller ends the cycle. A cycle restored
     without a size (``remaining is None``) still ends on its stop or its last
     target; a first target on it is recorded and moves the stop, but closes no
-    known amount.
+    known amount. *short_margin*, in price units, is how far below a short's
+    target the bar's low has to reach; stops and longs ignore it.
     """
     direction = _direction(position)
     if direction is None:
@@ -104,7 +119,7 @@ def apply_bar(
     if (
         position.tp1 is not None
         and not position.tp1_filled
-        and touched(position.tp1, direction, high, low, is_stop=False)
+        and _target_reached(position.tp1, direction, high, low, short_margin)
     ):
         closed = None
         if position.remaining is not None and position.quantity is not None:
@@ -127,7 +142,9 @@ def apply_bar(
         if finished:
             return fills
 
-    if position.tp2 is not None and touched(position.tp2, direction, high, low, is_stop=False):
+    if position.tp2 is not None and _target_reached(
+        position.tp2, direction, high, low, short_margin
+    ):
         fills.append(
             BracketFill(
                 action=SignalAction.TP2,
@@ -139,6 +156,24 @@ def apply_bar(
         )
         position.remaining = 0.0 if position.remaining is not None else None
     return fills
+
+
+def target_inside_margin(
+    position: OpenPosition, *, low: float, short_margin: float
+) -> float | None:
+    """A short's pending target the bid reached without clearing the margin.
+
+    Nothing says whether the broker's ask got there, so the cycle stays booked
+    open; a caller reports it rather than guessing. ``None`` for a long, and for
+    a bar that stayed above every pending target or cleared it.
+    """
+    if _direction(position) != -1:
+        return None
+    pending = [None if position.tp1_filled else position.tp1, position.tp2]
+    for level in pending:
+        if level is not None and level - short_margin < low <= level:
+            return level
+    return None
 
 
 def is_finished(fills: list[BracketFill], position: OpenPosition) -> bool:
@@ -172,4 +207,11 @@ def first_bar_to_check(
     return lambda open_time: open_time >= opened_at
 
 
-__all__ = ["BracketFill", "apply_bar", "first_bar_to_check", "is_finished", "touched"]
+__all__ = [
+    "BracketFill",
+    "apply_bar",
+    "first_bar_to_check",
+    "is_finished",
+    "target_inside_margin",
+    "touched",
+]

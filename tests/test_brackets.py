@@ -16,7 +16,12 @@ import pytest
 
 from qte_backtest.execution import FillSimulator
 from qte_shared.models import OpenPosition, SignalAction
-from qte_shared.strategies.brackets import apply_bar, first_bar_to_check, is_finished
+from qte_shared.strategies.brackets import (
+    apply_bar,
+    first_bar_to_check,
+    is_finished,
+    target_inside_margin,
+)
 
 ENTRY_BAR_OPEN = datetime(2026, 5, 4, 10, 0, tzinfo=UTC)
 ENTRY_DECIDED = ENTRY_BAR_OPEN + timedelta(minutes=15)
@@ -198,3 +203,43 @@ def test_the_live_book_walks_every_bar_as_the_replay_does(seed):
         assert is_finished(fills, booked) == (bool(fills) and not simulated.is_open)
         if not simulated.is_open:
             break
+
+
+# ── A short's target and the spread ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("low", "expected"),
+    [(90.0, []), (89.51, []), (89.5, [SignalAction.TP2]), (88.0, [SignalAction.TP2])],
+)
+def test_a_shorts_target_has_to_be_cleared_by_the_margin(low, expected):
+    position = cycle(SignalAction.SHORT)
+    fills = apply_bar(position, open_time=FIRST_BAR, high=101.0, low=low, short_margin=0.5)
+
+    assert [fill.action for fill in fills] == expected
+    # The level booked is where the order rested, not the margin below it.
+    assert all(fill.level == 90.0 for fill in fills)
+
+
+def test_the_margin_leaves_stops_and_long_targets_alone():
+    stopped = apply_bar(
+        cycle(SignalAction.SHORT), open_time=FIRST_BAR, high=105.0, low=99.0, short_margin=0.5
+    )
+    reached = apply_bar(
+        cycle(SignalAction.LONG), open_time=FIRST_BAR, high=110.0, low=99.0, short_margin=0.5
+    )
+
+    assert [fill.action for fill in stopped] == [SignalAction.SL]
+    assert [fill.action for fill in reached] == [SignalAction.TP2]
+
+
+def test_a_target_reached_inside_the_margin_is_named():
+    position = cycle(SignalAction.SHORT, tp1=96.0, tp1_percent=50.0)
+
+    assert target_inside_margin(position, low=95.8, short_margin=0.5) == 96.0
+    assert target_inside_margin(position, low=96.2, short_margin=0.5) is None
+    assert target_inside_margin(position, low=95.5, short_margin=0.5) is None
+    position.tp1_filled = True
+    assert target_inside_margin(position, low=95.8, short_margin=0.5) is None
+    assert target_inside_margin(position, low=89.8, short_margin=0.5) == 90.0
+    assert target_inside_margin(cycle(SignalAction.LONG), low=89.8, short_margin=0.5) is None

@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bracket_filled` is written, Telegram marks the close as inferred, and
   `/history` lists it by its fill. `QTE_RUNNER__BRACKET_WATCH=off` disables it.
   The cycle record gains an optional `bracket_checked_through`; no migration.
+  One departure from the simulator: a short's target is a buy filled at the ask
+  while the bars are bid, so it is booked only once the bid clears it by a spread
+  margin (`QTE_RUNNER__BRACKET_SHORT_MARGIN_BPS`, 3 by default, or a price
+  distance per symbol in `QTE_RUNNER__BRACKET_SHORT_MARGINS`). A target reached
+  inside the margin is logged and left open.
 - **A strategy's exit can no longer re-close what its bracket already took.**
   The signal factory now refuses, in the replay and live alike, a close that
   names a cycle no longer open — it went out with the strategy's own unscaled

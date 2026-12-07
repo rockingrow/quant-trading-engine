@@ -462,3 +462,75 @@ async def test_the_strategys_own_exit_after_a_booked_fill_is_not_sent(action, hi
         assert held.remaining == pytest.approx(entered * 0.7), "TP1 booked once"
     else:
         assert held is None
+
+
+# ── A short's target is bought at the ask ────────────────────────────────
+
+
+async def enter_short(runner, slot, **levels):
+    await runner.emit(
+        slot,
+        SignalIntent(action=SignalAction.SHORT, price=2000.0, sl=2010.0, tp2=1970.0, **levels),
+        fallback_price=2000.0,
+        moment=ENTRY_DECIDED,
+    )
+    return slot.factory.open_cycle("XAUUSD")
+
+
+async def test_a_bid_touch_of_a_short_target_is_reported_and_not_booked(caplog):
+    runner, slot = watched_runner()
+    uxid = await enter_short(runner, slot)
+
+    # Two bars reaching 1970 by less than the margin (about 0.6 at this price).
+    for bar_index in range(2):
+        await runner.feed_candle_serialized(
+            slot, make_bar(ENTRY_DECIDED + bar_index * BAR_SPAN, high=1999.0, low=1969.8)
+        )
+
+    assert slot.factory.open_cycle("XAUUSD") == uxid
+    assert runner.events.named("bracket_filled") == []
+    warnings = [record for record in caplog.records if "not cleared by" in record.getMessage()]
+    assert len(warnings) == 1, "a price lingering there is said once"
+
+    await runner.feed_candle_serialized(
+        slot, make_bar(ENTRY_DECIDED + 2 * BAR_SPAN, high=1975.0, low=1968.0)
+    )
+    assert slot.factory.open_cycle("XAUUSD") is None
+    (filled,) = runner.events.named("bracket_filled")
+    assert filled["payload"]["action"] == "TP2" and filled["payload"]["level"] == 1970.0
+
+
+async def test_a_symbols_own_margin_replaces_the_fallback():
+    runner, slot = watched_runner()
+    runner.bracket_watch._settings = RunnerSettings(bracket_short_margins={"xauusd": 5.0})
+    uxid = await enter_short(runner, slot)
+
+    await runner.feed_candle_serialized(slot, make_bar(ENTRY_DECIDED, high=1999.0, low=1968.0))
+
+    assert slot.factory.open_cycle("XAUUSD") == uxid
+    assert runner.events.named("bracket_filled") == []
+
+
+def test_the_short_margin_per_symbol():
+    defaults = RunnerSettings()
+    assert defaults.short_target_margin("XAUUSD", 2000.0) == pytest.approx(0.6)
+    assert defaults.short_target_margin("usoil", 60.0) == 0.06
+    assert defaults.short_target_margin("XAGUSD", 46.0) == 0.045
+    assert (
+        RunnerSettings(bracket_short_margins={"USOIL": 0.1}).short_target_margin("USOIL", 60.0)
+        == 0.1
+    )
+    assert RunnerSettings(bracket_short_margin_bps=0).short_target_margin("XAUUSD", 2000.0) == 0
+
+
+def test_the_short_margins_are_read_from_the_environment(monkeypatch):
+    monkeypatch.setenv("QTE_RUNNER__BRACKET_SHORT_MARGINS", '{"USTEC": 4.0}')
+    assert RunnerSettings().short_target_margin("USTEC", 26000.0) == 4.0
+
+
+@pytest.mark.parametrize("distance", [-1.0, float("nan"), float("inf")])
+def test_a_margin_that_is_not_a_distance_is_refused(distance):
+    with pytest.raises(ValueError):
+        RunnerSettings(bracket_short_margins={"XAUUSD": distance})
+    with pytest.raises(ValueError):
+        RunnerSettings(bracket_short_margin_bps=distance)
