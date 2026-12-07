@@ -100,6 +100,12 @@ class RunnerSettings(BaseSettings):
     #: repository that is not mounted, and a half-mounted
     #: ``__strategies__/`` must not flatten the book.
     close_orphan_positions: Literal["off", "warn", "close"] = "close"
+    #: Whether the runner books the fills of each cycle's resting bracket from
+    #: its own bars — see :mod:`qte_strategy_engine.bracket_watch`. The broker
+    #: fills a stop or a target without telling QTE, so off leaves every such
+    #: cycle open in QTE's book forever. Nothing is ever sent either way; this
+    #: is the kill switch, not a mode.
+    bracket_watch: Literal["on", "off"] = "on"
 
 
 runner_settings = RunnerSettings()

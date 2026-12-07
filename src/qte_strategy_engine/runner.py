@@ -114,6 +114,7 @@ from qte_shared.timeframes import (
     bucket_close,
     normalize_timeframe,
 )
+from qte_strategy_engine.bracket_watch import BracketWatch
 from qte_strategy_engine.broker_sink import BrokerSink
 from qte_strategy_engine.control_plane import ControlPlane, RunnerIdentity
 from qte_strategy_engine.db import OpenPositionRepository, SignalRepository
@@ -217,6 +218,7 @@ class StrategyRunner:
         self.delivery = DeliveryPipeline(self.context, self, settings=self._settings)
         self.recovery = PositionRecovery(self.context, self, self.delivery, settings=self._settings)
         self.history = HistorySync(self.context, self, settings=self._settings)
+        self.bracket_watch = BracketWatch(self.context, self.delivery, settings=self._settings)
         self.control = ControlPlane(
             self.context,
             self,
@@ -607,6 +609,13 @@ class StrategyRunner:
                 candles = [candle for candle in candles if candle.open_time <= decided]
             strategy_slot.buffer.extend(candles)
             await self.recovery.restore_position(strategy_slot)
+            # Before anything decides on this pair: a stop or target the broker
+            # filled while this runner was down is booked now, so the cycle is
+            # not carried into the catch-up as if it were still open.
+            restored_ids = strategy_slot.factory.open_cycles(strategy_slot.symbol)
+            if restored_ids and self.bracket_watch.enabled:
+                staged_at = await self.signals.entry_staged_at(restored_ids)
+                await self.bracket_watch.walk_restored(strategy_slot, staged_at)
             log.info(
                 "Warm-up %s/%s %s: %d/%d candles from Redis",
                 strategy_slot.strategy.name,
@@ -683,6 +692,10 @@ class StrategyRunner:
         # costs this one decision, where recording afterwards would let the next
         # start's catch-up decide the same bar a second time.
         await self.history.record_decided(slot, candle)
+        # Before the warm-up, the bar gate and the paused-delivery checks: the
+        # broker fills its resting orders whatever this runner is doing, and the
+        # strategy must be asked with a filled cycle already gone.
+        await self.bracket_watch.apply_bar(slot, candle)
 
         if not slot.is_warm:
             log.debug(
@@ -764,6 +777,10 @@ class StrategyRunner:
             # After the strategy's own exits, not before them: a bar that hit
             # the stop stopped out, and the flat is what is left over.
             await self._flatten_for_the_weekend(slot, candle.close, decided_at)
+
+    async def apply_bracket(self, slot: StrategySlot, candle: Candle) -> None:
+        """Book the resting-order fills of a bar that joins the window undecided."""
+        await self.bracket_watch.apply_bar(slot, candle)
 
     async def _bar_is_gated(self, slot: StrategySlot) -> bool:
         """Whether this pair is paused, re-read from Redis for this bar.

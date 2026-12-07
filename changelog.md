@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A cycle the broker's stop or target closed now leaves QTE's book.** QTE takes
+  no execution feedback and a strategy sends nothing when its own bracket
+  fills, so a cycle left the live book only when QTE itself sent a close: every
+  one a resting SL, TP1 or TP2 filled stayed open in the runner, Redis,
+  `open_positions`, `/history` and Telegram for good, while the replay dropped
+  it. The runner now applies each closed bar to every open cycle's bracket with
+  the fill simulator's own rule — live, caught up, kept as history, and on start
+  over the bars Redis holds since a restored cycle's entry — and books the fill
+  without sending anything: the cycle closes or shrinks, an `engine_events` row
+  `bracket_filled` is written, Telegram marks the close as inferred, and
+  `/history` lists it by its fill. `QTE_RUNNER__BRACKET_WATCH=off` disables it.
+  The cycle record gains an optional `bracket_checked_through`; no migration.
+- **A strategy's exit can no longer re-close what its bracket already took.**
+  The signal factory now refuses, in the replay and live alike, a close that
+  names a cycle no longer open — it went out with the strategy's own unscaled
+  size for a position the broker had already closed — and a second `TP1` on a
+  cycle whose `TP1` already filled, which closed another share of a position
+  the broker had already reduced. Both are dropped with a warning, as every
+  refused intent is.
 - **A redeploy no longer strands the ingestion ownership claim and refuses every
   container that follows.** `data-ingestion` carried no `stop_grace_period`, so
   Docker killed it ten seconds into a shutdown that cancels the flush and

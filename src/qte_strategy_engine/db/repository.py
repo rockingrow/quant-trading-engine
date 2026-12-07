@@ -8,10 +8,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import delete, func, or_, select, tuple_, update
+from sqlalchemy import DateTime, cast, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 
 from qte_shared.config import settings
+from qte_shared.db.models import EngineEvent
 from qte_shared.db.session import Database, get_database
 from qte_shared.logging_setup import get_logger
 from qte_shared.models import BrokerSignal, OpenPosition, SignalAction
@@ -26,6 +27,9 @@ from qte_strategy_engine.delivery_status import PREDECESSORS, UNFINISHED, Delive
 log = get_logger(__name__)
 
 OUTBOX_CONTEXT_KEY = "__qte_outbox__"
+#: The engine event :mod:`qte_strategy_engine.bracket_watch` writes for each
+#: fill it books — the only record of a close QTE did not send.
+BRACKET_FILLED_EVENT = "bracket_filled"
 
 
 class SignalRepository:
@@ -248,6 +252,36 @@ class SignalRepository:
             return {}
         return {row.signal_uxid: row.timeframe for row in rows if row.timeframe}
 
+    async def entry_staged_at(self, cycle_ids: Sequence[str]) -> dict[str, datetime]:
+        """When each named cycle's delivered entry was written to the outbox.
+
+        What places a cycle's entry bar for :mod:`qte_shared.strategies.brackets`:
+        a cycle opened before signals were stamped at their bar's close carries
+        the entry bar's *open* time as ``opened_at``, which cannot tell the entry
+        bar from the first bar after it. The outbox row's ``created_at`` is
+        after the entry bar closed under every build. An unreadable table
+        answers empty, and the walk falls back to ``opened_at``.
+        """
+        if not cycle_ids:
+            return {}
+        entries = tuple(action.value for action in (SignalAction.LONG, SignalAction.SHORT))
+        statement = (
+            select(SignalAudit.signal_uxid, func.min(SignalAudit.created_at))
+            .where(
+                SignalAudit.namespace == self._namespace,
+                SignalAudit.signal_uxid.in_(tuple(cycle_ids)),
+                SignalAudit.action.in_(entries),
+            )
+            .group_by(SignalAudit.signal_uxid)
+        )
+        try:
+            async with self._db.session() as session:
+                rows = (await session.execute(statement)).all()
+        except Exception as exc:  # noqa: BLE001 - logged at ERROR; the read answers empty
+            log.error("Could not read the entry times of %d cycle(s): %s", len(cycle_ids), exc)
+            return {}
+        return {uxid: staged for uxid, staged in rows if staged is not None}
+
     async def closed_cycles(
         self, *, limit: int = 10, offset: int = 0
     ) -> tuple[list[ClosedCycle], int]:
@@ -276,11 +310,35 @@ class SignalRepository:
         still_open = select(OpenPositionRow.signal_uxid).where(
             OpenPositionRow.namespace == self._namespace
         )
+        # A cycle the broker's own bracket closed has no closing row here — QTE
+        # sent nothing — so its close is read from the `bracket_filled` events
+        # the runner wrote, or it would sort by its entry and show no exit.
+        bracket_uxid = EngineEvent.payload["signal_uxid"].astext
+        bracket_closes = (
+            select(
+                bracket_uxid.label("signal_uxid"),
+                # When the bar closed, not when the event was written: a fill
+                # the start-up walk books days late still sorts where it happened.
+                func.max(
+                    cast(EngineEvent.payload["filled_by"].astext, DateTime(timezone=True))
+                ).label("filled_at"),
+            )
+            .where(
+                EngineEvent.namespace == self._namespace,
+                EngineEvent.event == BRACKET_FILLED_EVENT,
+            )
+            .group_by(bracket_uxid)
+            .subquery()
+        )
+        closed_at = func.greatest(
+            func.max(SignalAudit.created_at), func.max(bracket_closes.c.filled_at)
+        )
         closed = (
             select(
                 SignalAudit.signal_uxid.label("signal_uxid"),
-                func.max(SignalAudit.created_at).label("closed_at"),
+                closed_at.label("closed_at"),
             )
+            .outerjoin(bracket_closes, bracket_closes.c.signal_uxid == SignalAudit.signal_uxid)
             .where(
                 SignalAudit.namespace == self._namespace,
                 SignalAudit.signal_uxid.in_(entered_cycles),
@@ -288,7 +346,7 @@ class SignalRepository:
             )
             .group_by(SignalAudit.signal_uxid)
         )
-        page = closed.order_by(func.max(SignalAudit.created_at).desc()).limit(limit).offset(offset)
+        page = closed.order_by(closed_at.desc()).limit(limit).offset(offset)
 
         try:
             async with self._db.session() as session:
@@ -314,6 +372,21 @@ class SignalRepository:
                     .scalars()
                     .all()
                 )
+                fills = (
+                    (
+                        await session.execute(
+                            select(EngineEvent.payload)
+                            .where(
+                                EngineEvent.namespace == self._namespace,
+                                EngineEvent.event == BRACKET_FILLED_EVENT,
+                                bracket_uxid.in_(cycle_ids),
+                            )
+                            .order_by(EngineEvent.created_at.asc())
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
         except Exception as exc:  # noqa: BLE001 - logged at ERROR; the read answers empty
             log.error("Could not list closed cycles: %s", exc)
             return [], 0
@@ -321,7 +394,13 @@ class SignalRepository:
         by_cycle: dict[str, list[SignalAudit]] = {cycle_id: [] for cycle_id in cycle_ids}
         for row in rows:
             by_cycle.setdefault(row.signal_uxid, []).append(row)
-        return [_as_closed_cycle(cycle_id, by_cycle[cycle_id]) for cycle_id in cycle_ids], total
+        fills_by_cycle: dict[str, list[dict]] = {cycle_id: [] for cycle_id in cycle_ids}
+        for payload in fills:
+            fills_by_cycle.setdefault(str(payload.get("signal_uxid")), []).append(payload)
+        return [
+            _as_closed_cycle(cycle_id, by_cycle[cycle_id], fills_by_cycle[cycle_id])
+            for cycle_id in cycle_ids
+        ], total
 
 
 def _signal_row(
@@ -497,22 +576,41 @@ class ClosedCycle:
     actions: int
 
 
-def _as_closed_cycle(cycle_id: str, rows: list[SignalAudit]) -> ClosedCycle:
-    """Fold one cycle's rows, oldest first, into the row a table prints."""
+def _as_closed_cycle(
+    cycle_id: str, rows: list[SignalAudit], fills: Sequence[dict] = ()
+) -> ClosedCycle:
+    """Fold one cycle's rows, oldest first, into the row a table prints.
+
+    *fills* are the cycle's ``bracket_filled`` payloads, oldest first. A
+    terminal one is the close: once the runner books it the cycle is gone, so
+    no row QTE sent can follow it.
+    """
     entry = next((row for row in rows if row.action in {"LONG", "SHORT"}), rows[0])
     closing = rows[-1]
+    closed_at = closing.signal_time or closing.created_at
+    closed_by = closing.action
+    exit_price = closing.price
+    terminal = [fill for fill in fills if fill.get("terminal")]
+    if terminal:
+        last_terminal = terminal[-1]
+        closed_by = str(last_terminal.get("action") or closed_by)
+        exit_price = last_terminal.get("level", exit_price)
+        try:
+            closed_at = datetime.fromisoformat(str(last_terminal.get("filled_by")))
+        except ValueError:
+            pass
     return ClosedCycle(
         signal_uxid=cycle_id,
         strategy=entry.strategy,
         symbol=entry.symbol,
         timeframe=entry.timeframe,
         opened_at=entry.signal_time,
-        closed_at=closing.signal_time or closing.created_at,
-        closed_by=closing.action,
+        closed_at=closed_at,
+        closed_by=closed_by,
         entry_price=entry.price,
-        exit_price=closing.price,
+        exit_price=exit_price,
         quantity=entry.quantity,
-        actions=len(rows),
+        actions=len(rows) + len(fills),
     )
 
 

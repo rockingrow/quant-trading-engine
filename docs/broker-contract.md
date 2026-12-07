@@ -358,3 +358,17 @@ change together.
   `TRADE` subject and land in *its* database. Reconciling QTE's `signals` table
   against the broker's is a deliberate cross-check between two independent
   records, not a gap to be closed by wiring them together.
+- It does not send anything when the broker's resting bracket fills. The entry
+  carries `sl`, `tp1` and `tp2`; the broker rests them and fills them on its own,
+  and a strategy whose bracket filled sends no close. QTE still has to know the
+  cycle is over — otherwise it stays open in the runner's book, Redis,
+  `open_positions` and Telegram for good — so the runner **infers** the fill
+  from its own closed bars with the fill simulator's rule (stop before target on
+  a bar that covers both; TP1 takes its share of the entry size and moves the
+  stop for the *next* bar) and books it: the cycle leaves or shrinks, an
+  `engine_events` row `bracket_filled` is written, and the Telegram message
+  says the close was inferred. Nothing is staged in the outbox and nothing is
+  published. A strategy's own exit for what its bracket already took — a
+  close naming a cycle no longer open, a second `TP1` — is refused by the
+  factory, in the replay and live alike. Where the inference can be wrong, and what
+  it cannot see: [architecture notes](architecture.md#why-the-runner-infers-bracket-fills).
