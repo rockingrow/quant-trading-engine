@@ -189,8 +189,10 @@ of at most one phone screen (sized to an iPhone 14 Pro at the default text size)
 with ◀ Prev and Next ▶ underneath. The pages hold what the command answered when
 it ran: turning one never runs the command again, so send it again for fresh
 numbers. The bot keeps them in memory, so after a restart an old button says the
-list has expired. `/closed` is the exception: it reads its page from Postgres on
-every press.
+list has expired. What was refused or failed — a position a FLAT could not close,
+a strategy that raised in a drill, a series that did not warm — is listed first
+and counted under every page. `/closed` is the exception: it reads its page from
+Postgres on every press.
 
 `/strategies` is the one command that asks neither the runner nor a database. It
 scans the `__strategies__/` mount and, for every strategy folder, prints one

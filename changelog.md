@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the lines the phone draws, turned in place with Prev/Next. Turning a page
   never repeats the command; after a bot restart the button says the list has
   expired. `/closed` shows 8 rows a page instead of 10, and `/strategies` lists
-  every published strategy instead of counting those past the fortieth.
+  every published strategy instead of counting those past the fortieth. What
+  `/flat`, `/demo` or `/warmup` refused or failed is now listed first and
+  counted under every page, so it cannot wait unseen behind Next.
 
 ### Fixed
 

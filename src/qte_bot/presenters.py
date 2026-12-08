@@ -79,8 +79,13 @@ MAX_PROBLEM_CHARS = 160
 
 
 def problem(failure: Any) -> str:
-    """An error as a reply repeats it: escaped, then cut."""
-    return clipped(escaped(failure), MAX_PROBLEM_CHARS, marker="…")
+    """An error, or an operator's own words, as a reply repeats them.
+
+    Put on one line, escaped, then cut: a pasted block would otherwise be as
+    tall as it has lines, in a headline every page repeats.
+    """
+    one_line = " ".join(str(failure).split())
+    return clipped(escaped(one_line), MAX_PROBLEM_CHARS, marker="…")
 
 
 def _paused_names(gate_payload: dict[str, Any]) -> list[str]:
@@ -369,7 +374,11 @@ def flat_confirmation(scope: dict[str, Any], namespace: str, open_count: int) ->
 
 
 def flat_result(reply: dict[str, Any], scope: dict[str, Any]) -> Paginator:
-    """What the runner managed, and what it refused and why."""
+    """What the runner refused and why, then what it managed.
+
+    Refusals come first, and the footer counts them on every page: a position
+    still open must not wait behind a Next button.
+    """
     if reply.get("error"):
         return Paginator(f"{em.WARNING} {problem(reply['error'])}")
     closed = reply.get("closed") or []
@@ -380,21 +389,22 @@ def flat_result(reply: dict[str, Any], scope: dict[str, Any]) -> Paginator:
         sections=[
             TextSection(
                 [
-                    f"· {escaped(row.get('symbol'))} {escaped(row.get('strategy'))} "
-                    f"<code>{escaped(row.get('signal_uxid'))}</code>"
-                    for row in closed
-                ],
-                heading=f"{em.CONFIRM} Closed {len(closed)}:",
-            ),
-            TextSection(
-                [
                     f"· {escaped(row.get('symbol'))} {escaped(row.get('strategy'))}: "
                     f"{problem(row.get('reason'))}"
                     for row in refused
                 ],
                 heading=f"{em.WARNING} Not closed ({len(refused)}):",
             ),
-        ]
+            TextSection(
+                [
+                    f"· {escaped(row.get('symbol'))} {escaped(row.get('strategy'))} "
+                    f"<code>{escaped(row.get('signal_uxid'))}</code>"
+                    for row in closed
+                ],
+                heading=f"{em.CONFIRM} Closed {len(closed)}:",
+            ),
+        ],
+        footer=f"{em.WARNING} {len(refused)} NOT closed · {len(closed)} closed" if refused else "",
     )
 
 
@@ -416,7 +426,7 @@ def gate_result(
 
 
 def warmup_result(reply: dict[str, Any], namespace: str) -> Paginator:
-    """``/warmup``: what each series holds now, and what failed."""
+    """``/warmup``: what failed, then what each series holds now."""
     warmed = reply.get("warmed") or []
     unknown = reply.get("unknown") or []
     if not warmed:
@@ -446,10 +456,13 @@ def warmup_result(reply: dict[str, Any], namespace: str) -> Paginator:
             if row.get("error")
         ]
     )
+    footer = _unknown_line(unknown)
+    if failures.entries:
+        footer = f"{em.WARNING} {len(failures.entries)} series failed{footer}"
     return Paginator(
         header("Warm-up requested", namespace),
-        [table, failures],
-        footer=_unknown_line(unknown).lstrip("\n"),
+        [failures, table],
+        footer=footer.lstrip("\n"),
     )
 
 
@@ -590,6 +603,7 @@ def data_providers(plans: dict[str, MarketDataPlan], namespace: str) -> Paginato
                 ("Symbol", "Market", "Timeframes"),
                 [(feed.symbol, feed.market, ", ".join(feed.timeframes)) for feed in plan.feeds],
                 max_widths=(12, 8, 24),
+                heading=f"<b>Symbols</b> · {escaped(provider)}",
             )
         )
         sections.append(
@@ -683,10 +697,14 @@ def demo_result(
             "none of the four regimes, which is ordinary — the transport is what was tested.</i>"
         )
     delivered = sum(1 for delivery in deliveries if delivery.delivered)
+    footer = f"{delivered} of {len(deliveries) + len(failures)} fired"
+    if problems:
+        footer += f" · {em.WARNING} {len(problems)} problem(s)"
+    # Problems lead, so a clean-looking first page means a clean drill.
     return Paginator(
         title,
-        [TextSection(fired_entries), TextSection(problems), TextSection(closing_notes)],
-        footer=f"{delivered} of {len(deliveries) + len(failures)} fired",
+        [TextSection(problems), TextSection(fired_entries), TextSection(closing_notes)],
+        footer=footer,
     )
 
 

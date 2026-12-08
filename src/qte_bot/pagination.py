@@ -16,7 +16,7 @@ Two consequences worth knowing:
   Turning a page never repeats the command — a FLAT report or a demo drill must
   not run again — and after a restart of the bot a button says the list expired.
 * ``/closed`` is the exception: its rows are paged by Postgres, so it asks for
-  one screenful at a time and only borrows the buttons from here.
+  one screenful at a time, sends it whole and only borrows the buttons from here.
 """
 
 from __future__ import annotations
@@ -44,6 +44,9 @@ CALLBACK_PREFIX = "pg"
 
 #: Replies whose pages stay turnable. The oldest is forgotten first.
 STORED_REPLIES = 200
+
+#: Added to a section's heading on the pages it carries over to.
+CONTINUED_MARK = " (cont.)"
 
 _MARKUP_TAG = re.compile(r"<[^>]*>")
 
@@ -114,9 +117,16 @@ class Section(ABC):
         self.heading = heading
         self.starts_page = starts_page
 
+    def titled(self, *, continued: bool) -> str:
+        """The heading as a page prints it; empty when the section has none."""
+        if not self.heading or not continued:
+            return self.heading
+        return f"{self.heading}{CONTINUED_MARK}"
+
     def overhead(self, screen: Screen) -> int:
         """Lines every page spends on this section before its first entry."""
-        return screen.prose_height(self.heading)
+        # Measured at its longest, so a carried-over page is never a line over.
+        return screen.prose_height(self.titled(continued=True))
 
     @abstractmethod
     def height(self, screen: Screen, list_entry: Any) -> int:
@@ -292,18 +302,28 @@ class Paginator:
                 used_lines += line_cost
             page_blocks[-1].append(self._block(section, page_entries, continued))
 
-        return [
-            "\n".join(page_part for page_part in [self.headline, *blocks, self.footer] if page_part)
-            for blocks in page_blocks
-        ]
+        return [self._framed(blocks) for blocks in page_blocks]
+
+    def _framed(self, blocks: list[str]) -> str:
+        """One message: *blocks* between the headline and the footer."""
+        page_parts = [self.headline, *blocks, self.footer]
+        return "\n".join(page_part for page_part in page_parts if page_part)
 
     @staticmethod
     def _block(section: Section, page_entries: list[Any], continued: bool) -> str:
         content = section.render(page_entries)
-        if not section.heading:
-            return content
-        heading = f"{section.heading} (cont.)" if continued else section.heading
-        return f"{heading}\n{content}"
+        heading = section.titled(continued=continued)
+        return f"{heading}\n{content}" if heading else content
+
+    def render_whole(self) -> str:
+        """Everything in one message, however tall, for a reply its source pages.
+
+        A database page is already the cut: cutting it again would leave rows
+        that no button reaches.
+        """
+        return self._framed(
+            [self._block(section, section.entries, False) for section in self.sections]
+        )
 
     def render_page(self, number: int) -> str:
         """Page *number* (from 0), marked with where it sits when there are several."""

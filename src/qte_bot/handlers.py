@@ -125,7 +125,7 @@ async def _closed_page(engine: EngineClient, *, offset: int) -> dict[str, Any]:
         cycles, engine.namespace, number=number, page_count=page_count, closed_total=total
     )
     return {
-        "text": listing.render_page(0),
+        "text": listing.render_whole(),
         "reply_markup": page_keyboard(
             number, page_count, lambda target: f"closed:{target * per_page}"
         ),

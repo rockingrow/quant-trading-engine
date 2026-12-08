@@ -18,13 +18,16 @@ from qte_bot.pagination import (
     BoxSection,
     PageStore,
     Paginator,
+    Screen,
     TableSection,
     TextSection,
     page_keyboard,
 )
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
+from qte_shared.models import BrokerSignal, PositionBlock, SignalAction
 from qte_shared.strategies.mapping import Pairing, SymbolMapping
 from qte_strategy_engine.db import ClosedCycle
+from qte_strategy_engine.demo_signal import SYNTHETIC, DemoDelivery, DemoSignal
 
 NAMESPACE = "prod.live.mt5"
 #: As long as the names a real mount publishes: each one wraps on a phone.
@@ -43,6 +46,30 @@ def height_of(page_text: str) -> int:
             line_total += IPHONE_14_PRO.prose_height(text_line) or 1
         inside = (inside or opens_block) and not closes
     return line_total
+
+
+def demo_delivery(
+    strategy_name: str,
+    *,
+    delivery_error: str = "",
+    strategy_error: str = "",
+    source: str = SYNTHETIC,
+) -> DemoDelivery:
+    signal = BrokerSignal(
+        strategy=strategy_name,
+        symbol="XAUUSD",
+        timeframe="M15",
+        position=PositionBlock(action=SignalAction.LONG, price=2400.0, quantity=0.41, sl=2388.0),
+    )
+    demo_signal = DemoSignal(
+        pair=None,  # type: ignore[arg-type]  # the presenter reads the payload only
+        signal=signal,
+        source=source,
+        strategy_error=strategy_error,
+    )
+    return DemoDelivery(
+        demo=demo_signal, subject=f"SIGNALS_DEMO.{strategy_name}", error=delivery_error
+    )
 
 
 def every_long_listing() -> dict[str, Paginator]:
@@ -106,6 +133,15 @@ def every_long_listing() -> dict[str, Paginator]:
         "mapping": presenters.strategy_mapping(mapping, NAMESPACE),
         "provider": presenters.data_providers({"mt5": provider_plan}, NAMESPACE),
         "strategies": presenters.strategy_bundles([repository], NAMESPACE),
+        "demo": presenters.demo_result(
+            [
+                demo_delivery(strategy_name, delivery_error="x" * 900, strategy_error="y\n" * 400)
+                for strategy_name in STRATEGIES
+            ],
+            [f"{strategy_name}: no sizing" for strategy_name in STRATEGIES],
+            NAMESPACE,
+            "every mounted strategy",
+        ),
     }
 
 
@@ -191,6 +227,94 @@ def test_a_box_that_carries_over_repeats_its_title():
     page_texts = Paginator("Head", [tall_box]).page_texts
     assert len(page_texts) > 1
     assert all("<pre>[repository]\n" in page_text for page_text in page_texts)
+
+
+def test_a_long_heading_leaves_room_for_the_word_that_it_continues():
+    entries = [f"row {position}" for position in range(60)]
+    heading = "x" * (IPHONE_14_PRO.prose_columns - 5)
+    listing = Paginator("Head", [TextSection(entries, heading=heading)])
+    for number in range(len(listing.page_texts)):
+        assert height_of(listing.render_page(number)) <= IPHONE_14_PRO.line_budget
+
+
+# ── What must not wait behind a Next button ───────────────────────────────
+
+
+def test_a_refused_flat_leads_and_is_counted_on_every_page():
+    closed = [
+        {"symbol": "US30", "strategy": strategy_name, "signal_uxid": "A"}
+        for strategy_name in STRATEGIES
+    ]
+    refused = [{"symbol": "XAUUSD", "strategy": "STUCK", "reason": "shadow mode"}]
+    page_texts = presenters.flat_result({"closed": closed, "refused": refused}, {}).page_texts
+    assert "STUCK: shadow mode" in page_texts[0]
+    assert all("1 NOT closed" in page_text for page_text in page_texts)
+
+
+def test_a_strategy_that_raised_last_is_still_on_the_first_page():
+    deliveries = [
+        demo_delivery(strategy_name, source="uptrend") for strategy_name in STRATEGIES[:-1]
+    ]
+    deliveries.append(demo_delivery("RAISES_V1", strategy_error="KeyError", source="uptrend"))
+    page_texts = presenters.demo_result(deliveries, [], NAMESPACE, "all").page_texts
+    assert "RAISES_V1 raised" in page_texts[0]
+    assert all("1 problem(s)" in page_text for page_text in page_texts)
+
+
+def test_a_failed_warmup_leads_and_is_counted_on_every_page():
+    warmed = [{"symbol": symbol, "timeframe": "M15", "bars": 500} for symbol in SYMBOLS]
+    warmed.append({"symbol": "BROKEN", "timeframe": "M15", "error": "timed out"})
+    page_texts = presenters.warmup_result({"warmed": warmed}, NAMESPACE).page_texts
+    assert "BROKEN M15: timed out" in page_texts[0]
+    assert all("1 series failed" in page_text for page_text in page_texts)
+
+
+def test_every_provider_page_names_its_provider():
+    provider_plan = MarketDataPlan(
+        feeds=tuple(
+            SymbolFeed(symbol=symbol, market="fx", timeframes=("M15",)) for symbol in SYMBOLS
+        ),
+        source=Path("config/data_providers/mt5.toml"),
+    )
+    listing = presenters.data_providers({"mt5": provider_plan, "tiingo": provider_plan}, NAMESPACE)
+    assert len(listing.page_texts) > 2
+    provider_labels = [
+        provider_label
+        for provider in ("mt5", "tiingo")
+        for provider_label in (f"<b>{provider}</b>", f"<b>Symbols</b> · {provider}")
+    ]
+    for page_text in listing.page_texts:
+        assert any(provider_label in page_text for provider_label in provider_labels), page_text
+
+
+def test_a_pasted_block_is_echoed_on_one_line():
+    refusal = f"<code>{presenters.problem(chr(10).join('a' * 80))}</code> is not a symbol."
+    listing = presenters.usage("flat", SYMBOLS, refusal=refusal)
+    for number in range(len(listing.page_texts)):
+        assert height_of(listing.render_page(number)) <= IPHONE_14_PRO.line_budget
+
+
+def test_a_database_page_is_sent_whole_even_on_a_smaller_screen():
+    cycles = [
+        ClosedCycle(
+            signal_uxid="9F2C4B7E18A3D605",
+            strategy=STRATEGIES[0],
+            symbol=symbol,
+            timeframe="M15",
+            opened_at=None,
+            closed_at=None,
+            closed_by="TP1",
+            entry_price=1.0,
+            exit_price=1.0,
+            quantity=1.0,
+            actions=2,
+        )
+        for symbol in SYMBOLS[: presenters.CLOSED_PER_PAGE]
+    ]
+    listing = presenters.closed_cycles(cycles, NAMESPACE, number=0, page_count=2, closed_total=16)
+    listing.screen = Screen(line_budget=12, prose_columns=38, mono_columns=34)
+    whole_text = listing.render_whole()
+    assert all(closed_cycle.symbol in whole_text for closed_cycle in cycles)
 
 
 def test_a_short_reply_is_one_page_with_no_mark():
