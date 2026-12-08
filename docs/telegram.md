@@ -183,6 +183,17 @@ because only one process may poll `getUpdates` for a token at a time.
 | `/flush all \| SYMBOL` | Drops the warm-up bars Redis holds |
 | `/demo all \| STRATEGY` | Fires one demo open cycle per strategy — Telegram sees the card, no worker does |
 
+**Long answers are paged.** Anything that lists something — the tables, the
+boxes, a bare `/flat`'s choices, the report of a FLAT or a drill — is one message
+of at most one phone screen (sized to an iPhone 14 Pro at the default text size)
+with ◀ Prev and Next ▶ underneath. The pages hold what the command answered when
+it ran: turning one never runs the command again, so send it again for fresh
+numbers. The bot keeps them in memory, so after a restart an old button says the
+list has expired. What was refused or failed — a position a FLAT could not close,
+a strategy that raised in a drill, a series that did not warm — is listed first
+and counted under every page. `/closed` is the exception: it reads its page from
+Postgres on every press.
+
 `/strategies` is the one command that asks neither the runner nor a database. It
 scans the `__strategies__/` mount and, for every strategy folder, prints one
 box: the build from that folder's

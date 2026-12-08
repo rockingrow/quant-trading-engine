@@ -139,7 +139,8 @@ package; never scan from the repository root.
 | Outbox statuses and the transitions `mark_delivery` allows | `src/qte_strategy_engine/delivery_status.py`, `tests/test_delivery_status.py` |
 | `make status` / `qte-control status`: read-only probes of Redis, Postgres, NATS, runner, ingestion, MT5 ingester, broker | `src/qte_strategy_engine/connectivity.py`, `tests/test_connectivity.py` |
 | `make demo-signal` / `qte-control demo-signal`: one open cycle per mounted strategy on the broker's demo subject (Telegram only, never a worker) | `src/qte_strategy_engine/demo_signal.py`, `tests/test_demo_signal.py` |
-| Operator's Telegram bot: the thirteen commands, tables, paging | `src/qte_bot/`, `QTE_BOT__*` |
+| Operator's Telegram bot: the thirteen commands, tables | `src/qte_bot/`, `QTE_BOT__*` |
+| The bot's one pagination pattern: screen-sized pages, Prev/Next, for every listing | `src/qte_bot/pagination.py`, `tests/test_bot_pagination.py` |
 | `/demo`, `/mapping`, `/provider`: the drill run from the chat, and the two configuration files read back | `fire_demo`/`show_mapping`/`show_providers` in `src/qte_bot/handlers.py`, `tests/test_bot_demo.py`, `tests/test_bot_config.py` |
 | `/strategies`: the mount scanned on disk, each folder's `BUNDLE_VERSION.json` and published strategies, one box per folder | `src/qte_bot/mounts.py`, `presenters.strategy_bundles`, `tests/test_bot_strategies.py` |
 | Control plane the bot and `qte-control` both call (NATS request/reply) | `src/qte_shared/bus/control_router.py`, `src/qte_strategy_engine/control_plane.py`, `_build_control_router` in `src/qte_ingestion/service.py`, `Subjects.{engine,ingestion}_control` |
@@ -194,6 +195,10 @@ the plugin shape.
   No ad-hoc schemas.
 - Bars close on the clock, not on the next tick. Preserve that in ingestion and
   in the simulator.
+- Every bot reply that lists something is a `qte_bot.pagination.Paginator` sent
+  through `PageStore.publish`; a presenter never counts rows or splits messages
+  itself. Add a new listing to `every_long_listing` in
+  `tests/test_bot_pagination.py`.
 
 ## Code style
 

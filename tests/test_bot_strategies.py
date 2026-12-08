@@ -157,6 +157,11 @@ def test_the_committed_templates_carry_the_example_stamp():
         assert stamp is not None and set(stamp) == set(STAMP), name
 
 
+def text_of(listing) -> str:
+    """Everything a reply says, across all of its pages."""
+    return "\n".join(listing.page_texts)
+
+
 # ── The boxes ─────────────────────────────────────────────────────────────
 
 
@@ -171,7 +176,7 @@ def mounted(name: str = "real-strategies", **overrides) -> MountedRepository:
 
 
 def test_a_box_shows_the_build_and_what_the_repository_publishes():
-    [body] = presenters.strategy_bundles([mounted()], NAMESPACE)
+    [body] = presenters.strategy_bundles([mounted()], NAMESPACE).page_texts
     assert "[📦 real-strategies]" in body
     assert "20261020T012914Z-1185c39-e5e209e4-dirty" in body
     assert presenters.moment(STAMP["built_at"], full=True) in body
@@ -184,13 +189,15 @@ def test_a_box_shows_the_build_and_what_the_repository_publishes():
 
 
 def test_each_repository_is_its_own_box():
-    [body] = presenters.strategy_bundles([mounted("one-repo"), mounted("two-repo")], NAMESPACE)
+    body = text_of(
+        presenters.strategy_bundles([mounted("one-repo"), mounted("two-repo")], NAMESPACE)
+    )
     assert body.count("<pre>") == body.count("</pre>") == 2
     assert body.index("[📦 one-repo]") < body.index("</pre>") < body.index("[📦 two-repo]")
 
 
 def test_a_repository_without_a_stamp_leaves_the_version_blank_and_still_lists_strategies():
-    [body] = presenters.strategy_bundles([mounted(bundle=None)], NAMESPACE)
+    [body] = presenters.strategy_bundles([mounted(bundle=None)], NAMESPACE).page_texts
     assert "Version: — (no BUNDLE_VERSION.json)" in body
     assert "Built:" not in body
     assert "MT5_GOLD_M15_V2" in body
@@ -198,20 +205,22 @@ def test_a_repository_without_a_stamp_leaves_the_version_blank_and_still_lists_s
 
 def test_a_broken_stamp_is_flagged_in_its_box():
     broken = mounted(bundle=None, bundle_problem="Expecting value: line 1 column 1 (char 0)")
-    [body] = presenters.strategy_bundles([broken], NAMESPACE)
+    [body] = presenters.strategy_bundles([broken], NAMESPACE).page_texts
     assert "⚠️ BUNDLE_VERSION.json unreadable" in body
     assert "MT5_GOLD_M15_V2" in body
 
 
 def test_a_clean_build_is_not_marked_dirty():
-    [body] = presenters.strategy_bundles([mounted(bundle={**STAMP, "dirty": False})], NAMESPACE)
+    [body] = presenters.strategy_bundles(
+        [mounted(bundle={**STAMP, "dirty": False})], NAMESPACE
+    ).page_texts
     assert "Dirty: no" in body
 
 
 def test_a_stamp_missing_some_keys_blanks_only_those():
     [body] = presenters.strategy_bundles(
         [mounted(bundle={"version": "20261020T012914Z-1185c39"})], NAMESPACE
-    )
+    ).page_texts
     assert "Version: 20261020T012914Z-1185c39" in body
     assert "Branch: — | Commit: —" in body
     assert "Tree: — | Content: —" in body
@@ -220,18 +229,20 @@ def test_a_stamp_missing_some_keys_blanks_only_those():
 
 def test_a_strategy_that_failed_its_audit_is_marked():
     failing = mounted(strategies={"GOOD_ONE_M15": True, "BAD_ONE_M15": False})
-    [body] = presenters.strategy_bundles([failing], NAMESPACE)
+    [body] = presenters.strategy_bundles([failing], NAMESPACE).page_texts
     assert "🟢 GOOD_ONE_M15" in body
     assert "🔴 BAD_ONE_M15 (failed audit)" in body
 
 
 def test_a_repository_the_record_never_saw_points_at_the_mount_step():
-    [body] = presenters.strategy_bundles([mounted(strategies={}, recorded=False)], NAMESPACE)
+    [body] = presenters.strategy_bundles(
+        [mounted(strategies={}, recorded=False)], NAMESPACE
+    ).page_texts
     assert "not in strategies.toml" in body and "make strategy-mount" in body
 
 
 def test_a_repository_that_publishes_nothing_says_so():
-    [body] = presenters.strategy_bundles([mounted(strategies={})], NAMESPACE)
+    [body] = presenters.strategy_bundles([mounted(strategies={})], NAMESPACE).page_texts
     assert "Strategies: none published" in body
 
 
@@ -241,45 +252,44 @@ def test_values_from_disk_cannot_inject_markup():
         strategies={"A&B<i>": True},
         bundle={**STAMP, "branch": "<script>", "version": "v&1"},
     )
-    [body] = presenters.strategy_bundles([hostile], NAMESPACE)
+    [body] = presenters.strategy_bundles([hostile], NAMESPACE).page_texts
     assert "evil&lt;b&gt;repo" in body
     assert "A&amp;B&lt;i&gt;" in body
     assert "&lt;script&gt;" in body and "v&amp;1" in body
     assert "<script>" not in body and "<i>" not in body and "<b>repo" not in body
 
 
-def test_a_very_long_alias_table_is_counted_not_listed_in_full():
-    many = {f"STRATEGY_{index:03d}": True for index in range(presenters.MAX_STRATEGIES_PER_BOX + 7)}
-    [body] = presenters.strategy_bundles([mounted(strategies=many)], NAMESPACE)
-    assert "… 7 more" in body
-    assert f"STRATEGY_{presenters.MAX_STRATEGIES_PER_BOX + 6:03d}" not in body
+def test_a_very_long_alias_table_carries_over_and_hides_nothing():
+    many = {f"STRATEGY_{index:03d}": True for index in range(60)}
+    page_texts = presenters.strategy_bundles([mounted(strategies=many)], NAMESPACE).page_texts
+    assert len(page_texts) > 1
+    # The box says which repository it is on every page it runs over.
+    assert all("[📦 real-strategies]" in page_text for page_text in page_texts)
+    joined = "\n".join(page_texts)
+    assert all(joined.count(strategy_name) == 1 for strategy_name in many)
 
 
-def test_a_large_mount_is_split_into_messages_that_each_fit_and_balance():
+def test_a_large_mount_is_split_into_pages_that_each_fit_and_balance():
     repositories = [mounted(f"repository-{index:02d}") for index in range(30)]
-    messages = presenters.strategy_bundles(repositories, NAMESPACE)
-    assert len(messages) > 1
-    for body in messages:
-        assert len(body) < 4096
-        assert body.count("<pre>") == body.count("</pre>")
-    # Every repository appears exactly once, in order, across the messages.
-    joined = "\n".join(messages)
+    page_texts = presenters.strategy_bundles(repositories, NAMESPACE).page_texts
+    assert len(page_texts) > 1
+    for page_text in page_texts:
+        assert page_text.count("<pre>") == page_text.count("</pre>")
+        assert NAMESPACE in page_text and "read from disk" in page_text
+    # Every repository appears, in order, across the pages.
+    joined = "\n".join(page_texts)
     positions = [joined.index(f"[📦 repository-{index:02d}]") for index in range(30)]
     assert positions == sorted(positions)
-    assert all(joined.count(f"[📦 repository-{index:02d}]") == 1 for index in range(30))
-    # The title opens the first message only; the footer closes the last only.
-    assert NAMESPACE in messages[0] and NAMESPACE not in messages[1]
-    assert "read from disk" in messages[-1] and "read from disk" not in messages[0]
 
 
 def test_an_empty_mount_says_how_to_fill_it():
-    [body] = presenters.strategy_bundles([], NAMESPACE)
+    [body] = presenters.strategy_bundles([], NAMESPACE).page_texts
     assert "No strategy repository is mounted" in body
     assert "make strategy-mount" in body
 
 
 def test_the_footer_counts_repositories_in_the_singular():
-    [body] = presenters.strategy_bundles([mounted()], NAMESPACE)
+    [body] = presenters.strategy_bundles([mounted()], NAMESPACE).page_texts
     assert "1 repository ·" in body
 
 

@@ -5,6 +5,8 @@ them: a body is a pure function of what the engine answered, so it can be
 asserted on in a test without a Telegram session, and a handler stays a few
 lines of "ask, render, send".
 
+A reply that lists anything is a :class:`~qte_bot.pagination.Paginator`, which
+cuts it into screen-sized pages; nothing here counts rows or characters itself.
 Tables go through :mod:`qte_bot.tables`, which escapes and pads them; anything
 outside a table is escaped here. Timestamps render in the display zone the
 notifications use, so one chat does not show two clocks.
@@ -17,12 +19,19 @@ from datetime import UTC, datetime
 from typing import Any
 
 from qte_bot.mounts import MountedRepository
-from qte_bot.pagination import page_footer
-from qte_bot.tables import marked, render_table
+from qte_bot.pagination import (
+    BoxSection,
+    Paginator,
+    Section,
+    TableSection,
+    TextSection,
+    page_mark,
+)
+from qte_bot.tables import marked
 from qte_shared import emoji_constants as em
 from qte_shared.config import settings
 from qte_shared.market_data_plan import MarketDataPlan
-from qte_shared.notifications.telegram_sink import boxed, clipped
+from qte_shared.notifications.telegram_sink import clipped
 from qte_shared.strategies.mapping import SymbolMapping
 from qte_strategy_engine.db import ClosedCycle
 from qte_strategy_engine.demo_signal import DemoDelivery
@@ -65,15 +74,49 @@ def header(title: str, namespace: str) -> str:
     return f"<b>{escaped(title)}</b> · <code>{escaped(namespace)}</code>"
 
 
+#: How much of an error a reply repeats; it is library text, not ours.
+MAX_PROBLEM_CHARS = 160
+
+
+def problem(failure: Any) -> str:
+    """An error, or an operator's own words, as a reply repeats them.
+
+    Put on one line, escaped, then cut: a pasted block would otherwise be as
+    tall as it has lines, in a headline every page repeats.
+    """
+    one_line = " ".join(str(failure).split())
+    return clipped(escaped(one_line), MAX_PROBLEM_CHARS, marker="…")
+
+
+def _paused_names(gate_payload: dict[str, Any]) -> list[str]:
+    return [*gate_payload.get("symbols", []), *gate_payload.get("strategies", [])]
+
+
+def _paused_summary(gate_payload: dict[str, Any]) -> str:
+    if gate_payload.get("everything"):
+        return "everything"
+    paused_names = _paused_names(gate_payload)
+    return f"{len(paused_names)} name(s)" if paused_names else "nothing"
+
+
+def _paused_section(gate_payload: dict[str, Any]) -> TextSection:
+    """What the gate names, one a line; empty when it blocks everything or nothing."""
+    paused_names = [] if gate_payload.get("everything") else _paused_names(gate_payload)
+    return TextSection(
+        [f"· <code>{escaped(paused_name)}</code>" for paused_name in paused_names],
+        heading="<b>Paused</b>",
+    )
+
+
 # ── Look ──────────────────────────────────────────────────────────────────
 
 
-def redis_windows(windows: list[dict[str, Any]], namespace: str, provider: str | None) -> str:
+def redis_windows(windows: list[dict[str, Any]], namespace: str, provider: str | None) -> Paginator:
     """``/redis``: how many bars each series holds, and how fresh they are."""
+    heading_line = header("Redis warm-up", namespace)
     if not windows:
-        return (
-            f"{header('Redis warm-up', namespace)}\n\n"
-            "No series are planned. Check the data-provider file "
+        return Paginator(
+            f"{heading_line}\n\nNo series are planned. Check the data-provider file "
             "(<code>config/data_providers/</code>)."
         )
     rows = [
@@ -85,41 +128,37 @@ def redis_windows(windows: list[dict[str, Any]], namespace: str, provider: str |
         )
         for window in windows
     ]
-    table = render_table(
+    table = TableSection(
         ("Symbol", "TF", "Bars", "Newest"),
         rows,
         aligns=("l", "l", "r", "l"),
         max_widths=(12, 5, 6, 12),
     )
-    written_by = f"\nWritten by: <code>{escaped(provider)}</code>" if provider else ""
-    return f"{header('Redis warm-up', namespace)}\n{table}{written_by}"
+    written_by = f"Written by: <code>{escaped(provider)}</code>" if provider else ""
+    return Paginator(heading_line, [table], footer=written_by)
 
 
-def runner_status(status: dict[str, Any]) -> str:
+def runner_status(status: dict[str, Any]) -> Paginator:
     """``/runner``: every strategy, and whether it can decide on the next bar."""
     strategies = status.get("strategies") or []
-    lines = [header("Runner", str(status.get("namespace", "?")))]
+    title = header("Runner", str(status.get("namespace", "?")))
 
     gate = status.get("gate") or {}
-    blocking = (
-        "everything"
-        if gate.get("everything")
-        else ", ".join([*gate.get("symbols", []), *gate.get("strategies", [])]) or "nothing"
-    )
-    lines.append(
+    overview = (
         "Mode: <code>{mode}</code> · Delivery: {delivery} · Transport: <code>{transport}</code>"
         "\nPaused: <code>{paused}</code> · Up since: {since}".format(
             mode=escaped(status.get("execution_mode", "?")),
             delivery="PAUSED" if status.get("delivery_paused") else "live",
             transport=escaped(status.get("transport", "?")),
-            paused=escaped(blocking),
+            paused=escaped(_paused_summary(gate)),
             since=moment(status.get("started_at")),
         )
     )
+    sections: list[Section] = [TextSection([overview]), _paused_section(gate)]
 
     if not strategies:
-        lines.append("\nNo strategies are loaded.")
-        return "\n".join(lines)
+        sections.append(TextSection(["\nNo strategies are loaded."]))
+        return Paginator(title, sections)
 
     rows = [
         (
@@ -132,8 +171,8 @@ def runner_status(status: dict[str, Any]) -> str:
         )
         for row in strategies
     ]
-    lines.append(
-        render_table(
+    sections.append(
+        TableSection(
             ("Symbol", "TF", "Strategy", "Bars", "Go", "Open"),
             rows,
             aligns=("l", "l", "l", "r", "l", "r"),
@@ -142,15 +181,18 @@ def runner_status(status: dict[str, Any]) -> str:
     )
     # "Go" is one character wide on purpose, so the reason it is not set has to
     # be spelled out underneath rather than guessed from the table.
-    held = [row for row in strategies if not row.get("ready")]
-    if held:
-        lines.append("<b>Not ready</b>")
-        for row in held:
-            lines.append(
+    sections.append(
+        TextSection(
+            [
                 f"· {escaped(row.get('symbol'))} {escaped(row.get('strategy'))}: "
                 f"{escaped(_why_not_ready(row, status))}"
-            )
-    return "\n".join(lines)
+                for row in strategies
+                if not row.get("ready")
+            ],
+            heading="<b>Not ready</b>",
+        )
+    )
+    return Paginator(title, sections)
 
 
 def _why_not_ready(row: dict[str, Any], status: dict[str, Any]) -> str:
@@ -168,18 +210,6 @@ def _why_not_ready(row: dict[str, Any], status: dict[str, Any]) -> str:
 #: The rule between a box's sections, the same one a position notification uses.
 BOX_DIVIDER = "-----------"
 
-#: Where one message ends and the next begins. The Bot API rejects a body past
-#: 4096 characters whole, so a long mount is sent as several messages rather
-#: than risking the one; this leaves room for the header and the footer.
-MAX_MESSAGE_CHARS = 3500
-
-#: Strategies listed inside one box before the rest is counted instead. A
-#: repository's alias table is whatever its owner wrote, and nothing bounds it.
-MAX_STRATEGIES_PER_BOX = 40
-
-#: How much of a parse error a box repeats; it is library text, not ours.
-MAX_PROBLEM_CHARS = 120
-
 
 def _bundle_lines(repository: MountedRepository) -> list[str]:
     """The build a repository's ``BUNDLE_VERSION.json`` describes, one fact a line.
@@ -191,7 +221,7 @@ def _bundle_lines(repository: MountedRepository) -> list[str]:
     stamp = repository.bundle
     if stamp is None:
         if repository.bundle_problem:
-            reason = clipped(escaped(repository.bundle_problem), MAX_PROBLEM_CHARS)
+            reason = problem(repository.bundle_problem)
             return [f"{em.WARNING} BUNDLE_VERSION.json unreadable: {reason}"]
         return ["Version: — (no BUNDLE_VERSION.json)"]
 
@@ -224,76 +254,55 @@ def _strategy_lines(repository: MountedRepository) -> list[str]:
         return ["Strategies: none published"]
     names = sorted(repository.strategies)
     lines = [f"Strategies ({len(names)}):"]
-    for name in names[:MAX_STRATEGIES_PER_BOX]:
+    for name in names:
         if repository.strategies[name]:
             lines.append(f"{em.FLAG_ON} {escaped(name)}")
         else:
             lines.append(f"{em.FLAG_OFF} {escaped(name)} (failed audit)")
-    if len(names) > MAX_STRATEGIES_PER_BOX:
-        lines.append(f"… {len(names) - MAX_STRATEGIES_PER_BOX} more")
     return lines
 
 
-def strategy_box(repository: MountedRepository) -> str:
+def strategy_box(repository: MountedRepository) -> BoxSection:
     """One mounted repository as one box: its build, then what it publishes."""
-    lines = [
+    return BoxSection(
         f"[{em.PACKAGE} {escaped(repository.name)}]",
-        BOX_DIVIDER,
-        *_bundle_lines(repository),
-        BOX_DIVIDER,
-        *_strategy_lines(repository),
-        BOX_DIVIDER,
-    ]
-    return "\n".join(lines)
+        [
+            BOX_DIVIDER,
+            *_bundle_lines(repository),
+            BOX_DIVIDER,
+            *_strategy_lines(repository),
+            BOX_DIVIDER,
+        ],
+    )
 
 
-def strategy_bundles(repositories: list[MountedRepository], namespace: str) -> list[str]:
-    """``/strategies``: one box per mounted repository, in as many messages as fit.
+def strategy_bundles(repositories: list[MountedRepository], namespace: str) -> Paginator:
+    """``/strategies``: one box per mounted repository.
 
-    The boxes are separate ``<pre>`` blocks inside one message, joined the way
-    a position notification joins its sections: Telegram's parser does not
-    allow a ``<pre>`` inside a ``<pre>``, so each seam closes one and opens the
-    next. What is read is the disk — ``/runner`` is the process's own account
-    of what it loaded — and the footer says so.
+    What is read is the disk — ``/runner`` is the process's own account of what
+    it loaded — and the footer says so.
     """
     title = header("Strategies", namespace)
     if not repositories:
-        return [
+        return Paginator(
             f"{title}\n\nNo strategy repository is mounted in <code>__strategies__/</code>. "
             "Clone one in and run <code>make strategy-mount</code>."
-        ]
-
-    messages: list[str] = []
-    boxes: list[str] = []
-    used = len(title)
-    for repository in repositories:
-        box = strategy_box(repository)
-        if boxes and used + len(box) > MAX_MESSAGE_CHARS:
-            messages.append(_boxes_message(title if not messages else "", boxes))
-            boxes, used = [], 0
-        boxes.append(box)
-        used += len(box)
-    messages.append(_boxes_message(title if not messages else "", boxes))
-
+        )
     count = len(repositories)
     footer = (
         f"{count} {'repository' if count == 1 else 'repositories'} · read from disk — "
         "<code>/runner</code> shows what is loaded"
     )
-    messages[-1] += f"\n{footer}"
-    return messages
+    return Paginator(
+        title, [strategy_box(repository) for repository in repositories], footer=footer
+    )
 
 
-def _boxes_message(title: str, boxes: list[str]) -> str:
-    body = boxed("\n</pre>\n<pre>".join(boxes))
-    return f"{title}\n{body}" if title else body
-
-
-def open_positions(positions: list[dict[str, Any]], namespace: str) -> str:
+def open_positions(positions: list[dict[str, Any]], namespace: str) -> Paginator:
     """``/positions``: the whole book, one row per cycle."""
     title = header("Open positions", namespace)
     if not positions:
-        return f"{title}\n\nFlat — nothing is open."
+        return Paginator(f"{title}\n\nFlat — nothing is open.")
     rows = [
         (
             position.get("symbol"),
@@ -304,19 +313,26 @@ def open_positions(positions: list[dict[str, Any]], namespace: str) -> str:
         )
         for position in positions
     ]
-    table = render_table(
+    table = TableSection(
         ("Symbol", "TF", "Strategy", "Signal", "Opened"),
         rows,
         max_widths=(10, 5, 18, 16, 12),
     )
-    return f"{title}\n{table}\n{len(positions)} open"
+    return Paginator(title, [table], footer=f"{len(positions)} open")
 
 
-def closed_cycles(cycles: list[ClosedCycle], page: dict[str, Any], namespace: str) -> str:
-    """``/closed``: one page of finished cycles, newest close first."""
+#: Rows of ``/closed`` asked of the database at a time: one screen of the widest
+#: row that table can draw.
+CLOSED_PER_PAGE = 8
+
+
+def closed_cycles(
+    cycles: list[ClosedCycle], namespace: str, *, number: int, page_count: int, closed_total: int
+) -> Paginator:
+    """``/closed``: one database page of finished cycles, newest close first."""
     title = header("Closed positions", namespace)
     if not cycles:
-        return f"{title}\n\nNothing has closed in this book yet."
+        return Paginator(f"{title}\n\nNothing has closed in this book yet.")
     rows = [
         (
             cycle.symbol,
@@ -328,12 +344,13 @@ def closed_cycles(cycles: list[ClosedCycle], page: dict[str, Any], namespace: st
         )
         for cycle in cycles
     ]
-    table = render_table(
+    table = TableSection(
         ("Symbol", "TF", "Strategy", "By", "Opened", "Closed"),
         rows,
         max_widths=(10, 5, 16, 5, 12, 12),
     )
-    return f"{title}\n{table}\n{page_footer(page)}"
+    footer = f"{page_mark(number, page_count)} · {closed_total} closed"
+    return Paginator(title, [table], footer=footer)
 
 
 # ── Act ───────────────────────────────────────────────────────────────────
@@ -356,60 +373,66 @@ def flat_confirmation(scope: dict[str, Any], namespace: str, open_count: int) ->
     )
 
 
-def flat_result(reply: dict[str, Any], scope: dict[str, Any]) -> str:
-    """What the runner managed, and what it refused and why."""
+def flat_result(reply: dict[str, Any], scope: dict[str, Any]) -> Paginator:
+    """What the runner refused and why, then what it managed.
+
+    Refusals come first, and the footer counts them on every page: a position
+    still open must not wait behind a Next button.
+    """
     if reply.get("error"):
-        return f"{em.WARNING} {escaped(reply['error'])}"
+        return Paginator(f"{em.WARNING} {problem(reply['error'])}")
     closed = reply.get("closed") or []
     refused = reply.get("refused") or []
     if not closed and not refused:
-        return f"Nothing was open on {scope_text(scope)}."
-    lines = []
-    if closed:
-        lines.append(f"{em.CONFIRM} Closed {len(closed)}:")
-        lines.extend(
-            f"· {escaped(row.get('symbol'))} {escaped(row.get('strategy'))} "
-            f"<code>{escaped(row.get('signal_uxid'))}</code>"
-            for row in closed
-        )
-    if refused:
-        lines.append(f"{em.WARNING} Not closed ({len(refused)}):")
-        lines.extend(
-            f"· {escaped(row.get('symbol'))} {escaped(row.get('strategy'))}: "
-            f"{escaped(row.get('reason'))}"
-            for row in refused
-        )
-    return "\n".join(lines)
+        return Paginator(f"Nothing was open on {scope_text(scope)}.")
+    return Paginator(
+        sections=[
+            TextSection(
+                [
+                    f"· {escaped(row.get('symbol'))} {escaped(row.get('strategy'))}: "
+                    f"{problem(row.get('reason'))}"
+                    for row in refused
+                ],
+                heading=f"{em.WARNING} Not closed ({len(refused)}):",
+            ),
+            TextSection(
+                [
+                    f"· {escaped(row.get('symbol'))} {escaped(row.get('strategy'))} "
+                    f"<code>{escaped(row.get('signal_uxid'))}</code>"
+                    for row in closed
+                ],
+                heading=f"{em.CONFIRM} Closed {len(closed)}:",
+            ),
+        ],
+        footer=f"{em.WARNING} {len(refused)} NOT closed · {len(closed)} closed" if refused else "",
+    )
 
 
 def gate_result(
     gate_payload: dict[str, Any], *, blocking: bool, announced: bool, namespace: str
-) -> str:
+) -> Paginator:
     """What the gate now blocks, and whether the running runner knows yet."""
-    blocked = (
-        "everything"
-        if gate_payload.get("everything")
-        else ", ".join([*gate_payload.get("symbols", []), *gate_payload.get("strategies", [])])
-        or "nothing"
-    )
     headline = f"{em.PAUSED} Not deciding on" if blocking else f"{em.RESUMED} Deciding again"
     reach = (
         "Applied now."
         if announced
         else "Stored, but no runner answered — it will pick this up on its next bar or restart."
     )
-    return (
-        f"{headline} — now paused: <code>{escaped(blocked)}</code>\n"
-        f"Book: <code>{escaped(namespace)}</code>\n{reach}"
+    return Paginator(
+        f"{headline} — now paused: <code>{escaped(_paused_summary(gate_payload))}</code>",
+        [_paused_section(gate_payload)],
+        footer=f"Book: <code>{escaped(namespace)}</code>\n{reach}",
     )
 
 
-def warmup_result(reply: dict[str, Any], namespace: str) -> str:
-    """``/warmup``: what each series holds now, and what failed."""
+def warmup_result(reply: dict[str, Any], namespace: str) -> Paginator:
+    """``/warmup``: what failed, then what each series holds now."""
     warmed = reply.get("warmed") or []
     unknown = reply.get("unknown") or []
     if not warmed:
-        return f"Nothing to warm up on <code>{escaped(namespace)}</code>.{_unknown_line(unknown)}"
+        return Paginator(
+            f"Nothing to warm up on <code>{escaped(namespace)}</code>.{_unknown_line(unknown)}"
+        )
     rows = [
         (
             row.get("symbol"),
@@ -419,36 +442,46 @@ def warmup_result(reply: dict[str, Any], namespace: str) -> str:
         )
         for row in warmed
     ]
-    table = render_table(
+    table = TableSection(
         ("Symbol", "TF", "Before", "Now"),
         rows,
         aligns=("l", "l", "r", "r"),
         max_widths=(10, 5, 7, 7),
     )
-    failures = [row for row in warmed if row.get("error")]
-    body = f"{header('Warm-up requested', namespace)}\n{table}"
-    for row in failures:
-        body += (
-            f"\n{em.WARNING} {escaped(row.get('symbol'))} {escaped(row.get('timeframe'))}: "
-            f"{escaped(row.get('error'))}"
-        )
-    return body + _unknown_line(unknown)
+    failures = TextSection(
+        [
+            f"{em.WARNING} {escaped(row.get('symbol'))} {escaped(row.get('timeframe'))}: "
+            f"{problem(row.get('error'))}"
+            for row in warmed
+            if row.get("error")
+        ]
+    )
+    footer = _unknown_line(unknown)
+    if failures.entries:
+        footer = f"{em.WARNING} {len(failures.entries)} series failed{footer}"
+    return Paginator(
+        header("Warm-up requested", namespace),
+        [failures, table],
+        footer=footer.lstrip("\n"),
+    )
 
 
-def flush_result(reply: dict[str, Any], namespace: str) -> str:
+def flush_result(reply: dict[str, Any], namespace: str) -> Paginator:
     """``/flush``: what was dropped."""
     flushed = reply.get("flushed") or []
     unknown = reply.get("unknown") or []
     if not flushed:
-        return f"Nothing was flushed on <code>{escaped(namespace)}</code>.{_unknown_line(unknown)}"
+        return Paginator(
+            f"Nothing was flushed on <code>{escaped(namespace)}</code>.{_unknown_line(unknown)}"
+        )
     rows = [(row.get("symbol"), row.get("timeframe"), row.get("dropped", 0)) for row in flushed]
-    table = render_table(
+    table = TableSection(
         ("Symbol", "TF", "Dropped"), rows, aligns=("l", "l", "r"), max_widths=(10, 5, 8)
     )
-    return (
-        f"{header('Warm-up flushed', namespace)}\n{table}\n"
-        "Each window is owed again; /warmup asks for it now."
-        f"{_unknown_line(unknown)}"
+    return Paginator(
+        header("Warm-up flushed", namespace),
+        [table],
+        footer=f"Each window is owed again; /warmup asks for it now.{_unknown_line(unknown)}",
     )
 
 
@@ -460,34 +493,8 @@ def _unknown_line(unknown: list[str]) -> str:
 
 # ── Configuration, read back from the files an operator edits ─────────────
 
-#: Lines of a configuration listing in one message. A listing is a page of a
-#: file rather than a window on a database, so there are no paging buttons and
-#: a long file is simply sent as several messages.
-CONFIG_ROWS_PER_MESSAGE = 30
-
 #: Parameters spelled out beside a pair before the rest is counted instead.
 MAX_PARAMS_PER_ROW = 6
-
-
-def _as_messages(lines: list[str]) -> list[str]:
-    """Pack *lines* into as few messages as the Bot API's length limit allows.
-
-    A body past 4096 characters is refused whole, and the refusal lands after
-    whatever the message was reporting has already happened — a fired drill
-    whose report never arrives reads to the operator like a drill that never
-    ran. Splitting on a line boundary keeps each message complete instead.
-    """
-    messages: list[str] = []
-    current: list[str] = []
-    used = 0
-    for line in lines:
-        if current and used + len(line) > MAX_MESSAGE_CHARS:
-            messages.append("\n".join(current))
-            current, used = [], 0
-        current.append(line)
-        used += len(line) + 1
-    messages.append("\n".join(current))
-    return messages
 
 
 def _params_text(params: dict[str, Any]) -> str:
@@ -501,7 +508,7 @@ def _params_text(params: dict[str, Any]) -> str:
     return rendered
 
 
-def strategy_mapping(mapping: SymbolMapping, namespace: str) -> list[str]:
+def strategy_mapping(mapping: SymbolMapping, namespace: str) -> Paginator:
     """``/mapping``: the symbol → strategy table, as the file states it.
 
     The absent file and the empty one are told apart, because they are two
@@ -513,52 +520,54 @@ def strategy_mapping(mapping: SymbolMapping, namespace: str) -> list[str]:
     """
     title = header("Strategies mapping", namespace)
     if not mapping:
-        return [
+        return Paginator(
             f"{title}\n\nNo mapping table is deployed "
             f"(<code>{escaped(settings.engine.mapping_file.name)}</code>), so every strategy "
             "keeps the symbols it declares on itself."
-        ]
+        )
     source = f"File: <code>{escaped(mapping.source.name if mapping.source else '—')}</code>"
     if not mapping.pairings:
-        return [
+        return Paginator(
             f"{title}\n{source}\n\n⚠️ The table maps no pairs, so nothing is traded. "
             "A symbol switched off keeps its entry with <code>enabled = false</code>."
-        ]
+        )
 
     # Grouped under each symbol rather than tabulated, for the reason the
     # drill's report is not a table either: these names run past thirty
     # characters and a pair's long and short variant differ by a suffix, so a
     # column wide enough to tell them apart is wider than a phone.
-    rows: list[str] = []
-    for symbol in mapping.symbols:
-        rows.append(f"<b>{escaped(symbol)}</b>")
-        rows.extend(
-            f"· <code>{escaped(pairing.strategy)}</code> — {escaped(_params_text(pairing.params))}"
-            for pairing in mapping.pairings
-            if pairing.symbol == symbol
+    sections: list[Section] = [
+        TextSection(
+            [
+                f"· <code>{escaped(pairing.strategy)}</code> — "
+                f"{escaped(_params_text(pairing.params))}"
+                for pairing in mapping.pairings
+                if pairing.symbol == symbol
+            ],
+            heading=f"<b>{escaped(symbol)}</b>",
         )
-
-    messages = []
-    for start in range(0, len(rows), CONFIG_ROWS_PER_MESSAGE):
-        body = "\n".join(rows[start : start + CONFIG_ROWS_PER_MESSAGE])
-        messages.append(f"{title}\n{source}\n{body}" if start == 0 else body)
-
-    tail = [f"{len(mapping.pairings)} pair(s) · {len(mapping.symbols)} symbol(s)"]
-    if mapping.strategy_defaults:
-        tail.append("<b>Per-strategy defaults</b> (a pair's own params win over these)")
-        tail.extend(
-            f"· <code>{escaped(name)}</code>: {escaped(_params_text(values))}"
-            for name, values in sorted(mapping.strategy_defaults.items())
+        for symbol in mapping.symbols
+    ]
+    sections.append(
+        TextSection(
+            [
+                f"· <code>{escaped(name)}</code>: {escaped(_params_text(values))}"
+                for name, values in sorted(mapping.strategy_defaults.items())
+            ],
+            heading="<b>Per-strategy defaults</b> (a pair's own params win over these)",
         )
-    tail.append("Read from the file — <code>/runner</code> shows what is loaded.")
-    messages[-1] += "\n" + "\n".join(tail)
-    return messages
+    )
+    footer = (
+        f"{len(mapping.pairings)} pair(s) · {len(mapping.symbols)} symbol(s)\n"
+        "Read from the file — <code>/runner</code> shows what is loaded."
+    )
+    return Paginator(f"{title}\n{source}", sections, footer=footer)
 
 
-def data_providers(plans: dict[str, MarketDataPlan], namespace: str) -> list[str]:
+def data_providers(plans: dict[str, MarketDataPlan], namespace: str) -> Paginator:
     """``/provider``: each provider's plan — its symbols, and its own knobs.
 
-    One message per provider, because each reads its own
+    Each provider starts a page of its own, because each reads its own
     ``config/data_providers/<provider>.toml`` and a merged view would lose the
     ``[provider]`` table that half the question is about. No credential can
     appear here: the parser drops every credential-shaped key as it reads the
@@ -566,50 +575,52 @@ def data_providers(plans: dict[str, MarketDataPlan], namespace: str) -> list[str
     """
     title = header("Data providers", namespace)
     if not plans:
-        return [f"{title}\n\nNo provider is configured (<code>QTE_MARKET_DATA__PROVIDER</code>)."]
+        return Paginator(
+            f"{title}\n\nNo provider is configured (<code>QTE_MARKET_DATA__PROVIDER</code>)."
+        )
 
-    messages: list[str] = []
-    for index, (provider, plan) in enumerate(plans.items()):
-        lines = [title] if index == 0 else []
-        lines.append(f"<b>{escaped(provider)}</b>")
+    sections: list[Section] = []
+    for provider, plan in plans.items():
+        provider_label = f"<b>{escaped(provider)}</b>"
         if not plan:
-            lines.append(
-                "No plan file is deployed, so the <code>QTE_ENGINE__*</code> defaults decide "
-                "what is subscribed."
-            )
-            messages.append("\n".join(lines))
-            continue
-        lines.append(f"File: <code>{escaped(plan.source.name if plan.source else '—')}</code>")
-        if not plan.feeds:
-            lines.append("⚠️ The plan enables no symbol, so nothing is subscribed.")
-        for start in range(0, len(plan.feeds), CONFIG_ROWS_PER_MESSAGE):
-            # One table per thirty symbols: a plan feeding a hundred of them
-            # would otherwise render a body past the 4096 characters the Bot
-            # API accepts, and the whole message would be refused.
-            page = plan.feeds[start : start + CONFIG_ROWS_PER_MESSAGE]
-            if start:
-                messages.append("\n".join(lines))
-                lines = [f"<b>{escaped(provider)}</b> (continued)"]
-            lines.append(
-                render_table(
-                    ("Symbol", "Market", "Timeframes"),
-                    [(feed.symbol, feed.market, ", ".join(feed.timeframes)) for feed in page],
-                    max_widths=(12, 8, 24),
+            sections.append(
+                TextSection(
+                    [
+                        "No plan file is deployed, so the <code>QTE_ENGINE__*</code> defaults "
+                        "decide what is subscribed."
+                    ],
+                    heading=provider_label,
+                    starts_page=True,
                 )
             )
-        if plan.options:
-            lines.append("<b>Vendor options</b>")
-            lines.extend(
-                f"· <code>{escaped(key)}</code> = <code>{escaped(value)}</code>"
-                for key, value in sorted(plan.options.items())
+            continue
+        plan_notes = [f"File: <code>{escaped(plan.source.name if plan.source else '—')}</code>"]
+        if not plan.feeds:
+            plan_notes.append("⚠️ The plan enables no symbol, so nothing is subscribed.")
+        sections.append(TextSection(plan_notes, heading=provider_label, starts_page=True))
+        sections.append(
+            TableSection(
+                ("Symbol", "Market", "Timeframes"),
+                [(feed.symbol, feed.market, ", ".join(feed.timeframes)) for feed in plan.feeds],
+                max_widths=(12, 8, 24),
+                heading=f"<b>Symbols</b> · {escaped(provider)}",
             )
-        messages.append("\n".join(lines))
+        )
+        sections.append(
+            TextSection(
+                [
+                    f"· <code>{escaped(key)}</code> = <code>{escaped(value)}</code>"
+                    for key, value in sorted(plan.options.items())
+                ],
+                heading=f"<b>Vendor options</b> · {escaped(provider)}",
+            )
+        )
 
-    messages[-1] += (
-        f"\nDeciding on: <code>{escaped(settings.engine.signal_timeframe)}</code> · "
+    footer = (
+        f"Deciding on: <code>{escaped(settings.engine.signal_timeframe)}</code> · "
         "read from the files — <code>/redis</code> shows what is held."
     )
-    return messages
+    return Paginator(title, sections, footer=footer)
 
 
 # ── The drill ─────────────────────────────────────────────────────────────
@@ -631,7 +642,7 @@ def demo_started(target: str, namespace: str) -> str:
 
 def demo_result(
     deliveries: list[DemoDelivery], failures: list[str], namespace: str, target: str
-) -> list[str]:
+) -> Paginator:
     """``/demo``: what each strategy decided, and whether its envelope left.
 
     Three outcomes are kept apart because they mean different things. An
@@ -643,55 +654,58 @@ def demo_result(
     """
     title = header("Demo signal", namespace)
     if not deliveries and not failures:
-        return [
+        return Paginator(
             f"{title}\n\nNothing to fire for {target}: no mounted strategy is mapped to a "
             "symbol. <code>/mapping</code> shows the table, <code>/strategies</code> the mount."
-        ]
+        )
 
     # One entry per delivery rather than a table: a strategy name runs well past
     # thirty characters here, and the two that differ only by a suffix — a
     # pair's long variant and its short one — would truncate into the same row
     # and the report would say nothing about which of them fired.
-    lines = [title]
+    fired_entries = []
     for delivery in deliveries:
         signal = delivery.demo.signal
         mark = "✅" if delivery.delivered else "❌"
-        lines.append(
+        fired_entries.append(
             f"{mark} <code>{escaped(signal.strategy)}</code>\n"
             f"   {escaped(signal.symbol)} {escaped(signal.position.action.value)} · "
             f"{escaped(delivery.demo.source)} data"
         )
-    for delivery in deliveries:
-        if not delivery.delivered:
-            lines.append(
-                f"⚠️ {escaped(delivery.demo.signal.strategy)} not delivered: "
-                f"{escaped(delivery.error)}"
-            )
-    for delivery in deliveries:
-        if delivery.demo.strategy_error:
-            lines.append(
-                f"🔴 {escaped(delivery.demo.signal.strategy)} raised while being driven: "
-                f"<code>{escaped(delivery.demo.strategy_error)}</code> — it would raise on a "
-                "live bar too."
-            )
-    for failure in failures:
-        lines.append(f"🔴 No payload could be built for {escaped(failure)}")
-
-    delivered = sum(1 for delivery in deliveries if delivery.delivered)
-    lines.append(
-        f"{delivered} of {len(deliveries) + len(failures)} fired on "
-        f"<code>{escaped(settings.broker.demo_subject_prefix)}.*</code>. The broker answers "
-        "each with a Telegram card and forwards nothing to a worker."
+    problems = [
+        f"⚠️ {escaped(delivery.demo.signal.strategy)} not delivered: {problem(delivery.error)}"
+        for delivery in deliveries
+        if not delivery.delivered
+    ]
+    problems.extend(
+        f"🔴 {escaped(delivery.demo.signal.strategy)} raised while being driven: "
+        f"<code>{problem(delivery.demo.strategy_error)}</code> — it would raise on a "
+        "live bar too."
+        for delivery in deliveries
+        if delivery.demo.strategy_error
     )
+    problems.extend(f"🔴 No payload could be built for {problem(failure)}" for failure in failures)
+
+    closing_notes = [
+        f"Published on <code>{escaped(settings.broker.demo_subject_prefix)}.*</code>. The "
+        "broker answers each with a Telegram card and forwards nothing to a worker."
+    ]
     synthetic = [delivery for delivery in deliveries if not delivery.demo.from_strategy]
     if synthetic:
-        lines.append(
+        closing_notes.append(
             f"<i>{len(synthetic)} payload(s) are a synthetic fallback: the strategy entered on "
             "none of the four regimes, which is ordinary — the transport is what was tested.</i>"
         )
-    # A mount of forty strategies reports past the length the Bot API accepts,
-    # and the refusal would land after every envelope had already left.
-    return _as_messages(lines)
+    delivered = sum(1 for delivery in deliveries if delivery.delivered)
+    footer = f"{delivered} of {len(deliveries) + len(failures)} fired"
+    if problems:
+        footer += f" · {em.WARNING} {len(problems)} problem(s)"
+    # Problems lead, so a clean-looking first page means a clean drill.
+    return Paginator(
+        title,
+        [TextSection(problems), TextSection(fired_entries), TextSection(closing_notes)],
+        footer=footer,
+    )
 
 
 def usage(
@@ -700,19 +714,25 @@ def usage(
     *,
     include_all: bool = True,
     runner_answered: bool = True,
-) -> str:
+    refusal: str = "",
+) -> Paginator:
     """What to type, with the values this book actually has.
 
+    *refusal* is why the last attempt was turned down, said above the list.
     When the runner did not answer, the strategy names are missing from the
     list rather than wrong — so the caveat is printed instead of letting the
     operator read "these are your options" off an incomplete list.
     """
     options = (["all"] if include_all else []) + choices
-    listed = "\n".join(f"· <code>/{command} {escaped(option)}</code>" for option in options)
     caveat = (
         ""
         if runner_answered
-        else f"\n\n{em.WARNING} The runner is not answering, so strategy names"
+        else f"{em.WARNING} The runner is not answering, so strategy names"
         " are missing from this list."
     )
-    return f"Name what to act on:\n{listed}{caveat}"
+    headline = "Name what to act on:"
+    return Paginator(
+        f"{refusal}\n\n{headline}" if refusal else headline,
+        [TextSection([f"· <code>/{command} {escaped(option)}</code>" for option in options])],
+        footer=caveat,
+    )
