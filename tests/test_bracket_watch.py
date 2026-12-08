@@ -92,7 +92,7 @@ class StagedSignals(RecordingSignals):
         return {uxid: self.staged[uxid] for uxid in cycle_ids if uxid in self.staged}
 
 
-def make_bar(open_time, *, high, low) -> Candle:
+def make_bar(open_time, *, high, low, spread=None) -> Candle:
     return Candle(
         origin=settings.state_scope.origin(),
         symbol="XAUUSD",
@@ -103,6 +103,7 @@ def make_bar(open_time, *, high, low) -> Candle:
         low=low,
         close=(high + low) / 2,
         tick_count=5,
+        spread=spread,
     )
 
 
@@ -481,7 +482,7 @@ async def test_a_bid_touch_of_a_short_target_is_reported_and_not_booked(caplog):
     runner, slot = watched_runner()
     uxid = await enter_short(runner, slot)
 
-    # Two bars reaching 1970 by less than the margin (about 0.6 at this price).
+    # Two bars without a spread, reaching 1970 by less than XAUUSD's 1.0 fallback margin.
     for bar_index in range(2):
         await runner.feed_candle_serialized(
             slot, make_bar(ENTRY_DECIDED + bar_index * BAR_SPAN, high=1999.0, low=1969.8)
@@ -513,14 +514,63 @@ async def test_a_symbols_own_margin_replaces_the_fallback():
 
 def test_the_short_margin_per_symbol():
     defaults = RunnerSettings()
-    assert defaults.short_target_margin("XAUUSD", 2000.0) == pytest.approx(0.6)
+    assert defaults.short_target_margin("EURUSD", 1.1) == pytest.approx(0.00033)
     assert defaults.short_target_margin("usoil", 60.0) == 0.06
     assert defaults.short_target_margin("XAGUSD", 46.0) == 0.045
+    assert defaults.short_target_margin("XAUUSD", 3800.0) == 1.0
+    # A flat 3 bps is ~15 points on US30, twelve times what it quotes.
+    assert defaults.short_target_margin("US30", 50400.0) == 4.0
+    assert defaults.short_target_margin("USTEC", 26500.0) == 2.5
+    assert defaults.short_target_margin("US500", 7200.0) == 1.0
     assert (
         RunnerSettings(bracket_short_margins={"USOIL": 0.1}).short_target_margin("USOIL", 60.0)
         == 0.1
     )
-    assert RunnerSettings(bracket_short_margin_bps=0).short_target_margin("XAUUSD", 2000.0) == 0
+    assert RunnerSettings(bracket_short_margin_bps=0).short_target_margin("EURUSD", 1.1) == 0
+
+
+async def test_a_bar_with_its_spread_is_judged_on_its_ask_not_the_margin():
+    runner, slot = watched_runner()
+    runner.bracket_watch._settings = RunnerSettings(bracket_short_margins={"XAUUSD": 5.0})
+    await enter_short(runner, slot)
+
+    # Bid low 1969.6 is far inside a 5.0 margin; its ask, 1969.8, is under the 1970 target.
+    await runner.feed_candle_serialized(
+        slot, make_bar(ENTRY_DECIDED, high=1999.0, low=1969.6, spread=0.2)
+    )
+
+    assert slot.factory.open_cycle("XAUUSD") is None
+    (filled,) = runner.events.named("bracket_filled")
+    assert filled["payload"]["action"] == "TP2" and filled["payload"]["level"] == 1970.0
+
+
+async def test_a_bid_touch_the_ask_did_not_follow_is_not_booked(caplog):
+    caplog.set_level("INFO")
+    runner, slot = watched_runner()
+    uxid = await enter_short(runner, slot)
+
+    # Bid low 1969.9 touches 1970; its ask, 1970.2, does not.
+    await runner.feed_candle_serialized(
+        slot, make_bar(ENTRY_DECIDED, high=1999.0, low=1969.9, spread=0.3)
+    )
+
+    assert slot.factory.open_cycle("XAUUSD") == uxid
+    assert runner.events.named("bracket_filled") == []
+    assert any("but not by its ask" in record.getMessage() for record in caplog.records)
+
+
+async def test_a_short_stop_reached_only_by_the_ask_is_booked():
+    runner, slot = watched_runner()
+    await enter_short(runner, slot)
+
+    # Bid high 2009.8 stays under the 2010 stop; its ask, 2010.1, reaches it.
+    await runner.feed_candle_serialized(
+        slot, make_bar(ENTRY_DECIDED, high=2009.8, low=1990.0, spread=0.3)
+    )
+
+    assert slot.factory.open_cycle("XAUUSD") is None
+    (filled,) = runner.events.named("bracket_filled")
+    assert filled["payload"]["action"] == "SL" and filled["payload"]["level"] == 2010.0
 
 
 def test_the_short_margins_are_read_from_the_environment(monkeypatch):

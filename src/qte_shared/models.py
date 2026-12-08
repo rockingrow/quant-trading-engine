@@ -107,6 +107,11 @@ class Candle(BaseModel):
     tick_count: int = 0
     is_closed: bool = True
     origin: MarketDataOrigin | None = None
+    #: The smallest ask-minus-bid distance the bar saw, in **price units**, when
+    #: the feed reports one (MT5 bars do, in points, converted on decode); else
+    #: ``None``. The OHLC are bid prices, so ``low + spread`` is the lowest the
+    #: ask can have been — what decides a short's resting stop and targets.
+    spread: float | None = Field(default=None, ge=0)
 
 
 class CandleClosedEvent(BaseModel):

@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A short's resting stop and targets are judged on the bar's own ask.** MT5
+  bars are bid prices and a short's bracket orders are buys, filled at the ask;
+  the runner made up for it with a flat margin of 3 basis points, about 15
+  points on US30 against a spread of ~1.3, so a target the broker had filled
+  stayed open in QTE's book. Every MT5 bar already carries its smallest spread,
+  in points: QTE now keeps it on the candle in price units (`Candle.spread`,
+  optional; each symbol's point in the MT5 plan's new `[provider].points`), also
+  through the history a backfill asks for, and the bracket watch books a short's
+  target when `low + spread` reaches it and its stop when `high + spread` does.
+  Longs are unchanged. A bar without a spread (stored before, or a symbol with
+  no point) keeps the margin rule, now with per-symbol distances sized to what
+  each account quotes (US30 4.0, USTEC 2.5, US500 1.0, XAUUSD 1.0); the bps
+  default stays for anything else. A configured point the prices are not
+  multiples of is reported and its spread dropped.
 - **A cycle the broker's stop or target closed now leaves QTE's book.** QTE takes
   no execution feedback and a strategy sends nothing when its own bracket
   fills, so a cycle left the live book only when QTE itself sent a close: every

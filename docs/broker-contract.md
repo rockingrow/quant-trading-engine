@@ -365,8 +365,10 @@ change together.
   `open_positions` and Telegram for good — so the runner **infers** the fill
   from its own closed bars with the fill simulator's rule (stop before target on
   a bar that covers both; TP1 takes its share of the entry size and moves the
-  stop for the *next* bar; a short's target, bought at the ask, has to be cleared
-  by the bid with a spread margin) and books it: the cycle leaves or shrinks, an
+  stop for the *next* bar; a short's stop and targets, bought at the ask, are
+  judged on the bar's ask — its bid plus the spread the bar records — or, on a
+  bar without one, its target has to be cleared by the bid with a spread margin)
+  and books it: the cycle leaves or shrinks, an
   `engine_events` row `bracket_filled` is written, and the Telegram message
   says the close was inferred. Nothing is staged in the outbox and nothing is
   published. A strategy's own exit for what its bracket already took — a

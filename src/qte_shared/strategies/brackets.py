@@ -23,9 +23,19 @@ What the raw bar can and cannot say live, on MT5's bid bars:
 * a short's are buys, filled at the ask. A rising ask reaches the stop before the
   bid does, so the broker fills no later than the bar shows it;
 * a falling **bid reaches a short's target before the ask does**, so a bare touch
-  would book a fill the broker has not made and drop a short it still holds. A
-  caller reading bid bars passes ``short_margin``, the spread the bid has to
-  clear the target by. It is zero by default, which is the replay's own rule.
+  would book a fill the broker has not made and drop a short it still holds.
+
+So a short's bracket is judged on the **ask of the same bar** when the bar says
+where it was: ``spread``, the smallest ask-minus-bid distance the bar saw (MT5
+records it per bar). ``low + spread`` is the lowest the ask can have traded, so
+a target at or above it is one the ask could reach — the fill the broker made —
+and one below it is one the ask never reached; ``high + spread`` at or above the
+stop is a stop the ask surely reached. The only error left is the spread at that
+very tick being wider than the bar's minimum.
+
+A bar without a spread falls back to ``short_margin``: the distance the bid has
+to clear a short's target by, the stop staying on the bid. Both are zero by
+default, which is the replay's own rule.
 """
 
 from __future__ import annotations
@@ -87,6 +97,7 @@ def apply_bar(
     high: float,
     low: float,
     short_margin: float = 0.0,
+    spread: float | None = None,
 ) -> list[BracketFill]:
     """Book whatever of *position*'s bracket the bar filled; mutate it in place.
 
@@ -94,12 +105,19 @@ def apply_bar(
     nothing. After a terminal fill the caller ends the cycle. A cycle restored
     without a size (``remaining is None``) still ends on its stop or its last
     target; a first target on it is recorded and moves the stop, but closes no
-    known amount. *short_margin*, in price units, is how far below a short's
-    target the bar's low has to reach; stops and longs ignore it.
+    known amount.
+
+    *high* and *low* are bid prices. *spread*, when known, puts a short's stop
+    and targets on the bar's ask (``high + spread``, ``low + spread``) and
+    *short_margin* is not used. Without it, *short_margin*, in price units, is
+    how far below a short's target the bid has to reach. Longs ignore both.
     """
     direction = _direction(position)
     if direction is None:
         return []
+    if direction == -1 and spread is not None:
+        # The short's resting orders are buys: judge them on the bar's ask.
+        high, low, short_margin = high + spread, low + spread, 0.0
     fills: list[BracketFill] = []
 
     if position.sl is not None and touched(position.sl, direction, high, low, is_stop=True):
@@ -159,19 +177,22 @@ def apply_bar(
 
 
 def target_inside_margin(
-    position: OpenPosition, *, low: float, short_margin: float
+    position: OpenPosition, *, low: float, short_margin: float, spread: float | None = None
 ) -> float | None:
-    """A short's pending target the bid reached without clearing the margin.
+    """A short's pending target the bid reached but :func:`apply_bar` did not book.
 
-    Nothing says whether the broker's ask got there, so the cycle stays booked
-    open; a caller reports it rather than guessing. ``None`` for a long, and for
-    a bar that stayed above every pending target or cleared it.
+    With a *spread* that is a target the bid touched and the bar's ask did not:
+    the broker did not fill it. Without one, a target inside *short_margin*,
+    which nothing can settle either way — the cycle stays booked open and a
+    caller reports it rather than guessing. ``None`` for a long, and for a bar
+    that stayed above every pending target or booked it.
     """
     if _direction(position) != -1:
         return None
+    clearance = spread if spread is not None else short_margin
     pending = [None if position.tp1_filled else position.tp1, position.tp2]
     for level in pending:
-        if level is not None and level - short_margin < low <= level:
+        if level is not None and level - clearance < low <= level:
             return level
     return None
 

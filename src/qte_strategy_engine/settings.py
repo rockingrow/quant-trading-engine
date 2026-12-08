@@ -11,9 +11,22 @@ from typing import Annotated, Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-#: Symbols whose usual spread is wider than ``bracket_short_margin_bps`` covers,
-#: as a price distance. ``QTE_RUNNER__BRACKET_SHORT_MARGINS`` overrides an entry.
-WIDE_SPREAD_MARGINS: dict[str, float] = {"USOIL": 0.06, "XAGUSD": 0.045}
+#: The fallback margin per symbol, as a price distance, for a bar that carries no
+#: spread of its own — the bid has to clear a short's target by this much before
+#: it is booked. Two to four times what each account quotes now
+#: (``config/costs.toml``), so a rollover spike is mostly covered: US30 1.2-1.3
+#: (at most 4.0 since August 2026), USTEC 1.1, US500 0.4, XAUUSD 0.25 — a flat
+#: ``bracket_short_margin_bps`` of 3 is ~15 points on US30 and kept a filled
+#: target open. USOIL and XAGUSD quote wider than
+#: the bps default. ``QTE_RUNNER__BRACKET_SHORT_MARGINS`` overrides an entry.
+WIDE_SPREAD_MARGINS: dict[str, float] = {
+    "USOIL": 0.06,
+    "XAGUSD": 0.045,
+    "XAUUSD": 1.0,
+    "US30": 4.0,
+    "USTEC": 2.5,
+    "US500": 1.0,
+}
 
 PriceDistance = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
@@ -112,11 +125,12 @@ class RunnerSettings(BaseSettings):
     #: cycle open in QTE's book forever. Nothing is ever sent either way; this
     #: is the kill switch, not a mode.
     bracket_watch: Literal["on", "off"] = "on"
-    #: How far the bid has to trade below a short's target before that watch
-    #: books it. The target is bought at the ask and the bars are bid, so a bare
-    #: touch is not a fill. In basis points of the price, for any symbol without
-    #: a distance of its own. Wider than the spread by enough to survive it, and
-    #: no wider: a fill the broker makes inside the margin is not booked.
+    #: For a bar that carries no spread (a bar that does is judged on its own
+    #: ask): how far the bid has to trade below a short's target before that
+    #: watch books it. The target is bought at the ask and the bars are bid, so a
+    #: bare touch is not a fill. In basis points of the price, for any symbol
+    #: without a distance of its own. Wider than the spread by enough to survive
+    #: it, and no wider: a fill the broker makes inside the margin is not booked.
     bracket_short_margin_bps: float = Field(default=3.0, ge=0, allow_inf_nan=False)
     #: The same distance per symbol, in price units, as JSON:
     #: ``{"XAUUSD": 0.5, "USOIL": 0.08}``.

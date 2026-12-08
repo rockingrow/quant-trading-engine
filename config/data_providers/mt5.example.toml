@@ -124,6 +124,20 @@ history_bars = 500
 #max_pending_bars = 10000
 #max_backoff_seconds = 30.0
 
+# ── Each symbol's MT5 point: what makes a bar's spread a price ──────────
+#
+# Every MT5 bar carries `spread`, the smallest ask-minus-bid distance in the
+# bar, counted in points. With the symbol's point (MT5 symbol_info.point) QTE
+# keeps it in price units, and the runner judges a short's resting stop and
+# targets on that bar's ask (low + spread, high + spread) — the fill the broker
+# actually made — instead of on the bid. A symbol left out keeps no spread, and
+# its shorts fall back to QTE_RUNNER__BRACKET_SHORT_MARGINS; the feed says which
+# at start. A price that is not a multiple of the point it is given (a point
+# too coarse) is reported and the spread dropped. Values for Exness, checked
+# against the ingester's bars:
+#points = { XAUUSD = 0.001, XAGUSD = 0.001, USOIL = 0.001, USDJPY = 0.001, USDCAD = 0.00001, US500 = 0.01, USTEC = 0.01, US30 = 0.1 }
+points = { XAUUSD = 0.001, USOIL = 0.001 }
+
 
 # ── One table per symbol ────────────────────────────────────────────────
 #

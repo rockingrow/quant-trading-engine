@@ -243,3 +243,98 @@ def test_a_target_reached_inside_the_margin_is_named():
     assert target_inside_margin(position, low=95.8, short_margin=0.5) is None
     assert target_inside_margin(position, low=89.8, short_margin=0.5) == 90.0
     assert target_inside_margin(cycle(SignalAction.LONG), low=89.8, short_margin=0.5) is None
+
+
+# ── A short's bracket judged on the bar's own ask ────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("low", "expected"),
+    [(89.6, []), (89.0, [SignalAction.TP2]), (88.0, [SignalAction.TP2])],
+)
+def test_a_short_target_fills_when_the_bars_ask_reaches_it(low, expected):
+    position = cycle(SignalAction.SHORT)
+    # Spread 1.0: the ask low is low + 1.0, so 89.6 puts it at 90.6, above 90.
+    fills = apply_bar(position, open_time=FIRST_BAR, high=101.0, low=low, spread=1.0)
+
+    assert [fill.action for fill in fills] == expected
+    assert all(fill.level == 90.0 for fill in fills)
+
+
+def test_a_known_spread_replaces_the_margin():
+    # Bid low 89.2 clears no 5.0 margin, but its ask (89.7) is below the target.
+    position = cycle(SignalAction.SHORT)
+    fills = apply_bar(
+        position, open_time=FIRST_BAR, high=101.0, low=89.2, short_margin=5.0, spread=0.5
+    )
+
+    assert [fill.action for fill in fills] == [SignalAction.TP2]
+
+
+def test_a_short_stop_reached_by_the_ask_alone_is_booked():
+    position = cycle(SignalAction.SHORT)
+    # The bid high 104.6 stays under the 105 stop; its ask, 105.1, does not.
+    fills = apply_bar(position, open_time=FIRST_BAR, high=104.6, low=99.0, spread=0.5)
+
+    assert [fill.action for fill in fills] == [SignalAction.SL]
+    assert fills[0].level == 105.0
+
+
+def test_a_spread_leaves_longs_on_the_bid():
+    position = cycle(SignalAction.LONG)
+    # A long's target is a sell at the bid: 109.6 has not reached 110 whatever the ask did.
+    assert apply_bar(position, open_time=FIRST_BAR, high=109.6, low=99.0, spread=1.0) == []
+    fills = apply_bar(position, open_time=FIRST_BAR, high=110.0, low=99.0, spread=1.0)
+    assert [fill.action for fill in fills] == [SignalAction.TP2]
+
+
+def test_a_target_the_bid_touched_and_the_ask_did_not_is_named():
+    position = cycle(SignalAction.SHORT)
+
+    assert target_inside_margin(position, low=89.8, short_margin=5.0, spread=0.5) == 90.0
+    assert target_inside_margin(position, low=89.4, short_margin=5.0, spread=0.5) is None
+    assert target_inside_margin(position, low=90.1, short_margin=5.0, spread=0.5) is None
+
+
+def test_the_us30_short_of_2026_12_07_books_tp2_on_the_bar_the_broker_filled():
+    """The cycle that stayed open: TP2 50387.7, broker filled it on the 00:00 bar.
+
+    Bars as the MT5 ingester served them (bid low, minimum spread 10 and 13
+    points of 0.1). The 19:30 bid went 0.2 under the target while its ask stayed
+    above; the 00:00 ask went 9 points under it.
+    """
+    position = OpenPosition(
+        signal_uxid="0E422465E18BB0D4",
+        strategy="MT5_US30_STOCH_RSI_SHORT_M15_V1",
+        symbol="US30",
+        action=SignalAction.SHORT,
+        opened_at=datetime(2026, 12, 7, 10, 0, tzinfo=UTC),
+        price=50906.4,
+        quantity=0.3849,
+        remaining=0.30792,
+        sl=50906.4,
+        tp1=50491.4,
+        tp2=50387.7,
+        tp1_percent=20.0,
+        tp1_filled=True,
+        move_sl_to_be=True,
+    )
+    touched_by_the_bid = apply_bar(
+        position,
+        open_time=datetime(2026, 12, 7, 19, 30, tzinfo=UTC),
+        high=50443.5,
+        low=50387.5,
+        spread=1.0,
+    )
+    filled_by_the_ask = apply_bar(
+        position,
+        open_time=datetime(2026, 12, 8, 0, 0, tzinfo=UTC),
+        high=50437.3,
+        low=50377.4,
+        spread=1.3,
+    )
+
+    assert touched_by_the_bid == []
+    assert [fill.action for fill in filled_by_the_ask] == [SignalAction.TP2]
+    assert filled_by_the_ask[0].quantity == pytest.approx(0.30792)
+    assert is_finished(filled_by_the_ask, position)

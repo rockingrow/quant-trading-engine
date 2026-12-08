@@ -114,6 +114,14 @@ class IngesterBarFeed(LiveFeed):
         if not self._series:
             log.info("MT5 ingester feed has no symbols — not subscribing")
             return None
+        unpointed = [symbol for symbol in self.symbols if symbol not in self._config.points]
+        if unpointed:
+            log.warning(
+                "No MT5 point configured for %s: their bars carry no spread, so a short's "
+                "stop and targets there are judged on the bid with the runner's fallback "
+                "margin instead of on the bar's ask. Add them to [provider].points",
+                ", ".join(unpointed),
+            )
         self._running = True
         self._worker = asyncio.create_task(self._process(), name=f"{self.name}-worker")
         self._receiver = asyncio.create_task(self._receive(), name=self.name)
@@ -275,7 +283,7 @@ class IngesterBarFeed(LiveFeed):
 
     async def _handle_raw(self, raw: bytes) -> None:
         try:
-            bar = decode_bar_closed(raw, self._config.schema_versions)
+            bar = decode_bar_closed(raw, self._config.schema_versions, self._config.points)
         except IngesterPayloadError as exc:
             log.warning("MT5 ingester sent an unusable message: %s — %.160r", exc, raw)
             return
