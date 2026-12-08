@@ -1,10 +1,10 @@
 """Executable spec for the operator's Telegram bot.
 
-Three things are worth pinning and nothing else is: the table renderer (columns
-skew for one wrong character, and a skewed table is unreadable on a phone), the
-paging arithmetic, and the argument parsing in front of the commands that
-change a live engine — ``all``, a symbol, a strategy, and a refusal with the
-list of what the book actually has.
+Two things are worth pinning and nothing else is: the table renderer (columns
+skew for one wrong character, and a skewed table is unreadable on a phone), and
+the argument parsing in front of the commands that change a live engine —
+``all``, a symbol, a strategy, and a refusal with the list of what the book
+actually has.
 
 The message bodies are asserted through the presenters, which are pure
 functions of what the engine answered, so none of this needs a Telegram
@@ -19,13 +19,17 @@ import pytest
 
 from qte_bot import presenters
 from qte_bot.handlers import _as_scope, _scope_from_callback
-from qte_bot.pagination import page_footer, page_of, paginate, pagination_keyboard
 from qte_bot.settings import bot_settings
 from qte_bot.tables import render_table
 from qte_strategy_engine.db import ClosedCycle
 
 SYMBOLS = ["XAUUSD", "EURUSD"]
 STRATEGIES = ["MT5_GOLD_M15_V2"]
+
+
+def text_of(listing) -> str:
+    """Everything a reply says, across all of its pages."""
+    return "\n".join(listing.page_texts)
 
 
 # ── Tables ────────────────────────────────────────────────────────────────
@@ -62,32 +66,6 @@ def test_a_cell_cannot_inject_markup():
 def test_a_short_row_is_padded_rather_than_raising():
     rendered = render_table(("A", "B", "C"), [("one",)])
     assert "one" in rendered
-
-
-# ── Paging ────────────────────────────────────────────────────────────────
-
-
-def test_a_page_knows_where_it_sits():
-    assert page_footer(page_of(42, 10, 0)) == "Showing 1-10 of 42"
-    assert page_footer(page_of(42, 10, 40)) == "Showing 41-42 of 42"
-    assert page_footer(page_of(0, 10, 0)) == "Nothing to show"
-
-
-def test_the_first_page_offers_next_only_and_the_last_offers_prev_only():
-    first = pagination_keyboard(page_of(42, 10, 0), lambda offset: f"closed:{offset}")
-    last = pagination_keyboard(page_of(42, 10, 40), lambda offset: f"closed:{offset}")
-    assert [button.callback_data for button in first.inline_keyboard[0]] == ["closed:10"]
-    assert [button.callback_data for button in last.inline_keyboard[0]] == ["closed:30"]
-
-
-def test_one_page_needs_no_buttons_at_all():
-    assert pagination_keyboard(page_of(4, 10, 0), lambda offset: f"closed:{offset}") is None
-
-
-def test_an_offset_past_the_end_clamps_to_the_first_page():
-    """A Next button on a message left open while the list shrank must not dead-end."""
-    rows, page = paginate(["a", "b", "c"], limit=2, offset=99)
-    assert rows == ["a", "b"] and page["offset"] == 0
 
 
 # ── Scope parsing ─────────────────────────────────────────────────────────
@@ -150,7 +128,7 @@ def test_the_redis_body_lists_each_series_and_who_wrote_it():
             "error": False,
         }
     ]
-    body = presenters.redis_windows(windows, "dev.shadow.mt5", "mt5")
+    body = text_of(presenters.redis_windows(windows, "dev.shadow.mt5", "mt5"))
     assert "XAUUSD" in body and "420" in body
     assert "dev.shadow.mt5" in body
     assert "mt5" in body
@@ -191,24 +169,26 @@ def test_the_runner_body_spells_out_why_a_pair_is_not_ready():
             },
         ],
     }
-    body = presenters.runner_status(status)
+    body = text_of(presenters.runner_status(status))
     assert "paused by /prevent" in body
     assert "still warming (12/200 bars)" in body
     assert "12/200" in body
 
 
 def test_the_positions_body_carries_the_columns_an_operator_asked_for():
-    body = presenters.open_positions(
-        [
-            {
-                "symbol": "XAUUSD",
-                "timeframe": "M15",
-                "strategy": "MT5_GOLD_M15_V2",
-                "signal_uxid": "9F2C4B7E18A3D605",
-                "opened_at": datetime(2026, 10, 8, 9, 15, tzinfo=UTC),
-            }
-        ],
-        "dev.shadow.mt5",
+    body = text_of(
+        presenters.open_positions(
+            [
+                {
+                    "symbol": "XAUUSD",
+                    "timeframe": "M15",
+                    "strategy": "MT5_GOLD_M15_V2",
+                    "signal_uxid": "9F2C4B7E18A3D605",
+                    "opened_at": datetime(2026, 10, 8, 9, 15, tzinfo=UTC),
+                }
+            ],
+            "dev.shadow.mt5",
+        )
     )
     for expected in ("XAUUSD", "M15", "MT5_GOLD_M15_V2", "9F2C4B7E18A3D605"):
         assert expected in body
@@ -216,7 +196,7 @@ def test_the_positions_body_carries_the_columns_an_operator_asked_for():
 
 
 def test_an_empty_book_says_flat_rather_than_printing_an_empty_table():
-    assert "Flat" in presenters.open_positions([], "dev.shadow.mt5")
+    assert "Flat" in text_of(presenters.open_positions([], "dev.shadow.mt5"))
 
 
 def test_the_closed_body_shows_what_closed_each_cycle():
@@ -235,18 +215,24 @@ def test_the_closed_body_shows_what_closed_each_cycle():
             actions=2,
         )
     ]
-    body = presenters.closed_cycles(cycles, page_of(1, 10, 0), "dev.shadow.mt5")
+    body = text_of(
+        presenters.closed_cycles(cycles, "dev.shadow.mt5", number=0, page_count=1, closed_total=1)
+    )
     assert "TP1" in body and "XAUUSD" in body
-    assert "Showing 1-1 of 1" in body
+    assert "Page 1/1 · 1 closed" in body
 
 
 def test_the_flat_result_separates_what_closed_from_what_did_not():
-    body = presenters.flat_result(
-        {
-            "closed": [{"strategy": "S", "symbol": "XAUUSD", "signal_uxid": "9F2C4B7E18A3D605"}],
-            "refused": [{"strategy": "S", "symbol": "EURUSD", "reason": "shadow mode"}],
-        },
-        {"everything": True},
+    body = text_of(
+        presenters.flat_result(
+            {
+                "closed": [
+                    {"strategy": "S", "symbol": "XAUUSD", "signal_uxid": "9F2C4B7E18A3D605"}
+                ],
+                "refused": [{"strategy": "S", "symbol": "EURUSD", "reason": "shadow mode"}],
+            },
+            {"everything": True},
+        )
     )
     assert "Closed 1" in body and "9F2C4B7E18A3D605" in body
     assert "Not closed (1)" in body and "shadow mode" in body
@@ -254,42 +240,50 @@ def test_the_flat_result_separates_what_closed_from_what_did_not():
 
 def test_a_gate_that_was_stored_but_not_announced_says_so():
     """The difference between "paused now" and "paused on the next bar"."""
-    body = presenters.gate_result(
-        {"everything": False, "symbols": ["XAUUSD"], "strategies": []},
-        blocking=True,
-        announced=False,
-        namespace="dev.shadow.mt5",
+    body = text_of(
+        presenters.gate_result(
+            {"everything": False, "symbols": ["XAUUSD"], "strategies": []},
+            blocking=True,
+            announced=False,
+            namespace="dev.shadow.mt5",
+        )
     )
     assert "XAUUSD" in body
     assert "no runner answered" in body
 
 
 def test_the_usage_text_lists_what_the_book_actually_has():
-    body = presenters.usage("flat", SYMBOLS + STRATEGIES)
+    body = text_of(presenters.usage("flat", SYMBOLS + STRATEGIES))
     assert "/flat all" in body
     for name in SYMBOLS + STRATEGIES:
         assert name in body
 
 
 def test_a_warmup_result_shows_the_window_before_and_after():
-    body = presenters.warmup_result(
-        {"warmed": [{"symbol": "XAUUSD", "timeframe": "M15", "bars_before": 120, "bars": 500}]},
-        "dev.shadow.mt5",
+    body = text_of(
+        presenters.warmup_result(
+            {"warmed": [{"symbol": "XAUUSD", "timeframe": "M15", "bars_before": 120, "bars": 500}]},
+            "dev.shadow.mt5",
+        )
     )
     assert "120" in body and "500" in body
 
 
 def test_a_flush_result_says_what_was_dropped_and_what_to_do_next():
-    body = presenters.flush_result(
-        {"flushed": [{"symbol": "XAUUSD", "timeframe": "M15", "dropped": 420}]},
-        "dev.shadow.mt5",
+    body = text_of(
+        presenters.flush_result(
+            {"flushed": [{"symbol": "XAUUSD", "timeframe": "M15", "dropped": 420}]},
+            "dev.shadow.mt5",
+        )
     )
     assert "420" in body
     assert "/warmup" in body
 
 
 def test_an_unfed_symbol_is_named_in_the_reply():
-    body = presenters.flush_result({"flushed": [], "unknown": ["BTCUSDT"]}, "dev.shadow.mt5")
+    body = text_of(
+        presenters.flush_result({"flushed": [], "unknown": ["BTCUSDT"]}, "dev.shadow.mt5")
+    )
     assert "BTCUSDT" in body
 
 
@@ -307,6 +301,6 @@ def test_operator_ids_are_parsed_leniently_but_never_invented(monkeypatch, confi
 
 def test_the_usage_text_admits_when_strategy_names_are_missing():
     """A silent runner means an incomplete list, not a shorter one."""
-    body = presenters.usage("prevent", SYMBOLS, runner_answered=False)
+    body = text_of(presenters.usage("prevent", SYMBOLS, runner_answered=False))
     assert "runner is not answering" in body
     assert "strategy names are missing" in body

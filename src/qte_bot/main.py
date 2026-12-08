@@ -24,6 +24,7 @@ from aiogram.types import TelegramObject
 from qte_bot import handlers
 from qte_bot.access import CommandMenu
 from qte_bot.engine_client import EngineClient
+from qte_bot.pagination import PageStore
 from qte_bot.settings import bot_settings
 from qte_shared.logging_setup import configure_logging, get_logger
 
@@ -33,11 +34,12 @@ SERVICE_NAME = "qte-bot"
 
 
 class Dependencies(BaseMiddleware):
-    """Hands every handler the engine client, and keeps the menu in step."""
+    """Hands every handler its collaborators, and keeps the menu in step."""
 
     def __init__(self, engine: EngineClient, menu: CommandMenu) -> None:
         self._engine = engine
         self._menu = menu
+        self._page_store = PageStore()
 
     async def __call__(
         self,
@@ -46,6 +48,7 @@ class Dependencies(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         data["engine"] = self._engine
+        data["page_store"] = self._page_store
         bot = data.get("bot")
         sender = getattr(event, "from_user", None)
         if bot is not None and sender is not None:

@@ -3,12 +3,16 @@
 Each one is the same three lines of work — ask the engine, render, send — with
 the rendering in :mod:`qte_bot.presenters` and the asking in
 :mod:`qte_bot.engine_client`. What is left here is the part that is genuinely
-about Telegram: parsing an argument, paging a table, and the one confirmation
+about Telegram: parsing an argument, turning a page, and the one confirmation
 step that stands in front of ``/flat``.
+
+Every reply that lists something is sent as ``page_store.publish(...)``, so it is
+paged the same way whatever the command.
 
 Callback data, and its 64-byte budget:
 
-* ``closed:{offset}`` — page the closed-cycle table
+* ``pg:{token}:{page}`` — turn the page of a listing
+* ``closed:{offset}`` — page the closed-cycle table, asked of Postgres again
 * ``flat:ok:a`` / ``flat:ok:s:{SYMBOL}`` / ``flat:ok:t:{STRATEGY}`` — confirmed
   FLAT, carrying the scope rather than an index into something remembered
   server-side: a button pressed ten minutes later must still act on exactly
@@ -33,15 +37,11 @@ from qte_bot import presenters
 from qte_bot.access import IsOperator
 from qte_bot.commands import HELP
 from qte_bot.engine_client import EngineClient
-from qte_bot.pagination import page_of, pagination_keyboard
+from qte_bot.pagination import CALLBACK_PREFIX, PageStore, page_keyboard
 from qte_shared import emoji_constants as em
 from qte_shared.logging_setup import get_logger
 
 log = get_logger(__name__)
-
-#: Rows per page of ``/closed``. A code constant and not a setting: it is sized
-#: to the width of that table, not to a deployment's taste.
-CLOSED_PER_PAGE = 10
 
 router = Router(name="qte-bot")
 router.message.filter(IsOperator())
@@ -67,33 +67,34 @@ async def show_help(message: Message, engine: EngineClient) -> None:
 
 
 @router.message(Command("redis"))
-async def show_redis(message: Message, engine: EngineClient) -> None:
+async def show_redis(message: Message, engine: EngineClient, page_store: PageStore) -> None:
     windows = await engine.candle_windows()
     provider = await engine.history_provider()
-    await message.answer(presenters.redis_windows(windows, engine.namespace, provider))
+    listing = presenters.redis_windows(windows, engine.namespace, provider)
+    await message.answer(**page_store.publish(listing))
 
 
 @router.message(Command("runner"))
-async def show_runner(message: Message, engine: EngineClient) -> None:
+async def show_runner(message: Message, engine: EngineClient, page_store: PageStore) -> None:
     status = await engine.runner_status()
     if status is None:
         await message.answer(presenters.NO_RUNNER.format(namespace=engine.namespace))
         return
-    await message.answer(presenters.runner_status(status))
+    await message.answer(**page_store.publish(presenters.runner_status(status)))
 
 
 @router.message(Command("strategies"))
-async def show_strategies(message: Message, engine: EngineClient) -> None:
+async def show_strategies(message: Message, engine: EngineClient, page_store: PageStore) -> None:
     repositories = await engine.mounted_repositories()
-    # Several messages when the mount is large; each is a complete set of boxes.
-    for body in presenters.strategy_bundles(repositories, engine.namespace):
-        await message.answer(body)
+    listing = presenters.strategy_bundles(repositories, engine.namespace)
+    await message.answer(**page_store.publish(listing))
 
 
 @router.message(Command("positions"))
-async def show_positions(message: Message, engine: EngineClient) -> None:
+async def show_positions(message: Message, engine: EngineClient, page_store: PageStore) -> None:
     positions = await engine.open_positions()
-    await message.answer(presenters.open_positions(positions, engine.namespace))
+    listing = presenters.open_positions(positions, engine.namespace)
+    await message.answer(**page_store.publish(listing))
 
 
 @router.message(Command("closed"))
@@ -115,25 +116,44 @@ async def page_closed(call: CallbackQuery, engine: EngineClient) -> None:
 
 
 async def _closed_page(engine: EngineClient, *, offset: int) -> dict[str, Any]:
-    cycles, total = await engine.closed_cycles(limit=CLOSED_PER_PAGE, offset=offset)
-    page = page_of(total, CLOSED_PER_PAGE, offset)
+    per_page = presenters.CLOSED_PER_PAGE
+    # A button sent by an earlier build may carry an offset between two pages.
+    number = offset // per_page
+    cycles, total = await engine.closed_cycles(limit=per_page, offset=number * per_page)
+    page_count = max(1, -(-total // per_page))
+    listing = presenters.closed_cycles(
+        cycles, engine.namespace, number=number, page_count=page_count, closed_total=total
+    )
     return {
-        "text": presenters.closed_cycles(cycles, page, engine.namespace),
-        "reply_markup": pagination_keyboard(page, lambda target: f"closed:{target}"),
+        "text": listing.render_page(0),
+        "reply_markup": page_keyboard(
+            number, page_count, lambda target: f"closed:{target * per_page}"
+        ),
     }
 
 
+@router.callback_query(F.data.startswith(f"{CALLBACK_PREFIX}:"))
+async def turn_page(callback: CallbackQuery, page_store: PageStore) -> None:
+    rendered = page_store.turn(callback.data or "")
+    if rendered is None:
+        await callback.answer("This list has expired — send the command again.", show_alert=True)
+        return
+    if isinstance(callback.message, Message):
+        await _safe_edit(callback.message, **rendered)
+    await callback.answer()
+
+
 @router.message(Command("mapping"))
-async def show_mapping(message: Message, engine: EngineClient) -> None:
+async def show_mapping(message: Message, engine: EngineClient, page_store: PageStore) -> None:
     mapping = await engine.strategy_mapping()
-    for body in presenters.strategy_mapping(mapping, engine.namespace):
-        await message.answer(body)
+    listing = presenters.strategy_mapping(mapping, engine.namespace)
+    await message.answer(**page_store.publish(listing))
 
 
 @router.message(Command("provider"))
-async def show_providers(message: Message, engine: EngineClient) -> None:
-    for body in presenters.data_providers(engine.provider_plans(), engine.namespace):
-        await message.answer(body)
+async def show_providers(message: Message, engine: EngineClient, page_store: PageStore) -> None:
+    listing = presenters.data_providers(engine.provider_plans(), engine.namespace)
+    await message.answer(**page_store.publish(listing))
 
 
 # ── Act: the drill ────────────────────────────────────────────────────────
@@ -151,7 +171,9 @@ def _matching_strategy(argument: str, names: list[str]) -> str | None:
 
 
 @router.message(Command("demo"))
-async def fire_demo(message: Message, command: CommandObject, engine: EngineClient) -> None:
+async def fire_demo(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
     """Fire the demo drill, and report it in the message that announced it.
 
     The strategy names come from the mount and not from the runner, because the
@@ -162,16 +184,16 @@ async def fire_demo(message: Message, command: CommandObject, engine: EngineClie
     names = await engine.mounted_strategy_names()
     argument = (command.args or "").strip()
     if not argument:
-        await message.answer(presenters.usage("demo", names))
+        await message.answer(**page_store.publish(presenters.usage("demo", names)))
         return
 
     wanted: str | None = None
     if argument.lower() != "all":
         wanted = _matching_strategy(argument, names)
         if wanted is None:
+            refusal = f"<code>{presenters.problem(argument)}</code> is not a strategy in the mount."
             await message.answer(
-                f"<code>{presenters.escaped(argument)}</code> is not a strategy in the mount."
-                "\n\n" + presenters.usage("demo", names)
+                **page_store.publish(presenters.usage("demo", names, refusal=refusal))
             )
             return
 
@@ -196,15 +218,12 @@ async def fire_demo(message: Message, command: CommandObject, engine: EngineClie
         log.exception("The demo drill could not run")
         await _safe_edit(
             announced,
-            f"⚠️ The drill could not run: <code>{presenters.escaped(failure)}</code>",
+            f"⚠️ The drill could not run: <code>{presenters.problem(failure)}</code>",
         )
         return
-    # The first message replaces the one that announced the drill; a report
-    # too long for one message continues underneath it.
+    # The report replaces the message that announced the drill.
     report = presenters.demo_result(deliveries, failures, engine.namespace, target)
-    await _safe_edit(announced, report[0])
-    for body in report[1:]:
-        await message.answer(body)
+    await _safe_edit(announced, **page_store.publish(report))
 
 
 # ── Scope parsing ─────────────────────────────────────────────────────────
@@ -245,24 +264,29 @@ def _as_scope(argument: str, symbols: list[str], strategies: list[str]) -> dict[
 
 
 async def _resolve_scope(
-    message: Message, command: CommandObject, engine: EngineClient, *, verb: str
+    message: Message,
+    command: CommandObject,
+    engine: EngineClient,
+    page_store: PageStore,
+    *,
+    verb: str,
 ) -> dict[str, Any] | None:
     """Parse the argument, or answer with what the operator could have typed."""
     symbols, strategies, runner_answered = await _known_names(engine)
-    if not (command.args or "").strip():
-        await message.answer(
-            presenters.usage(verb, symbols + strategies, runner_answered=runner_answered)
-        )
-        return None
-    scope = _as_scope(command.args, symbols, strategies)
-    if scope is None:
-        await message.answer(
-            f"<code>{presenters.escaped(command.args.strip())}</code> is not a symbol or a "
-            "strategy in this book.\n\n"
-            + presenters.usage(verb, symbols + strategies, runner_answered=runner_answered)
-        )
-        return None
-    return scope
+    argument = (command.args or "").strip()
+    scope = _as_scope(argument, symbols, strategies) if argument else None
+    if scope is not None:
+        return scope
+    refusal = (
+        f"<code>{presenters.problem(argument)}</code> is not a symbol or a strategy in this book."
+        if argument
+        else ""
+    )
+    listing = presenters.usage(
+        verb, symbols + strategies, runner_answered=runner_answered, refusal=refusal
+    )
+    await message.answer(**page_store.publish(listing))
+    return None
 
 
 # ── Act: FLAT, behind a confirmation ──────────────────────────────────────
@@ -302,8 +326,10 @@ def _scope_from_callback(encoded: str) -> dict[str, Any] | None:
 
 
 @router.message(Command("flat"))
-async def ask_flat(message: Message, command: CommandObject, engine: EngineClient) -> None:
-    scope = await _resolve_scope(message, command, engine, verb="flat")
+async def ask_flat(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    scope = await _resolve_scope(message, command, engine, page_store, verb="flat")
     if scope is None:
         return
     positions = await engine.open_positions()
@@ -333,7 +359,7 @@ async def cancel_flat(call: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data.startswith("flat:ok:"))
-async def confirm_flat(call: CallbackQuery, engine: EngineClient) -> None:
+async def confirm_flat(call: CallbackQuery, engine: EngineClient, page_store: PageStore) -> None:
     scope = _scope_from_callback(call.data or "")
     if scope is None:
         await call.answer("Unreadable scope", show_alert=True)
@@ -345,12 +371,12 @@ async def confirm_flat(call: CallbackQuery, engine: EngineClient) -> None:
         strategy=scope.get("strategy"),
     )
     if isinstance(call.message, Message):
-        body = (
-            presenters.NO_RUNNER.format(namespace=engine.namespace)
-            if reply is None
-            else presenters.flat_result(reply, scope)
-        )
-        await _safe_edit(call.message, body)
+        if reply is None:
+            await _safe_edit(call.message, presenters.NO_RUNNER.format(namespace=engine.namespace))
+        else:
+            await _safe_edit(
+                call.message, **page_store.publish(presenters.flat_result(reply, scope))
+            )
     await call.answer()
 
 
@@ -358,24 +384,29 @@ async def confirm_flat(call: CallbackQuery, engine: EngineClient) -> None:
 
 
 @router.message(Command("prevent"))
-async def prevent_bars(message: Message, command: CommandObject, engine: EngineClient) -> None:
-    await _change_gate(message, command, engine, blocking=True, verb="prevent")
+async def prevent_bars(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    await _change_gate(message, command, engine, page_store, blocking=True, verb="prevent")
 
 
 @router.message(Command("allow"))
-async def allow_bars(message: Message, command: CommandObject, engine: EngineClient) -> None:
-    await _change_gate(message, command, engine, blocking=False, verb="allow")
+async def allow_bars(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    await _change_gate(message, command, engine, page_store, blocking=False, verb="allow")
 
 
 async def _change_gate(
     message: Message,
     command: CommandObject,
     engine: EngineClient,
+    page_store: PageStore,
     *,
     blocking: bool,
     verb: str,
 ) -> None:
-    scope = await _resolve_scope(message, command, engine, verb=verb)
+    scope = await _resolve_scope(message, command, engine, page_store, verb=verb)
     if scope is None:
         return
     log.warning("Operator %s asked to %s deciding on %s", message.from_user.id, verb, scope)
@@ -392,41 +423,44 @@ async def _change_gate(
             "is not stored would be lost by the next restart."
         )
         return
-    await message.answer(
-        presenters.gate_result(
-            gate.to_payload(),
-            blocking=blocking,
-            announced=announced,
-            namespace=engine.namespace,
-        )
+    listing = presenters.gate_result(
+        gate.to_payload(),
+        blocking=blocking,
+        announced=announced,
+        namespace=engine.namespace,
     )
+    await message.answer(**page_store.publish(listing))
 
 
 # ── Act: the warm-up windows ──────────────────────────────────────────────
 
 
 @router.message(Command("warmup"))
-async def request_warmup(message: Message, command: CommandObject, engine: EngineClient) -> None:
-    symbols = await _resolve_symbols(message, command, engine, verb="warmup")
+async def request_warmup(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    symbols = await _resolve_symbols(message, command, engine, page_store, verb="warmup")
     if symbols is _REFUSED:
         return
     reply = await engine.warmup(symbols)
     if reply is None:
         await message.answer(presenters.NO_INGESTION.format(namespace=engine.namespace))
         return
-    await message.answer(presenters.warmup_result(reply, engine.namespace))
+    await message.answer(**page_store.publish(presenters.warmup_result(reply, engine.namespace)))
 
 
 @router.message(Command("flush"))
-async def request_flush(message: Message, command: CommandObject, engine: EngineClient) -> None:
-    symbols = await _resolve_symbols(message, command, engine, verb="flush")
+async def request_flush(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    symbols = await _resolve_symbols(message, command, engine, page_store, verb="flush")
     if symbols is _REFUSED:
         return
     reply = await engine.flush(symbols)
     if reply is None:
         await message.answer(presenters.NO_INGESTION.format(namespace=engine.namespace))
         return
-    await message.answer(presenters.flush_result(reply, engine.namespace))
+    await message.answer(**page_store.publish(presenters.flush_result(reply, engine.namespace)))
 
 
 #: Sentinel for "the argument was refused and the operator has been told", kept
@@ -435,7 +469,12 @@ _REFUSED: Any = object()
 
 
 async def _resolve_symbols(
-    message: Message, command: CommandObject, engine: EngineClient, *, verb: str
+    message: Message,
+    command: CommandObject,
+    engine: EngineClient,
+    page_store: PageStore,
+    *,
+    verb: str,
 ) -> list[str] | None | Any:
     """``all`` → ``None`` (every planned symbol), a name → ``[name]``.
 
@@ -445,15 +484,14 @@ async def _resolve_symbols(
     """
     symbols = engine.planned_symbols()
     argument = (command.args or "").strip()
-    if not argument:
-        await message.answer(presenters.usage(verb, symbols))
-        return _REFUSED
     if argument.lower() == "all":
         return None
     if argument.upper() in {name.upper() for name in symbols}:
         return [argument.upper()]
-    await message.answer(
-        f"<code>{presenters.escaped(argument)}</code> is not a symbol this book feeds.\n\n"
-        f"{presenters.usage(verb, symbols)}"
+    refusal = (
+        f"<code>{presenters.problem(argument)}</code> is not a symbol this book feeds."
+        if argument
+        else ""
     )
+    await message.answer(**page_store.publish(presenters.usage(verb, symbols, refusal=refusal)))
     return _REFUSED
