@@ -177,6 +177,9 @@ class IngesterHistorySource(HistorySource):
                 "low": candle.low,
                 "close": candle.close,
                 "volume": candle.volume,
+                # Kept through the frame so a backfilled bar still says how far
+                # its ask sat above it (``normalize_ohlcv``'s optional column).
+                "spread": candle.spread,
             }
             for candle in candles
             if request.start <= candle.open_time.date() <= request.end
@@ -259,7 +262,11 @@ class IngesterHistorySource(HistorySource):
                     continue
                 try:
                     return decode_history_reply(
-                        reply.data, symbol, timeframe, self._config.schema_versions
+                        reply.data,
+                        symbol,
+                        timeframe,
+                        self._config.schema_versions,
+                        self._config.points,
                     )
                 except IngesterPayloadError as exc:
                     raise ProviderError(f"unusable history reply on {subject}: {exc}") from exc

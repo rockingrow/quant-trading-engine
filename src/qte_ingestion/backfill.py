@@ -62,6 +62,7 @@ from qte_ingestion.settings import ingestion_settings
 from qte_shared.config import provider_market_data_plan, settings
 from qte_shared.history_cache import HistoryCache, fetch_history
 from qte_shared.interfaces.market_data import (
+    SPREAD_COLUMN,
     Capability,
     HistoryNotServed,
     HistoryOffline,
@@ -493,8 +494,10 @@ def _frame_to_candles(frame: pd.DataFrame, symbol: str, timeframe: str) -> list[
 
     ``tick_count`` stays 0: these bars were resampled by the vendor and no tick
     count survives that, and inventing one would make a backfilled bar
-    indistinguishable from one this engine built itself.
+    indistinguishable from one this engine built itself. A ``spread`` column,
+    when the vendor sent one, is kept per bar (a gap in it reads as unknown).
     """
+    spreads = frame[SPREAD_COLUMN].tolist() if SPREAD_COLUMN in frame else [None] * len(frame.index)
     return [
         Candle(
             symbol=symbol,
@@ -507,8 +510,11 @@ def _frame_to_candles(frame: pd.DataFrame, symbol: str, timeframe: str) -> list[
             volume=float(row.volume),
             tick_count=0,
             is_closed=True,
+            spread=None if spread is None or pd.isna(spread) else float(spread),
         )
-        for index, row in zip(frame.index, frame.itertuples(index=False), strict=True)
+        for index, row, spread in zip(
+            frame.index, frame.itertuples(index=False), spreads, strict=True
+        )
     ]
 
 

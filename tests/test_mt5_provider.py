@@ -32,7 +32,7 @@ from qte_shared.interfaces.market_data import (
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
 from qte_shared.models import Candle
 from qte_shared.providers import create_provider, get_provider_class
-from qte_shared.providers.mt5 import Mt5Provider, Mt5Settings
+from qte_shared.providers.mt5 import Mt5Provider, Mt5Settings, protocol
 from qte_shared.providers.mt5.feed import ACCEPTED_REPLY, BUSY_REPLY, IngesterBarFeed
 from qte_shared.providers.mt5.protocol import IngesterPayloadError, decode_bar_closed
 
@@ -200,6 +200,51 @@ def test_the_ingesters_bar_becomes_a_closed_candle():
         tick_count=1843,
         is_closed=True,
     )
+
+
+def test_a_bars_spread_is_kept_in_price_units_once_its_point_is_known():
+    # 12 points of XAUUSD's 0.001: the ask sat 0.012 above the bid at the least.
+    bar = decode_bar_closed(encoded(bar_payload()), points={"XAUUSD": 0.001})
+    assert bar.candle.spread == 0.012
+
+    us30_payload = bar_payload(symbol="US30")
+    us30_payload["bar"].update(open=50443.4, high=50468.4, low=50432.4, close=50467.4, spread=13.0)
+    assert decode_bar_closed(encoded(us30_payload), points={"US30": 0.1}).candle.spread == 1.3
+
+
+def test_a_spread_of_zero_is_read_as_unknown():
+    payload = bar_payload()
+    payload["bar"]["spread"] = 0
+    assert decode_bar_closed(encoded(payload), points={"XAUUSD": 0.001}).candle.spread is None
+
+
+def test_a_spread_too_large_to_be_a_price_is_dropped_not_the_bar():
+    payload = bar_payload(symbol="US30")
+    payload["bar"].update(open=50443.0, high=50468.0, low=50432.0, close=50467.0, spread=1e308)
+    bar = decode_bar_closed(encoded(payload), points={"US30": 10.0})
+    assert bar.candle.spread is None and bar.candle.close == 50467.0
+
+
+def test_a_symbol_without_a_point_keeps_no_spread():
+    assert decode_bar_closed(encoded(bar_payload())).candle.spread is None
+    assert decode_bar_closed(encoded(bar_payload()), points={"USOIL": 0.001}).candle.spread is None
+
+
+def test_a_point_coarser_than_the_prices_is_reported_and_its_spread_dropped(caplog):
+    protocol._reported_off_grid.discard("XAUUSD")
+    # 2651.12 is not a multiple of 0.1: that point would make the spread ten times too wide.
+    for _ in range(2):
+        bar = decode_bar_closed(encoded(bar_payload()), points={"XAUUSD": 0.1})
+        assert bar.candle.spread is None
+    reports = [record for record in caplog.records if "not a multiple" in record.getMessage()]
+    assert len(reports) == 1, "said once per symbol"
+
+
+def test_points_are_read_per_symbol_and_must_be_positive():
+    assert Mt5Settings(points={"us30": 0.1}).points == {"US30": 0.1}
+    for invalid_point in (0.0, -0.1, float("nan")):
+        with pytest.raises(ValidationError):
+            Mt5Settings(points={"US30": invalid_point})
 
 
 def test_unknown_counts_are_zero_and_symbols_are_upper_case():
@@ -692,3 +737,15 @@ async def test_a_core_consumer_reconnects_once_its_connection_is_closed():
         await wait_until(lambda: len(connections) >= 2 and bool(connections[1].handlers))
     finally:
         await feed.stop()
+
+
+async def test_a_planned_symbol_without_a_point_is_named_at_start(caplog):
+    for points, warned in (({}, True), ({"XAUUSD": 0.001}, False)):
+        caplog.clear()
+        feed = feed_for(FakeBus(FakeJetStream(FakePullSubscription([]))), None, points=points)
+        feed.start()
+        await feed.stop()
+        named = [record for record in caplog.records if "No MT5 point" in record.getMessage()]
+        assert bool(named) is warned
+        if warned:
+            assert "XAUUSD" in named[0].getMessage()

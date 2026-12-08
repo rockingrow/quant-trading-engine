@@ -20,7 +20,7 @@ import pytest
 from fakeredis.aioredis import FakeRedis
 from ingestion_support import bare_ingestion_service
 
-from qte_ingestion.backfill import HistoryBackfiller
+from qte_ingestion.backfill import HistoryBackfiller, _frame_to_candles
 from qte_ingestion.service import IngestionService
 from qte_shared.cache.redis_state import RedisState
 from qte_shared.config import settings
@@ -31,6 +31,7 @@ from qte_shared.interfaces.market_data import (
     HistoryRequest,
     ProviderError,
     UnsupportedCapability,
+    normalize_ohlcv,
 )
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
 from qte_shared.models import Candle
@@ -316,6 +317,35 @@ async def test_a_wide_range_asks_for_history_bars_and_no_more():
     assert bus.nc.requests[0][1]["count"] == 200
     assert list(frame.index) == [FIRST_BAR, FIRST_BAR + STEP]
     assert list(frame.columns) == ["open", "high", "low", "close", "volume"]
+
+
+def test_a_reply_keeps_each_bars_spread_once_the_point_is_known():
+    answer = decode_history_reply(
+        encoded(reply_payload([0, 1])), "XAUUSD", "M15", points={"XAUUSD": 0.001}
+    )
+    assert [candle.spread for candle in answer.candles] == [0.012, 0.012]
+    without_point = decode_history_reply(encoded(reply_payload([0])), "XAUUSD", "M15")
+    assert without_point.candles[0].spread is None
+
+
+async def test_the_spread_survives_the_frame_into_backfilled_candles():
+    source, _ = make_source([reply_payload([0, 1])], points={"XAUUSD": 0.001})
+    request = HistoryRequest(
+        symbol="XAUUSD", timeframe="M15", start=date(2026, 9, 28), end=date(2026, 9, 28)
+    )
+
+    frame = await source.fetch(request)
+    candles = _frame_to_candles(frame, "XAUUSD", "M15")
+
+    assert list(frame.columns) == ["open", "high", "low", "close", "volume", "spread"]
+    assert [candle.spread for candle in candles] == [0.012, 0.012]
+
+
+def test_a_frame_without_a_spread_backfills_candles_without_one():
+    frame = normalize_ohlcv(
+        [{"date": FIRST_BAR, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5}], "M15"
+    )
+    assert _frame_to_candles(frame, "XAUUSD", "M15")[0].spread is None
 
 
 async def test_a_top_up_from_this_morning_asks_only_for_the_buckets_since():

@@ -405,6 +405,10 @@ class MarketDataProvider(ABC):  # noqa: B024
 # -- Canonical frame -------------------------------------------------------
 
 
+#: The optional column :func:`normalize_ohlcv` keeps beside OHLCV.
+SPREAD_COLUMN = "spread"
+
+
 def empty_ohlcv_frame() -> pd.DataFrame:
     """The canonical frame with no rows -- what "no data" looks like."""
     return pd.DataFrame(
@@ -421,6 +425,11 @@ def normalize_ohlcv(rows: list[dict[str, Any]], timeframe: str) -> pd.DataFrame:
     boundary, and a duplicated bar silently double-counts in any cumulative
     metric. The timeframe is stamped into ``frame.attrs`` so the frame stays
     self-describing once it leaves the provider.
+
+    A ``spread`` the rows carry (:data:`SPREAD_COLUMN`, the bar's smallest
+    ask-minus-bid distance in price units — the MT5 ingester's history) is kept
+    as one more column when any row has it, so a backfilled bar still knows
+    where its ask sat; rows without it give the plain OHLCV frame.
     """
     if not rows:
         return empty_ohlcv_frame()
@@ -436,7 +445,10 @@ def normalize_ohlcv(rows: list[dict[str, Any]], timeframe: str) -> pd.DataFrame:
         # so a strategy can read df["volume"] without branching per asset class.
         frame["volume"] = 0.0
 
-    frame = frame.set_index("open_time")[list(OHLCV_COLUMNS)].astype(float).sort_index()
+    columns = list(OHLCV_COLUMNS)
+    if SPREAD_COLUMN in frame and frame[SPREAD_COLUMN].notna().any():
+        columns.append(SPREAD_COLUMN)
+    frame = frame.set_index("open_time")[columns].astype(float).sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
     frame.attrs["timeframe"] = normalize_timeframe(timeframe)
     frame.attrs["timeframe_seconds"] = timeframe_seconds(timeframe)

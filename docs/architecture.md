@@ -852,22 +852,31 @@ cycle's entry. It books the fill and sends nothing: the broker already acted.
 
 What the bid bar can say, on the MT5 feed: a long's stop and targets fill at
 the bid, which the bar records, and a rising ask reaches a short's stop before
-the bid does. **A short's target is the exception.** It is a buy filled at the
-ask, and a falling bid reaches the level first. Booking a bare touch would drop a
-short the broker still holds: no later strategy exit or weekend flat would be
-sent for it. So the watch books it only once the bid has cleared the target by a
-spread margin — a price distance per symbol (`QTE_RUNNER__BRACKET_SHORT_MARGINS`),
-else `QTE_RUNNER__BRACKET_SHORT_MARGIN_BPS` of the price, with wider built-in
-distances for `USOIL` and `XAGUSD`. This is the one place the live book departs from the
-replay's rule.
+the bid does. **A short's bracket is the exception.** Its stop and targets are
+buys filled at the ask, and a falling bid reaches a target first. Booking a bare
+touch would drop a short the broker still holds: no later strategy exit or
+weekend flat would be sent for it. So a short is judged on the **ask of the same
+bar**. Every MT5 bar records its smallest spread, in points; with the symbol's
+point (`[provider].points` in the MT5 plan) the candle carries it in price units,
+and `low + spread` is the lowest the ask traded: a target at or above it is the
+fill the broker made, one below it was never reached. `high + spread` at or
+above the stop is a stop the ask surely reached, which the bid alone would have
+booked late. What is left is the spread at that very tick being wider than the
+bar's minimum. This is the one place the live book departs from the replay's
+rule.
 
-The margin is wrong in the other direction by design. A target the broker fills
-inside it is not booked: the runner logs a warning once, and the cycle stays open
-until a later bar clears the margin, price reaches the stop (booked, then, as a
-stop the broker never filled), or the strategy exits. A spread wider than the
-margin — a rollover, a news print — can still book a short early, and a feed
-whose bars are not bid prices is off by their distance from the bid, on long
-targets too.
+A bar without a spread — stored before bars carried one, or a symbol with no
+point — falls back to the bid clearing a short's target by a margin: a price
+distance per symbol (`QTE_RUNNER__BRACKET_SHORT_MARGINS`, built in for the
+mounted symbols at two to three times what each account quotes), else
+`QTE_RUNNER__BRACKET_SHORT_MARGIN_BPS` of the price. It used to be the only rule,
+with a flat 3 bps: about 15 points on US30, twelve times its spread, and a TP2
+the broker filled on 2026-12-08 stayed open in the book. A margin errs one way
+by design — a target the broker fills inside it is not booked, and the cycle
+stays open until a later bar clears it, price reaches the stop, or the strategy
+exits — and a spread wider than it can still book a short early. A feed whose
+bars are not bid prices is off by their distance from the bid, on long targets
+too.
 
 What it cannot see: a level decided on a tick the bar does not show (inside a
 spread, through a gap); a late backfill that inserts a bar between bars already

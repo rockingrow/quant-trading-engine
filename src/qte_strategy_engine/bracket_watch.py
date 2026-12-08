@@ -23,14 +23,16 @@ Postgres through :meth:`DeliveryPipeline.track_cycle`, an ``engine_events`` row
 ``bracket_filled``, and the cycle's Telegram message. It never stages an outbox
 row and never calls the broker — the broker already acted.
 
-A short's target is bought at the ask, and the bars are bid, so it is booked
-only once the bid clears it by that symbol's margin
-(:meth:`RunnerSettings.short_target_margin`). This is the one place live departs
-from the replay's rule. A target the bid reaches inside the margin is logged and
-left open: if the broker did fill it, the cycle stays here until a later bar
-clears the margin, reaches the stop (and is then booked as a stop), or the
-strategy exits. A late backfill that inserts a bar between bars already fed is
-not re-checked either.
+A short's stop and targets are buys, filled at the ask, and the bars are bid.
+A bar that carries its spread (:attr:`Candle.spread`, every MT5 bar once its
+symbol has a ``[provider].points`` entry) is judged on its own ask —
+``low + spread`` and ``high + spread`` — which is the fill the broker made, give
+or take the spread at that tick being wider than the bar's minimum. This is the
+one place live departs from the replay's rule. A bar without one (stored before
+bars carried it, or from a feed that has none) falls back to the bid clearing a
+short's target by that symbol's margin (:meth:`RunnerSettings.short_target_margin`).
+A target the bid touched but the rule did not book is logged once and left open.
+A late backfill that inserts a bar between bars already fed is not re-checked.
 """
 
 from __future__ import annotations
@@ -162,13 +164,18 @@ class BracketWatch:
 
     async def _apply(self, slot: StrategySlot, position: OpenPosition, candle: Candle) -> bool:
         """Apply one bar to one cycle; persist and report a fill. Whether it ended."""
-        short_margin = self._settings.short_target_margin(slot.symbol, candle.close)
+        short_margin = (
+            0.0
+            if candle.spread is not None
+            else self._settings.short_target_margin(slot.symbol, candle.close)
+        )
         fills = apply_bar(
             position,
             open_time=candle.open_time,
             high=candle.high,
             low=candle.low,
             short_margin=short_margin,
+            spread=candle.spread,
         )
         if not any(bracket_fill.terminal for bracket_fill in fills):
             self._note_inside_margin(slot, position, candle, short_margin)
@@ -196,16 +203,33 @@ class BracketWatch:
     def _note_inside_margin(
         self, slot: StrategySlot, position: OpenPosition, candle: Candle, short_margin: float
     ) -> None:
-        """Say once that a short's target was reached but not by enough to book."""
-        level = target_inside_margin(position, low=candle.low, short_margin=short_margin)
+        """Say once that the bid touched a short's target but the rule did not book it."""
+        level = target_inside_margin(
+            position, low=candle.low, short_margin=short_margin, spread=candle.spread
+        )
         if level is None or (position.signal_uxid, level) in self._reported_inside_margin:
             return
         self._reported_inside_margin.add((position.signal_uxid, level))
+        if candle.spread is not None:
+            log.info(
+                "Short target %s of %s %s uxid=%s was touched by the bid on the %s bar %s "
+                "(low %s) but not by its ask (low + spread %s = %s): not filled, not booked",
+                level,
+                slot.strategy.name,
+                slot.symbol,
+                position.signal_uxid,
+                slot.timeframe,
+                candle.open_time.isoformat(),
+                candle.low,
+                candle.spread,
+                candle.low + candle.spread,
+            )
+            return
         log.warning(
             "Short target %s of %s %s uxid=%s was reached by the bid on the %s bar %s (low %s) "
-            "but not cleared by the %.6g spread margin: not booked. Check the broker; if it "
-            "filled there, this cycle stays open here until price clears the margin or "
-            "reaches the stop",
+            "but not cleared by the %.6g fallback margin (the bar carries no spread): not "
+            "booked. Check the broker; if it filled there, this cycle stays open here until "
+            "price clears the margin or reaches the stop",
             level,
             slot.strategy.name,
             slot.symbol,
