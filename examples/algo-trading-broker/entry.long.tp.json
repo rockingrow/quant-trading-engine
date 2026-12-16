@@ -1,0 +1,20 @@
+{
+  "strategy": "MT5_GOLD_SCALP",
+  "symbol": "OANDA:XAUUSD",
+  "timeframe": "5",
+  "timestamp": "2026-04-10 22:55:00",
+  "signal_uxid": "a73d19c4e08b5f21",
+  "position": {
+    "action": "LONG",
+    "price": 2334.50,
+    "quantity": 6.0000,
+    "sl": 2329.50,
+    "tp": 2345.00,
+    "risk_percent": 3.0,
+    "use_equity_sizing": false,
+    "is_scale_position": false
+  },
+  "indicators": {},
+  "inputs": {},
+  "token": "secret_token_tu_tradingview"
+}

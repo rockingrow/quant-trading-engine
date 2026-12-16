@@ -15,6 +15,9 @@ that rule, shared so the runner infers exactly what the replay simulates:
   never re-tested on the bar that moved it;
 * then ``TP2``, closing what is left.
 
+A single-target cycle (its entry carried ``tp``, no ``tp1``/``tp2``) has one
+target: the stop first, then ``tp``, booked as ``TP`` and closing everything.
+
 Book transitions only: no fill prices, costs or P&L, which stay the simulator's.
 
 What the raw bar can and cannot say live, on MT5's bid bars:
@@ -134,6 +137,21 @@ def apply_bar(
         position.remaining = 0.0 if position.remaining is not None else None
         return fills
 
+    if position.tp is not None:
+        # A single-target cycle: its one target closes the whole position.
+        if _target_reached(position.tp, direction, high, low, short_margin):
+            fills.append(
+                BracketFill(
+                    action=SignalAction.TP,
+                    level=position.tp,
+                    quantity=position.remaining,
+                    bar_open_time=open_time,
+                    terminal=True,
+                )
+            )
+            position.remaining = 0.0 if position.remaining is not None else None
+        return fills
+
     if (
         position.tp1 is not None
         and not position.tp1_filled
@@ -190,7 +208,7 @@ def target_inside_margin(
     if _direction(position) != -1:
         return None
     clearance = spread if spread is not None else short_margin
-    pending = [None if position.tp1_filled else position.tp1, position.tp2]
+    pending = [None if position.tp1_filled else position.tp1, position.tp2, position.tp]
     for level in pending:
         if level is not None and level - clearance < low <= level:
             return level

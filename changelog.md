@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A single-target trade has its own exit: action `TP` and entry field `tp`.**
+  A strategy with one full-position target sets `tp=` on its entry instead of
+  `tp1`/`tp2` and, if it closes there itself, answers from a new optional
+  `tp()` method (asked after `tp1`, before `tp2`). The factory adds no partial
+  share or break-even move to such an entry and refuses one that names `tp`
+  together with `tp1` or `tp2`. `TP` is terminal: it closes whatever is left,
+  as `TP2` does. The bracket watch and the replay book a fill of the target as
+  `TP` (exit reason `TP`, diagnostic `TP_NEVER_REACHED`); Telegram, the position
+  chart and the dashboard draw it. `signals`, `open_positions` and
+  `backtest_trades` gain a `tp` column (migration `f7c4e2a9b318`). The legacy
+  spelling — `tp2` with `tp1 = None`, closed as `TP2` — is still accepted. The
+  broker and the worker must know `TP` before a strategy sends it.
+
 ### Changed
 
 - **Every list the Telegram bot shows is paged to one phone screen.** A bare
@@ -23,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The broker contract no longer says the broker rests `tp1`.** The worker
+  rests the stop and one target (`tp`, else `tp2`); `tp1` runs only on a `TP1`
+  signal, which QTE does not send for a fill its bracket watch infers. The
+  document now says so, and names the gap that leaves on two-target cycles.
 - **A short's resting stop and targets are judged on the bar's own ask.** MT5
   bars are bid prices and a short's bracket orders are buys, filled at the ask;
   the runner made up for it with a flat margin of 3 basis points, about 15

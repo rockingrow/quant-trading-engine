@@ -192,7 +192,7 @@ class BrokerSink:
             )
         if self._scope.is_paper:
             log.info(
-                "SHADOW %s %s %s price=%s qty=%s sl=%s tp1=%s tp2=%s uxid=%s",
+                "SHADOW %s %s %s price=%s qty=%s sl=%s tp1=%s tp2=%s tp=%s uxid=%s",
                 signal.strategy,
                 signal.position.action.value,
                 signal.symbol,
@@ -201,6 +201,7 @@ class BrokerSink:
                 signal.position.sl,
                 signal.position.tp1,
                 signal.position.tp2,
+                signal.position.tp,
                 signal.signal_uxid,
             )
             return DeliveryResult(status=DeliveryStatus.SHADOW, transport=self.transport)

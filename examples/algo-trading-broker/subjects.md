@@ -31,7 +31,7 @@ only to the strategies it handles, so it never sees another strategy's traffic.
 - **Entry / target / stop payloads** are a full `TradingSignal`: `signal_id`,
   `signal_uxid`, `timestamp`, `strategy`, `action`, `symbol`, `price`,
   `quantity`, plus the
-  optional `sl` / `tp1` / `tp2` / `risk_percent` risk levels and the
+  optional `sl` / `tp1` / `tp2` (or a single `tp`) / `risk_percent` risk levels and the
   optional `use_equity_sizing` flag (size off account equity instead of
   balance). A **scale-in**
   additionally sets `is_scale_position: true`, `scale_strategy`, and a `scaling`
@@ -50,7 +50,7 @@ Two ids travel with every payload and they answer different questions:
   and every TP/SL/FLAT that follows it. Use it to **correlate** a close with the
   position it opened — never for de-duplication, since a whole trade shares one
   value.
-`action` is one of `SignalActionEnum`: `LONG`, `SHORT`, `TP1`, `TP2`, `R_SL`,
+`action` is one of `SignalActionEnum`: `LONG`, `SHORT`, `TP1`, `TP2`, `TP`, `R_SL`,
 `SL`, `FLAT`.
 
 | Action | Meaning | Example |
@@ -60,6 +60,7 @@ Two ids travel with every payload and they answer different questions:
 | `LONG` (scale-in) | Add to an existing position (`is_scale_position` + `scaling` block) | [`entry.long.scale.json`](entry.long.scale.json) |
 | `TP1` | First partial-close target hit | [`close.tp1.json`](close.tp1.json) |
 | `TP2` | Second (final) close target hit | [`close.tp2.json`](close.tp2.json) |
+| `TP` | The single target of a `tp` entry hit — full close, as `TP2` | [`close.tp.json`](close.tp.json) (entry: [`entry.long.tp.json`](entry.long.tp.json)) |
 | `R_SL` | Runner stop-loss (SL moved into profit) | [`close.r_sl.json`](close.r_sl.json) |
 | `SL` | Stop-loss hit | [`close.sl.json`](close.sl.json) |
 | `FLAT` | Close-all directive for the strategy (lightweight payload) | [`close.flat.json`](close.flat.json) |
@@ -164,6 +165,7 @@ taken.
 | `CREATED` | `REJECTED` | `REJECTED` (open position exists, has `reject_reason`) | [`trade.created.rejected.open_position.json`](trade.created.rejected.open_position.json) |
 | `UPDATED` | `TP1` | `PARTIALLY_CLOSED` | [`trade.updated.tp1.json`](trade.updated.tp1.json) |
 | `UPDATED` | `TP2` | `CLOSED` | [`trade.updated.tp2.json`](trade.updated.tp2.json) |
+| `UPDATED` | `TP` | `CLOSED` | `trade.updated.tp.json` (in `algo-trading-broker`) |
 | `UPDATED` | `SL` | `CLOSED` | [`trade.updated.sl.json`](trade.updated.sl.json) |
 | `UPDATED` | `R_SL` | `CLOSED` | [`trade.updated.r_sl.json`](trade.updated.r_sl.json) |
 | `UPDATED` | `TERMINAL_CLOSED` | `CLOSED` | [`trade.updated.terminal_closed.json`](trade.updated.terminal_closed.json) |

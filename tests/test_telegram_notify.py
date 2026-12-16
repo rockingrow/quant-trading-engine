@@ -35,6 +35,7 @@ from qte_strategy_engine.telegram_notify import (
     display_timeframe,
     format_cycle,
     format_number,
+    is_terminal_event,
     lifecycle_event,
 )
 
@@ -107,6 +108,7 @@ def build_signal(
     sl: float | None = None,
     tp1: float | None = None,
     tp2: float | None = None,
+    tp: float | None = None,
     moment: datetime | None = None,
 ) -> BrokerSignal:
     return BrokerSignal(
@@ -122,6 +124,7 @@ def build_signal(
             sl=sl,
             tp1=tp1,
             tp2=tp2,
+            tp=tp,
             risk_percent=1.0,
         ),
     )
@@ -277,6 +280,34 @@ def test_every_later_action_is_appended_to_the_same_body():
     assert "Price: 2350 | Quantity: 0.025" in body
     # A TP1 is a partial by contract, so the cycle has not closed.
     assert f"[⏳{STATUS_RUNNING}]" in body
+
+
+def test_a_single_target_cycle_shows_its_tp_and_closes_on_it(monkeypatch):
+    monkeypatch.setattr(settings.telegram, "timezone", "UTC")
+    entry_event = queued_event(build_signal(SignalAction.LONG, sl=2330.0, tp=2360.0))
+    take_profit = queued_event(
+        build_signal(
+            SignalAction.TP,
+            price=2360.0,
+            quantity=0.05,
+            moment=datetime(2026, 10, 8, 12, 30, tzinfo=UTC),
+        ),
+        delivery_id="delivery-2",
+    )
+    record = TelegramCycleRecord(
+        strategy="QTE_EXAMPLE_EMA_ATR",
+        symbol="XAUUSD",
+        signal_uxid=CYCLE_UXID,
+        timeframe="M15",
+        events=[entry_event, take_profit],
+    )
+
+    message_body = format_cycle(record, audience=BROADCAST_AUDIENCE)
+    assert "SL: 2330 | TP: 2360" in message_body
+    assert "TP1" not in message_body and "TP2" not in message_body
+    assert f"{emoji_constants.TP} TP" in message_body
+    # TP is terminal: the whole position left on it, so deliver() closes the cycle.
+    assert is_terminal_event(take_profit)
 
 
 def test_a_shadow_entry_is_labelled_as_one():

@@ -73,7 +73,7 @@ DOWN_COLOR = "#ef5350"
 #: Actions that close a position at a profit by definition. ``FLAT`` is judged
 #: by its price, and a stop (``SL``/``R_SL``) is a loss-side close by contract
 #: even when a trailed stop locked some profit in.
-TARGET_ACTIONS = frozenset({"TP1", "TP2"})
+TARGET_ACTIONS = frozenset({"TP1", "TP2", "TP"})
 STOP_ACTIONS = frozenset({"SL", "R_SL"})
 
 _RENDER_LOCK = threading.Lock()
@@ -98,6 +98,8 @@ class ChartLevels:
     sl: float | None = None
     tp1: float | None = None
     tp2: float | None = None
+    #: A single-target cycle's one take-profit; ``tp1``/``tp2`` are then ``None``.
+    tp: float | None = None
 
     @property
     def is_long(self) -> bool:
@@ -277,7 +279,9 @@ def render_position_chart(
     window_high = float(candle_frame["High"].max())
     window_low = float(candle_frame["Low"].min())
     level_prices = [
-        price for price in (levels.entry, levels.sl, levels.tp1, levels.tp2) if price is not None
+        price
+        for price in (levels.entry, levels.sl, levels.tp1, levels.tp2, levels.tp)
+        if price is not None
     ]
     if exit_at is not None:
         level_prices.append(exit_at.price)
@@ -348,11 +352,13 @@ def render_position_chart(
             level(levels.sl, "SL", STOP_COLOR)
             level(levels.tp1, "TP1", TARGET_COLOR)
             level(levels.tp2, "TP2", TARGET_COLOR)
+            level(levels.tp, "TP", TARGET_COLOR)
 
             # Right-hand column: the window's two extremes, then every level.
             price_tag(window_high, EXTREME_COLOR)
             price_tag(window_low, EXTREME_COLOR)
             for price, color in (
+                (levels.tp, TARGET_COLOR),
                 (levels.tp2, TARGET_COLOR),
                 (levels.tp1, TARGET_COLOR),
                 (levels.sl, STOP_COLOR),

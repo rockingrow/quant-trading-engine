@@ -118,12 +118,12 @@ It is the engine's copy of a limit the broker account enforces and the engine
 cannot read: the worker that places the orders counts every active position on
 the account and refuses an entry past its own limit, and that refusal never
 comes back here — so without the ceiling the engine goes on managing a cycle
-the account does not hold, sending its `TP1`/`TP2`/`SL` on schedule. Set it to
+the account does not hold, sending its `TP1`/`TP2`/`TP`/`SL` on schedule. Set it to
 whatever the account enforces. Closes are never refused, a refusal is logged
 and recorded as `entry_refused_account_full`, and the backtest has no
 counterpart to it, which is why it is off by default.
 
-A cycle ends on `TP2`, `SL`, `R_SL` or `FLAT` — **and on a `TP1` that closes the
+A cycle ends on `TP2`, `TP`, `SL`, `R_SL` or `FLAT` — **and on a `TP1` that closes the
 entry's whole quantity**. Because that decision needs the sizes, the runner
 keeps the whole position record in Redis *and* Postgres (`open_positions`), so a
 restart mid-trade closes what it opened at the size that is left. See

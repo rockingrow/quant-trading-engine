@@ -411,7 +411,7 @@ The loader does not ask `issubclass(cls, StrategyBase)`. It asks whether a class
 *behaves* like a strategy — a concrete `on_candle_closed`, a `name`, a
 `history_window()` — and converts the intents it returns into this repo's
 pydantic models at the boundary (`coerce_intent`). The audit recognises the
-seven signal methods the same way, so a repo that restates the interface is
+eight signal methods the same way, so a repo that restates the interface is
 held to it without ever importing it.
 
 The nominal check would have forced every strategy repository to
@@ -427,8 +427,8 @@ The nominal check would have forced every strategy repository to
   module here would break a repository whose only real dependency on us is the
   shape of a dataclass.
 
-What is actually shared is small and stable: seven action names the broker
-validates, eighteen intent fields, and the four hooks a driver calls. Both sides
+What is actually shared is small and stable: eight action names the broker
+validates, twenty intent fields, and the four hooks a driver calls. Both sides
 state it independently and `tests/test_plugin_contract.py` pins ours —
 including a fixture plugin written without a single `qte_shared` import, driven
 end to end into a `BrokerSignal`.
@@ -532,7 +532,7 @@ The sweep only ever fires at moments that have no bar, which is precisely the
 set a backtest cannot represent, so it costs no parity.
 `QTE_RUNNER__WEEKEND_FLAT_SWEEP_INTERVAL=0` turns it off.
 
-## Why the strategy interface is seven methods, not one
+## Why the strategy interface is one method per action, not one
 
 A strategy could say everything it has to say through `on_candle_closed`, and
 for a while it did. The problem is not that the single hook cannot express a
@@ -543,16 +543,18 @@ the two questions an operator actually asks — "does this ever take a partial?"
 the body and hoping.
 
 So `SignalStrategy` names one method per broker action: `long`, `short`, `tp1`,
-`tp2` and `sl` required, `r_sl` and `flat` optional. The required five are the
-two that open a position and the three that close one; a strategy with no stated
-stop is not a strategy. The optional two are refinements — `r_sl` is a stop
-moved to break-even or trailed, `flat` a close that is neither a target nor a
-stop — and most strategies hand both to the broker-side bracket, which is a
-legitimate answer and worth stating rather than leaving as an absence.
+`tp2` and `sl` required, `r_sl`, `flat` and `tp` optional. The required five are
+the two that open a position and the three that close one; a strategy with no
+stated stop is not a strategy. The optional three are refinements — `r_sl` is a
+stop moved to break-even or trailed, `flat` a close that is neither a target nor
+a stop, `tp` the close of a single-target trade — and most strategies hand them
+to the resting bracket, which is a legitimate answer and worth stating rather
+than leaving as an absence. `tp` came last and is optional for that reason: a
+strategy repository written before it still passes the audit.
 
 `on_candle_closed` did not go away; it is still what the drivers call, and
-`SignalStrategy` implements it by asking the seven in a fixed order — exits
-while a position is open (`sl`, `r_sl`, `tp1`, `tp2`, `flat`), entries while
+`SignalStrategy` implements it by asking the eight in a fixed order — exits
+while a position is open (`sl`, `r_sl`, `tp1`, `tp`, `tp2`, `flat`), entries while
 flat (`long`, `short`, first answer wins). The stop is asked before any target
 because a bar that both stopped out and reached a target stopped out. A method
 returning someone else's action raises: a `tp1()` emitting a `SHORT` would
@@ -849,6 +851,15 @@ live and backtest disagreed about what was open from the first fill on.
 slot's window, before the strategy decides on it — live, caught up, or kept as
 history only — and on start over the bars Redis still holds since each restored
 cycle's entry. It books the fill and sends nothing: the broker already acted.
+
+What rests on the account is narrower than what the rule books. The worker rests
+the stop and **one** target — `tp` on a single-target entry, booked as a `TP`
+fill of the whole remaining size; `tp2` on a two-target one. `tp1` is never
+rested: the worker takes that partial, and moves the stop to break-even, only on
+a `TP1` signal, and the runner sends none for a fill it infers. On a two-target
+cycle the booked TP1 is therefore the runner's reading of the bar, not a fill
+the account made — a known gap, left open for now
+([the broker contract](broker-contract.md#what-qte-does-not-do)).
 
 What the bid bar can say, on the MT5 feed: a long's stop and targets fill at
 the bid, which the bar records, and a rising ask reaches a short's stop before

@@ -1,6 +1,6 @@
 """One Telegram message per position, edited in place for its whole lifecycle.
 
-The runner emits a trade as a series of signals — an entry, then its TP1/TP2,
+The runner emits a trade as a series of signals — an entry, then its TP1/TP2 (or TP),
 ``R_SL``, ``SL`` or ``FLAT``. Posted one message each, a chat shows four
 unrelated notifications and a reader has to stitch the position back together
 by eye. So a cycle owns **one** message per chat: the entry sends it, every
@@ -74,6 +74,7 @@ ACTION_ICONS: dict[SignalAction, str] = {
     SignalAction.SHORT: emoji_constants.SHORT,
     SignalAction.TP1: emoji_constants.TP1,
     SignalAction.TP2: emoji_constants.TP2,
+    SignalAction.TP: emoji_constants.TP,
     SignalAction.R_SL: emoji_constants.R_SL,
     SignalAction.SL: emoji_constants.SL,
     SignalAction.FLAT: emoji_constants.FLAT,
@@ -149,6 +150,7 @@ def lifecycle_event(
         "sl": position.sl,
         "tp1": position.tp1,
         "tp2": position.tp2,
+        "tp": position.tp,
         "risk_percent": position.risk_percent,
         "tp1_percent": position.tp1_percent,
         "move_sl_to_be": position.move_sl_to_be,
@@ -287,7 +289,7 @@ def _entry_block(event: dict) -> str:
         if event.get("risk_percent") is not None:
             sizing += "%"
         lines.append(sizing)
-    levels = _joined_fields(event, (("SL", "sl"), ("TP1", "tp1"), ("TP2", "tp2")))
+    levels = _joined_fields(event, (("SL", "sl"), ("TP", "tp"), ("TP1", "tp1"), ("TP2", "tp2")))
     if levels:
         lines.append(levels)
     moment = _format_moment(event.get("timestamp"))

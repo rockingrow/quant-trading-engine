@@ -42,6 +42,8 @@ LONG: str = _glyph("green_square")
 SHORT: str = _glyph("red_square")
 TP1: str = _glyph("bullseye")
 TP2: str = _glyph("rocket")
+#: A single-target trade's one target: the same full exit as TP2, the same glyph.
+TP: str = _glyph("rocket")
 R_SL: str = _glyph("shield")
 SL: str = _glyph("hollow_red_circle")
 FLAT: str = _glyph("white_flag")
