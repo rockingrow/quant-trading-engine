@@ -7,7 +7,7 @@ looks at a running engine and steers it.
 ## Telegram notifications for a position's lifecycle
 
 One Telegram message per trade cycle, **edited in place** as the position
-progresses: the entry posts it, and every `TP1`/`TP2`/`R_SL`/`SL`/`FLAT` that
+progresses: the entry posts it, and every `TP1`/`TP2`/`TP`/`R_SL`/`SL`/`FLAT` that
 follows appends to its Actions block until the header flips to `CLOSED`. It is
 the same message shape `algo-trading-broker` broadcasts, so a trade reads the
 same way whichever service posted it, and it is keyed by the same triple —
@@ -29,6 +29,9 @@ Price: 2350 | Quantity: 0.025
 2026-10-08 12:30:00 UTC
 -----------
 ```
+
+A single-target entry (`tp`) shows `SL: 2330 | TP: 2360` instead, and its
+close is a `🚀 TP` action that flips the header to `CLOSED`.
 
 Create a send-only bot with @BotFather (the broker's own bot works too), add it
 to the chats, and fill in `.env`:
@@ -66,7 +69,7 @@ Each cycle also gets a candlestick picture, replied under its message:
   entry, stop and targets as dashed lines (blue, red, green) with their price
   above the line, and a right-hand column with every level plus the window's
   highest and lowest price;
-- **at the close** (`TP2`, `SL`, `R_SL`, `FLAT`) — the same chart carried on
+- **at the close** (`TP2`, `TP`, `SL`, `R_SL`, `FLAT`) — the same chart carried on
   to the exit bar with a dashed path from the entry to the exit, green for a
   target and red for a stop. It *replaces* the entry picture in place; a cycle
   never carries two. When the entry bar has already left Redis the path

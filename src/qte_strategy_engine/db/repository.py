@@ -431,6 +431,7 @@ def _signal_row(
         sl=signal.position.sl,
         tp1=signal.position.tp1,
         tp2=signal.position.tp2,
+        tp=signal.position.tp,
         payload={"payload": signal_record(signal)},
         indicators=signal.indicators,
         inputs=audit_inputs,
@@ -476,6 +477,7 @@ class OpenPositionRepository:
             "sl": position.sl,
             "tp1": position.tp1,
             "tp2": position.tp2,
+            "tp": position.tp,
             "state": position.model_dump(mode="json"),
         }
         statement = (
@@ -567,7 +569,7 @@ class ClosedCycle:
     #: The entry's own timestamp, not the row's: when the trade was decided.
     opened_at: datetime | None
     closed_at: datetime | None
-    #: The last action the cycle recorded — TP2, SL, FLAT, or a closing TP1.
+    #: The last action the cycle recorded — TP2, TP, SL, FLAT, or a closing TP1.
     closed_by: str
     entry_price: float | None
     exit_price: float | None

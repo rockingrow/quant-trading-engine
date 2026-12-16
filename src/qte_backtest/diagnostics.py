@@ -211,7 +211,8 @@ def _exits_never_trigger(context: DiagnosticContext) -> Finding | None:
             "percentage used as a fraction, or a stop set on the wrong side."
         ),
         suggestion=(
-            "Print entry, sl, tp1 and tp2 for the first trade and check the distances "
+            "Print entry, sl and the targets (tp, or tp1 and tp2) for the first trade and "
+            "check the distances "
             "against the instrument's typical bar range. A stop should be a small "
             "multiple of ATR, not a multiple of price."
         ),
@@ -259,6 +260,27 @@ def _tp2_never_reached(context: DiagnosticContext) -> Finding | None:
             "and trail the runner instead."
         ),
         evidence={"trades_with_tp2": len(with_tp2), "tp2_hits": 0},
+    )
+
+
+def _tp_never_reached(context: DiagnosticContext) -> Finding | None:
+    """The single-target counterpart of :func:`_tp2_never_reached`."""
+    with_tp = [position for position in context.positions if position.tp is not None]
+    if len(with_tp) < 10 or context.metrics.exit_reasons.get("TP", 0) > 0:
+        return None
+    return Finding(
+        code="TP_NEVER_REACHED",
+        severity=WARNING,
+        title="The single target was never hit",
+        detail=(
+            f"{len(with_tp)} single-target trades carried a tp and none of them reached it. "
+            "Every one ended some other way, so tp is currently decoration."
+        ),
+        suggestion=(
+            "Either pull tp in to something the average MFE actually reaches, or close the "
+            "trade on a signal of the strategy's own."
+        ),
+        evidence={"trades_with_tp": len(with_tp), "tp_hits": 0},
     )
 
 
@@ -604,8 +626,9 @@ def _exits_leave_money(context: DiagnosticContext) -> Finding | None:
             "The entries find moves the exits do not capture."
         ),
         suggestion=(
-            "Push tp2 further out and let the runner ride, or trail the stop behind "
-            "structure once tp1 fills. Compare the two on the same data before choosing."
+            "Push the final target (tp2, or tp on a single-target book) further out and "
+            "let the trade ride, or trail the stop behind structure once tp1 fills. "
+            "Compare the two on the same data before choosing."
         ),
         evidence={
             "average_mfe_r": metrics.average_mfe_r,
@@ -644,6 +667,7 @@ _RULES = (
     _exits_never_trigger,
     _all_exits_are_stops,
     _tp2_never_reached,
+    _tp_never_reached,
     _entries_rejected,
     _one_sided,
     _trades_last_one_bar,

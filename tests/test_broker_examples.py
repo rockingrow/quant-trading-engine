@@ -80,7 +80,9 @@ def test_there_are_examples_to_check_against():
     # A silently empty glob would make every test below vacuously pass.
     assert set(IDS) == {
         "entry.long",
+        "entry.long.tp",
         "entry.short",
+        "close.tp",
         "close.tp1",
         "close.tp2",
         "close.sl",
@@ -149,6 +151,36 @@ def test_the_cycle_reproduces_the_documented_partial_and_the_close():
     # One id for the whole trade — it is how the broker groups a cycle into a
     # single broadcast, and the examples share one across all six files.
     assert tp1.signal_uxid == tp2.signal_uxid == entry.signal_uxid
+    assert factory.open_cycle("XAUUSD") is None
+
+
+def test_a_single_target_cycle_reproduces_its_documented_entry_and_close():
+    factory = _factory()
+    entry_signal = factory.build(
+        SignalIntent(action=SignalAction.LONG, price=2334.50, sl=2329.50, tp=2345.0),
+        symbol="XAUUSD",
+        moment=NOW,
+    )
+    close_signal = factory.build(
+        SignalIntent(action=SignalAction.TP, price=2345.0), symbol="XAUUSD", moment=NOW
+    )
+    documented = {
+        name: json.loads((EXAMPLES / f"{name}.json").read_text(encoding="utf-8"))
+        for name in ("entry.long.tp", "close.tp")
+    }
+
+    payload = entry_signal.model_dump(mode="json")["position"]
+    for field in ("price", "quantity", "sl", "tp", "risk_percent"):
+        assert payload[field] == documented["entry.long.tp"]["position"][field], field
+    # One target: no partial share, no first target, no second.
+    assert (payload["tp1"], payload["tp2"], payload["tp1_percent"]) == (None, None, None)
+    assert close_signal.position.quantity == documented["close.tp"]["position"]["quantity"] == 6.0
+    assert (
+        close_signal.position.is_running
+        is documented["close.tp"]["position"]["is_running"]
+        is False
+    )
+    assert close_signal.signal_uxid == entry_signal.signal_uxid
     assert factory.open_cycle("XAUUSD") is None
 
 

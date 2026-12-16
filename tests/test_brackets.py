@@ -156,6 +156,9 @@ def test_the_live_book_walks_every_bar_as_the_replay_does(seed):
     first = entry + direction * generator.uniform(0.5, 2.0) if generator.random() < 0.6 else None
     share = generator.choice([25.0, 50.0, 100.0])
     to_entry = generator.random() < 0.7
+    # A third of the cycles rest on one target, ``tp``, with no tp1/tp2 beside it.
+    single = generator.random() < 0.3
+    first, second, single_target = (None, None, target) if single else (first, target, None)
 
     simulator = FillSimulator()
     simulated = simulator.open_position(
@@ -166,7 +169,8 @@ def test_the_live_book_walks_every_bar_as_the_replay_does(seed):
         quantity=4.0,
         sl=stop,
         tp1=first,
-        tp2=target,
+        tp2=second,
+        tp=single_target,
         tp1_percent=share,
         move_sl_to_be=to_entry,
     )
@@ -177,7 +181,8 @@ def test_the_live_book_walks_every_bar_as_the_replay_does(seed):
         remaining=4.0,
         sl=stop,
         tp1=first,
-        tp2=target,
+        tp2=second,
+        tp=single_target,
         tp1_percent=share,
         move_sl_to_be=to_entry,
     )
@@ -338,3 +343,40 @@ def test_the_us30_short_of_2026_12_07_books_tp2_on_the_bar_the_broker_filled():
     assert [fill.action for fill in filled_by_the_ask] == [SignalAction.TP2]
     assert filled_by_the_ask[0].quantity == pytest.approx(0.30792)
     assert is_finished(filled_by_the_ask, position)
+
+
+# ── A single-target cycle: ``tp`` booked as ``TP`` ──────────────────────
+
+
+def single_target(action=SignalAction.LONG, **levels) -> OpenPosition:
+    """A cycle whose entry carried ``tp`` and no ``tp1``/``tp2``."""
+    target = {"tp": 110.0} if action is SignalAction.LONG else {"tp": 90.0}
+    return cycle(action, tp2=None, **{**target, **levels})
+
+
+@pytest.mark.parametrize(
+    ("action", "high", "low"),
+    [(SignalAction.LONG, 111.0, 99.0), (SignalAction.SHORT, 101.0, 89.0)],
+)
+def test_the_single_target_closes_everything_as_tp(action, high, low):
+    position = single_target(action)
+    bracket_fills = walk(position, high, low)
+
+    assert [fill.action for fill in bracket_fills] == [SignalAction.TP]
+    assert bracket_fills[0].terminal and bracket_fills[0].quantity == 10.0
+    assert bracket_fills[0].level == position.tp
+    assert is_finished(bracket_fills, position)
+
+
+def test_the_stop_still_comes_before_the_single_target():
+    position = single_target(SignalAction.LONG)
+    bracket_fills = walk(position, 111.0, 94.0)
+    assert [fill.action for fill in bracket_fills] == [SignalAction.SL]
+
+
+def test_a_short_single_target_is_judged_on_the_ask():
+    """The bid reached 90 but the ask (low + spread) did not: not filled."""
+    position = single_target(SignalAction.SHORT)
+    bracket_fills = apply_bar(position, open_time=FIRST_BAR, high=101.0, low=89.8, spread=0.5)
+    assert bracket_fills == []
+    assert target_inside_margin(position, low=89.8, short_margin=0.0, spread=0.5) == 90.0

@@ -203,3 +203,20 @@ def test_r_multiple_is_unaffected_by_contract_size():
         position = _long(simulator, sl=1990.0, tp1=2010.0, tp1_percent=100.0)
         simulator.process_bar(position, _bar(2000, 2011, 1999, 2010), NOW)
         assert position.r_multiple == pytest.approx(1.0)
+
+
+def test_a_single_target_closes_the_whole_position_as_tp():
+    simulator = FillSimulator(CostModel(spread=2.0))
+    position = _long(simulator, tp1=None, tp2=None, tp=2020.0)
+    simulator.process_bar(position, _bar(2001, 2021, 2000, 2015), NOW)
+    assert [leg.reason for leg in position.legs] == [ExitReason.TP]
+    assert position.legs[0].quantity == pytest.approx(1.0)
+    assert position.legs[0].price == 2019.0  # sold at the bid
+    assert not position.is_open
+
+
+def test_a_single_target_still_loses_to_a_stop_on_the_same_bar():
+    simulator = FillSimulator(CostModel())
+    position = _long(simulator, tp1=None, tp2=None, tp=2020.0)
+    simulator.process_bar(position, _bar(2000, 2025, 1985, 2005), NOW)
+    assert [leg.reason for leg in position.legs] == [ExitReason.SL]

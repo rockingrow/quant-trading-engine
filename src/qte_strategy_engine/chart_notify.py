@@ -4,7 +4,7 @@ Each cycle gets one picture, replying to its Telegram message:
 
 * at the **entry** a chart of the setup — :mod:`qte_strategy_engine.position_chart`
   draws the bars leading up to it with the entry, stop and targets;
-* at the **close** (``TP2``, ``SL``, ``R_SL``, ``FLAT``) a chart of the whole
+* at the **close** (``TP2``, ``TP``, ``SL``, ``R_SL``, ``FLAT``) a chart of the whole
   trade, which *replaces* the entry picture in place (``editMessageMedia``)
   rather than adding a second one, so a cycle never shows two charts.
 
@@ -115,7 +115,7 @@ def chart_caption(
 ) -> str:
     """The short HTML caption under the picture; the message above has the rest."""
     decimals = price_decimals(
-        [price for price in (levels.entry, levels.sl, levels.tp1, levels.tp2) if price]
+        [price for price in (levels.entry, levels.sl, levels.tp1, levels.tp2, levels.tp) if price]
     )
 
     def price(value: float | None) -> str:
@@ -123,10 +123,12 @@ def chart_caption(
 
     header = f"<b>{escaped(symbol)} · {escaped(timeframe)} · {escaped(levels.side.upper())}</b>"
     if exit_at is None:
-        return (
-            f"{header}\nEntry {price(levels.entry)} | SL {price(levels.sl)} | "
-            f"TP1 {price(levels.tp1)} | TP2 {price(levels.tp2)}"
+        targets = (
+            f"TP {price(levels.tp)}"
+            if levels.tp is not None
+            else f"TP1 {price(levels.tp1)} | TP2 {price(levels.tp2)}"
         )
+        return f"{header}\nEntry {price(levels.entry)} | SL {price(levels.sl)} | {targets}"
     outcome = "won" if exit_at.is_win(levels) else "lost"
     return (
         f"{header}\nClosed by {escaped(exit_at.action.upper())} at {price(exit_at.price)} "
@@ -504,7 +506,7 @@ class PositionChartNotifier:
     ) -> None:
         entry = {
             name: event.get(name)
-            for name in ("action", "price", "sl", "tp1", "tp2", "timestamp", "timeframe")
+            for name in ("action", "price", "sl", "tp1", "tp2", "tp", "timestamp", "timeframe")
         }
         await self._state.client.set(
             self._key("entry", strategy, symbol, signal_uxid),
@@ -542,6 +544,7 @@ def levels_from_event(event: dict[str, Any]) -> ChartLevels | None:
         sl=_as_float(event.get("sl")),
         tp1=_as_float(event.get("tp1")),
         tp2=_as_float(event.get("tp2")),
+        tp=_as_float(event.get("tp")),
     )
 
 

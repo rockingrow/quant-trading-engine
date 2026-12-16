@@ -8,8 +8,9 @@ trade. Which symbols each strategy trades, and at what size, is in
 ## Writing a strategy
 
 A strategy presents **one method per broker action**. Five are required —
-`long`, `short`, `tp1`, `tp2`, `sl` — and two are optional: `r_sl` (re-stop:
-break-even or trailed) and `flat` (a close that is neither a target nor a stop).
+`long`, `short`, `tp1`, `tp2`, `sl` — and three are optional: `r_sl` (re-stop:
+break-even or trailed), `flat` (a close that is neither a target nor a stop) and
+`tp` (the close of a single-target trade).
 
 ```python
 from qte_shared.indicators import atr, crossover, ema
@@ -58,11 +59,11 @@ class MyEdge(SignalStrategy):
 ```
 
 `SignalStrategy` implements `on_candle_closed` — the method the engine actually
-calls — for you, by asking those seven in a fixed order:
+calls — for you, by asking those eight in a fixed order:
 
 | Position | Methods asked | Rule |
 | --- | --- | --- |
-| Holding (`context.open_uxid` set) | `sl` → `r_sl` → `tp1` → `tp2` → `flat` | every one is asked; taking `tp1` and trailing the stop on one bar is normal |
+| Holding (`context.open_uxid` set) | `sl` → `r_sl` → `tp1` → `tp` → `tp2` → `flat` | every one is asked; taking `tp1` and trailing the stop on one bar is normal |
 | Flat | `long` → `short` | the first that answers wins — a bar cannot be both |
 
 The stop is asked before any target: if one bar both stopped out and reached a
@@ -70,6 +71,15 @@ target, the stop is what happened. A method that returns somebody else's action
 — a `tp1()` returning a `SHORT` — raises rather than reaching the broker as a
 valid-looking payload. Override `on_candle_closed` yourself if you need a
 different order.
+
+**One target or two.** A strategy with a single full-position target sets
+`tp=` on its entry — not `tp1`/`tp2` — and, if it ever closes at that target on
+its own, returns `SignalAction.TP` from `tp()`. A `tp` entry gets no partial and
+no break-even move; the worker rests `tp` as the order's take-profit, and a
+fill of it is booked as `TP` live and in the replay. Naming `tp` together with
+`tp1` or `tp2` is refused. The older spelling — `tp2` with `tp1 = None`, closed
+with `TP2` — is still accepted. See
+[the broker contract](broker-contract.md#the-payload).
 
 **What the framework guarantees, so you do not have to:**
 
@@ -344,7 +354,7 @@ one.
 
 > Why a manifest, why the contract is structural rather than nominal, why the
 > weekend flat is the engine's job rather than a strategy's, and why the
-> interface is seven methods rather than one:
+> interface is one method per action rather than one:
 > [architecture notes](architecture.md).
 
 ---

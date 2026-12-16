@@ -59,6 +59,7 @@ def test_payload_carries_every_field_the_broker_validates():
         "sl",
         "tp1",
         "tp2",
+        "tp",
         "risk_percent",
         "tp1_percent",
         "move_sl_to_be",
@@ -206,6 +207,29 @@ def test_short_with_a_target_above_the_entry_is_rejected():
     signal = _bracketed(SignalAction.SHORT, price=2400.0, sl=2410.0, tp2=2420.0)
     with pytest.raises(ValueError, match=r"tp2 at 2420.0.*not below the entry"):
         signal.validate_shape()
+
+
+def test_a_single_target_entry_passes_with_tp_alone():
+    _bracketed(SignalAction.LONG, price=2400.0, sl=2390.0, tp=2420.0).validate_shape()
+    _bracketed(SignalAction.SHORT, price=2400.0, sl=2410.0, tp=2380.0).validate_shape()
+
+
+def test_a_single_target_on_the_wrong_side_is_rejected():
+    signal = _bracketed(SignalAction.SHORT, price=2400.0, sl=2410.0, tp=2420.0)
+    with pytest.raises(ValueError, match=r"tp at 2420.0.*not below the entry"):
+        signal.validate_shape()
+
+
+@pytest.mark.parametrize("split", [{"tp1": 2410.0}, {"tp2": 2420.0}])
+def test_tp_together_with_a_split_target_is_rejected(split):
+    """The broker refuses the mix with a 422; QTE refuses it first."""
+    signal = _bracketed(SignalAction.LONG, price=2400.0, sl=2390.0, tp=2430.0, **split)
+    with pytest.raises(ValueError, match="together with tp1/tp2"):
+        signal.validate_shape()
+
+
+def test_tp_is_a_broker_action():
+    assert SignalAction("TP") is SignalAction.TP
 
 
 def test_a_correctly_oriented_bracket_passes_both_ways():

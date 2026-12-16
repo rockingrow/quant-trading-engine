@@ -788,7 +788,7 @@ function priceChart(container, view) {
     const levels = labelled
       ? visibleTrades
           .filter((trade) => at(trade.entry_t) !== null)
-          .flatMap((trade) => [trade.tp1, trade.tp2, trade.sl])
+          .flatMap((trade) => [trade.tp1, trade.tp2, trade.tp, trade.sl])
           .filter((level) => level !== null && level !== undefined && Number.isFinite(level))
       : [];
     const [lowestLow] = extentOf(rows, (row) => row[3]);
@@ -933,6 +933,7 @@ function priceChart(container, view) {
           for (const [name, level, klass] of [
             ["TP1", trade.tp1, "up"],
             ["TP2", trade.tp2, "up"],
+            ["TP", trade.tp, "up"],
             ["SL", trade.sl, "down"],
           ]) {
             if (level === null || level === undefined) continue;
@@ -1040,7 +1041,7 @@ function priceChart(container, view) {
 
 /** Colour of an exit by what closed it: a target, a stop, or anything else. */
 function exitClass(reason) {
-  if (reason === "TP1" || reason === "TP2") return "series-up";
+  if (reason === "TP1" || reason === "TP2" || reason === "TP") return "series-up";
   if (reason === "SL") return "series-down";
   return "series-muted";
 }

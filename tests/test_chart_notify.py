@@ -27,8 +27,10 @@ from qte_strategy_engine.chart_notify import (
     CHART_KIND_EXIT,
     PositionChartNotifier,
     broker_chart_envelope,
+    chart_caption,
     chart_file_name,
     chart_kind,
+    levels_from_event,
 )
 from qte_strategy_engine.db.repository import TelegramCycleRecord
 
@@ -197,6 +199,16 @@ def test_chart_kind_draws_entries_and_closes_only():
     # A partial take-profit leaves the position open: no new picture.
     assert chart_kind("TP1") is None
     assert chart_kind("bogus") is None
+
+
+def test_a_single_target_entry_caption_names_tp_alone():
+    levels = levels_from_event(
+        {"action": "LONG", "price": 2340.0, "sl": 2330.0, "tp": 2360.0, "timestamp": FIRST_OPEN}
+    )
+    assert levels is not None and levels.tp == 2360.0
+    caption = chart_caption("XAUUSD", "M15", levels, None)
+    assert caption.endswith("Entry 2340.00 | SL 2330.00 | TP 2360.00")
+    assert "TP1" not in caption
 
 
 def test_chart_file_name_names_the_cycle():

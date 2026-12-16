@@ -32,7 +32,7 @@ reuses the id of a cycle already open, which would merge two trades into one
 record. Every close must name the cycle it closes (an unnamed close is only
 unambiguous while a single cycle is open). The factory is
 also what decides when a cycle is over:
-``TP2``/``SL``/``R_SL``/``FLAT`` end it outright, and so does a ``TP1`` that
+``TP2``/``TP``/``SL``/``R_SL``/``FLAT`` end it outright, and so does a ``TP1`` that
 takes the entry's whole quantity. That state is an
 :class:`~qte_shared.models.OpenPosition`, which the live runner persists to
 Redis and Postgres so a restart resumes the cycle instead of orphaning it.
@@ -103,6 +103,15 @@ class BracketPolicy:
                 self.sl_pct,
                 intent.sl,
             )
+
+        if intent.tp is not None:
+            # A single-target entry: its one target is ``tp``. Synthesizing
+            # ``tp1``/``tp2`` beside it would make the payload name two shapes
+            # at once, and a partial share or a break-even move means nothing
+            # to a trade that closes whole at its only target.
+            if intent.risk_percent is None and self.risk_percent is not None:
+                intent.risk_percent = self.risk_percent
+            return intent
 
         risk = abs(intent.price - intent.sl)
         # A supplied TP2 with no TP1 is an intentional single-target bracket.
@@ -263,6 +272,7 @@ class SignalFactory:
                 sl=block.sl,
                 tp1=block.tp1,
                 tp2=block.tp2,
+                tp=block.tp,
                 risk_percent=block.risk_percent,
                 tp1_percent=block.tp1_percent,
                 move_sl_to_be=block.move_sl_to_be,

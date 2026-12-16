@@ -293,6 +293,7 @@ def test_trade_rows_are_shaped_for_the_audit_table(trending_frame):
         "sl",
         "tp1",
         "tp2",
+        "tp",
         "exit_reason",
         "gross_pnl",
         "fees",

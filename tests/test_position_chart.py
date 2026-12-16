@@ -132,6 +132,7 @@ def test_a_signal_stamped_a_moment_early_still_finds_its_bar():
 def test_exit_win_is_by_action_then_by_price():
     levels = ChartLevels(side="SHORT", entry=100.0, entry_time=FIRST_OPEN)
     assert ChartExit("TP2", 90.0, FIRST_OPEN).is_win(levels)
+    assert ChartExit("TP", 90.0, FIRST_OPEN).is_win(levels)
     # A trailed stop that locked profit is still drawn as a stop.
     assert not ChartExit("R_SL", 95.0, FIRST_OPEN).is_win(levels)
     assert ChartExit("FLAT", 99.0, FIRST_OPEN).is_win(levels)

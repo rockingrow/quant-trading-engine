@@ -27,7 +27,7 @@ that.
 intents out — and it is small on purpose, because a plugin repo has to be able
 to restate it. :class:`SignalStrategy` is the interface a strategy in
 ``__strategies__/`` is *required to present*: ``long``, ``short``, ``tp1``,
-``tp2`` and ``sl``, plus an optional ``r_sl`` and ``flat``. It implements
+``tp2`` and ``sl``, plus an optional ``r_sl``, ``flat`` and ``tp``. It implements
 ``on_candle_closed`` by asking those methods in order, so a strategy written
 against it is drivable without further ceremony. ``qte-strategy-audit`` is what
 enforces it across the mounted repos.
@@ -85,6 +85,10 @@ class SignalIntent:
     indicators: dict[str, Any] = field(default_factory=dict)
     inputs: dict[str, Any] = field(default_factory=dict)
     reason: str = ""
+    #: A single-target entry's one take-profit. Set it *instead of* ``tp1``/``tp2``
+    #: and close the trade with ``TP`` (the :meth:`SignalStrategy.tp` hook). Last,
+    #: so a strategy that builds intents positionally keeps every other field in place.
+    tp: float | None = None
 
     def to_position_block(self) -> PositionBlock:
         return PositionBlock(
@@ -94,6 +98,7 @@ class SignalIntent:
             sl=self.sl,
             tp1=self.tp1,
             tp2=self.tp2,
+            tp=self.tp,
             risk_percent=self.risk_percent,
             tp1_percent=self.tp1_percent,
             move_sl_to_be=self.move_sl_to_be,
@@ -448,10 +453,12 @@ def _coerce_scaling(scaling: Any) -> Scaling:
 #: stop is not a strategy.
 REQUIRED_SIGNAL_METHODS = ("long", "short", "tp1", "tp2", "sl")
 
-#: These two may be left off. ``r_sl`` (the stop moved to break-even and
+#: These three may be left off. ``r_sl`` (the stop moved to break-even and
 #: beyond) is a refinement of ``sl``; ``flat`` is a discretionary close that
-#: many strategies delegate entirely to the broker-side bracket.
-OPTIONAL_SIGNAL_METHODS = ("r_sl", "flat")
+#: many strategies delegate entirely to the broker-side bracket; ``tp`` is the
+#: one exit of a single-target strategy, whose entries carry ``tp`` instead of
+#: ``tp1``/``tp2``. Optional so a repository that predates it stays valid.
+OPTIONAL_SIGNAL_METHODS = ("r_sl", "flat", "tp")
 
 #: The whole surface, in declaration order.
 SIGNAL_METHODS = REQUIRED_SIGNAL_METHODS + OPTIONAL_SIGNAL_METHODS
@@ -467,11 +474,12 @@ SIGNAL_METHOD_ACTIONS: dict[str, SignalAction] = {
     "sl": SignalAction.SL,
     "r_sl": SignalAction.R_SL,
     "flat": SignalAction.FLAT,
+    "tp": SignalAction.TP,
 }
 
 #: Asked in this order while a position is open. Protective first: if one bar
 #: both stopped out and reached a target, the stop is what happened.
-EXIT_SIGNAL_ORDER = ("sl", "r_sl", "tp1", "tp2", "flat")
+EXIT_SIGNAL_ORDER = ("sl", "r_sl", "tp1", "tp", "tp2", "flat")
 
 #: Asked in this order while flat, and the first one that answers wins — a bar
 #: cannot be both a long and a short entry.
@@ -486,7 +494,7 @@ SIGNAL_METHOD_ARITY = 2
 class SignalStrategy(StrategyBase):
     """The standard interface for a strategy in ``__strategies__/``.
 
-    One method per broker action instead of one method with seven branches.
+    One method per broker action instead of one method with eight branches.
     Each is handed the same frame and context :meth:`on_candle_closed` gets,
     and returns an intent, several, or ``None`` for "not this bar".
 
@@ -502,7 +510,7 @@ class SignalStrategy(StrategyBase):
     carry the ``signal_uxid`` of the cycle it closes; each entry may carry its
     own, minted with :func:`~qte_shared.models.new_uxid`, which is how the
     strategy later names that cycle. Override
-    :meth:`on_candle_closed` if a strategy needs a different order — the seven
+    :meth:`on_candle_closed` if a strategy needs a different order — the eight
     methods remain the published surface either way, and that surface is what
     the audit reads.
 
@@ -546,6 +554,14 @@ class SignalStrategy(StrategyBase):
 
     def flat(self, df: pd.DataFrame, context: StrategyContext) -> IntentResult:
         """Optional: close for a reason that is neither a target nor a stop."""
+        return None
+
+    def tp(self, df: pd.DataFrame, context: StrategyContext) -> IntentResult:
+        """Optional: take a single-target trade's one target — a full close.
+
+        For a strategy whose entries carry ``tp`` instead of ``tp1``/``tp2``.
+        Default: never.
+        """
         return None
 
     # ── The dispatcher ────────────────────────────────────────────────
@@ -601,9 +617,10 @@ def defines_signal_method(candidate: Any, name: str) -> bool:
     """Whether *candidate* implements ``name`` rather than inheriting a placeholder.
 
     The distinction is the whole check. Both bases in play — ours, and the one
-    a plugin repo restates — declare all seven methods: the five required ones
-    abstract, the two optional ones as no-ops returning ``None``. So finding
-    the attribute proves nothing, and for ``r_sl``/``flat`` finding a *callable*
+    a plugin repo restates — declare all eight methods: the five required ones
+    abstract, the three optional ones as no-ops returning ``None`` (a base
+    written before ``tp`` existed declares seven). So finding the attribute
+    proves nothing, and for ``r_sl``/``flat``/``tp`` finding a *callable*
     proves nothing either. What answers it is the class the method is defined
     on: if that class is the one *declaring the interface* — the marker being
     that it leaves at least one required method abstract in its own body — then
