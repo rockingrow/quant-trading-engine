@@ -49,8 +49,12 @@ A single-target entry names its one target `tp` instead of `tp1`/`tp2`:
 Field-level notes:
 
 - **`tp` is a single full-position target, and `TP` is its close.** An entry
-  carries either `tp` or `tp1`/`tp2`, never both: `BrokerSignal.validate_shape()`
-  refuses the mix, and the broker's schema does too. A `tp` entry gets no
+  carries either `tp` or `tp1`/`tp2`, never both, and
+  `BrokerSignal.validate_shape()` refuses the mix here, where the payload is
+  built — nothing downstream does. The broker routes signals and never judges a
+  bracket, so it relays whatever a producer sends; the worker then rests `tp2`
+  when a payload carries it and `tp` otherwise, leaving the unused level alone.
+  All three levels are optional on every hop. A `tp` entry gets no
   `tp1_percent`/`move_sl_to_be` default, because there is no partial. `TP` is
   terminal — it closes whatever is left, exactly as `TP2` does at the worker —
   and the worker rests `tp` as the order's take-profit. A strategy returns
@@ -59,7 +63,7 @@ Field-level notes:
 - **`TP` needs a broker and a worker that know it.** `algo-trading-worker`
   and `algo-trading-broker` (with its migration adding `TP` to the
   `signalactionenum` type) must be deployed before a strategy sends one: an
-  older broker answers a `tp` entry or a `TP` close with a 422.
+  older broker rejects the `TP` action itself with a 422 (`tp` is simply a field it does not know, and it drops it).
 - **A supplied `tp2` with `tp1 = null` is the legacy spelling of one target**,
   still accepted for strategy repositories that predate `tp`. The shared factory
   preserves that null instead of inventing an earlier TP1; the cycle closes as
