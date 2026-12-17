@@ -15,8 +15,9 @@ The same image goes three ways, each independently switchable
    :mod:`qte_strategy_engine.telegram_notify` keeps for each audience;
 2. **the broker** — published on core NATS ``CHARTS.<strategy>``, where
    ``algo-trading-broker`` stores it and attaches it to *its* broadcast
-   message, which becomes a photo (the public channel lives there). Only a signal the broker took
-   (delivery ``sent``) is published: a shadow cycle has no broker message;
+   message, which becomes a photo (the public channel lives there). A signal
+   needs delivery ``sent`` or ``sent_pending``. A close inferred from a bar has no delivery of its
+   own, so it uses the entry's outcome. Shadow cycles stay local.
 3. **disk** — a copy in ``data/chart_png/`` named
    ``<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png``.
 
@@ -51,16 +52,20 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from nats.aio.msg import Msg
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from qte_shared.bus import NatsBus, Subjects
 from qte_shared.cache.redis_state import RedisState
 from qte_shared.config import settings
 from qte_shared.logging_setup import get_logger
-from qte_shared.models import TERMINAL_ACTIONS, SignalAction
+from qte_shared.models import TERMINAL_ACTIONS, UXID_PATTERN, SignalAction
 from qte_shared.notifications.telegram_sink import ChatTarget, EditOutcome, TelegramSink, escaped
 from qte_shared.timeframes import normalize_timeframe
-from qte_strategy_engine.db.repository import TelegramCycleRepository
+from qte_strategy_engine.db.repository import SignalRepository, TelegramCycleRepository
+from qte_strategy_engine.delivery_status import AMBIGUOUS, LIVE, DeliveryStatus
 from qte_strategy_engine.position_chart import (
     ChartExit,
     ChartLevels,
@@ -74,6 +79,8 @@ log = get_logger(__name__)
 
 CHART_KIND_ENTRY = "entry"
 CHART_KIND_EXIT = "exit"
+#: A resting order inferred from a bar, with no corresponding exit signal.
+BRACKET_SOURCE = "bracket"
 #: Version of the ``CHARTS.<strategy>`` envelope. The broker refuses others.
 CHART_SCHEMA_VERSION = 1
 #: Back-off between attempts to reply, in seconds; the last value repeats.
@@ -130,6 +137,8 @@ def chart_caption(
         )
         return f"{header}\nEntry {price(levels.entry)} | SL {price(levels.sl)} | {targets}"
     outcome = "won" if exit_at.is_win(levels) else "lost"
+    if exit_at.price == levels.entry:
+        outcome = "break-even"
     return (
         f"{header}\nClosed by {escaped(exit_at.action.upper())} at {price(exit_at.price)} "
         f"({outcome}) — entry {price(levels.entry)}"
@@ -143,7 +152,7 @@ def plain_caption(caption_html: str) -> str:
 
 def broker_chart_envelope(delivery: ChartDelivery, *, demo: bool = False) -> dict[str, Any]:
     """The ``CHARTS.<strategy>`` message the broker validates and stores."""
-    return {
+    envelope = {
         "schema_version": CHART_SCHEMA_VERSION,
         "strategy": delivery.strategy,
         "symbol": delivery.symbol,
@@ -158,6 +167,10 @@ def broker_chart_envelope(delivery: ChartDelivery, *, demo: bool = False) -> dic
         "demo": demo,
         "image_png": base64.b64encode(delivery.image_png).decode("ascii"),
     }
+    if delivery.exit_at:
+        envelope["exit_at"] = delivery.exit_at.exit_time.astimezone(UTC).isoformat()
+        envelope["exit_price"] = delivery.exit_at.price
+    return envelope
 
 
 @dataclass(slots=True)
@@ -173,12 +186,26 @@ class ChartDelivery:
     image_png: bytes
     caption: str
     created_at: datetime
+    exit_at: ChartExit | None = None
     #: ``(audience, chat)`` pairs not served yet; a retry only touches these.
     pending: set[tuple[str, ChatTarget]] = field(default_factory=set)
 
     @property
     def cycle_key(self) -> tuple[str, str, str]:
         return (self.strategy, self.symbol, self.signal_uxid)
+
+
+class ChartRedraw(BaseModel):
+    """A broadcast close to draw once, only for the requesting broker's inbox."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    schema_version: Literal[1]
+    strategy: str = Field(min_length=1, max_length=50)
+    symbol: str = Field(min_length=1, max_length=50)
+    signal_uxid: str = Field(pattern=UXID_PATTERN)
+    action: Literal["SL", "TP", "TP2", "R_SL", "FLAT"]
+    exit_at: AwareDatetime
+    exit_price: float = Field(gt=0, strict=True)
 
 
 class PositionChartNotifier:
@@ -191,6 +218,7 @@ class PositionChartNotifier:
         cycles: TelegramCycleRepository,
         audiences: dict[str, list[ChatTarget]],
         state: RedisState | None = None,
+        signals: SignalRepository | None = None,
         broker_bus: NatsBus | None = None,
         renderer: Callable[..., bytes] = render_position_chart,
         retry_delays: tuple[float, ...] = RETRY_DELAYS,
@@ -199,10 +227,13 @@ class PositionChartNotifier:
         self._cycles = cycles
         self._audiences = audiences
         self._state = state or RedisState()
+        self._signals = signals or SignalRepository()
         self._broker_bus = broker_bus
+        self._broker_lock = asyncio.Lock()
+        self._listening = False
         self._renderer = renderer
         self._retry_delays = retry_delays
-        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+        self._queue: asyncio.Queue[dict[str, Any] | Msg] = asyncio.Queue(
             maxsize=settings.chart.queue_capacity
         )
         self._worker: asyncio.Task[None] | None = None
@@ -228,6 +259,8 @@ class PositionChartNotifier:
             return
         await self._state.connect()
         self._worker = asyncio.create_task(self._drain(), name="position-charts")
+        if settings.chart.publish_to_broker and not settings.state_scope.is_paper:
+            self._spawn(self._listen_for_redraws())
         log.info(
             "Position charts ready export=%s dir=%s broker=%s",
             settings.chart.export_png,
@@ -257,6 +290,7 @@ class PositionChartNotifier:
         if self._broker_bus is not None:
             with contextlib.suppress(Exception):
                 await self._broker_bus.close()
+        self._listening = False
         await self._state.close()
 
     # ── Producing ─────────────────────────────────────────────────────
@@ -281,11 +315,14 @@ class PositionChartNotifier:
         while True:
             event = await self._queue.get()
             try:
-                await self.process(event)
+                if isinstance(event, dict):
+                    await self.process(event)
+                else:
+                    await self._redraw(event)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - a chart must never stop the next one
-                log.exception("Could not draw the chart for %s", event.get("signal_uxid"))
+                log.exception("Could not draw the position chart")
             finally:
                 self._queue.task_done()
 
@@ -303,6 +340,7 @@ class PositionChartNotifier:
         symbol = str(event.get("symbol") or "")
         signal_uxid = str(event.get("signal_uxid") or "")
         timeframe = normalize_timeframe(str(event.get("timeframe") or ""))
+        broker_status = event.get("delivery_status")
 
         if kind == CHART_KIND_ENTRY:
             levels = levels_from_event(event)
@@ -310,9 +348,21 @@ class PositionChartNotifier:
                 log.warning("No chart for %s %s: the entry has no price", symbol, signal_uxid)
                 return None
             await self._remember_entry(strategy, symbol, signal_uxid, event)
-            exit_at = None
         else:
             stored = await self._recall_entry(strategy, symbol, signal_uxid)
+            inferred = event.get("source") == BRACKET_SOURCE
+            # Recovery can settle an outbox row after Redis recorded an
+            # ambiguous delivery. Never promote a paper or failed entry.
+            cached_status = stored.get("delivery_status") if stored else None
+            unresolved = (
+                not cached_status
+                or cached_status in AMBIGUOUS
+                or cached_status == DeliveryStatus.PREPARED
+            )
+            if not stored or (inferred and unresolved):
+                stored = await self._audited_entry(strategy, symbol, signal_uxid) or stored
+            if inferred:
+                broker_status = stored.get("delivery_status") if stored else None
             levels = levels_from_event(stored) if stored else None
             if levels is None:
                 log.warning(
@@ -322,19 +372,42 @@ class PositionChartNotifier:
                     signal_uxid,
                 )
                 return None
-            exit_at = None  # set below, once the candles give a fallback price
+        delivery = await self._render(event, levels, timeframe)
+        if delivery is None:
+            return None
+        if settings.chart.export_png:
+            await asyncio.to_thread(export_png, delivery, settings.chart.png_dir)
+        if settings.chart.publish_to_broker and broker_status in LIVE:
+            self._spawn(self.publish_to_broker(delivery))
+        delivery.pending = {
+            (audience, target)
+            for audience, targets in self._audiences.items()
+            for target in targets
+        }
+        if delivery.pending:
+            self._enqueue_delivery(delivery)
+        return delivery
 
+    async def _render(
+        self, chart_event: dict[str, Any], levels: ChartLevels, timeframe: str
+    ) -> ChartDelivery | None:
+        symbol = chart_event["symbol"]
         candles = await self._state.get_candles(symbol, timeframe)
         if not candles:
             log.warning("No chart for %s %s: no cached candles", symbol, timeframe)
             return None
-        if kind == CHART_KIND_EXIT:
-            exit_price = _as_float(event.get("price"))
+        exit_at = None
+        if chart_kind(chart_event["action"]) == CHART_KIND_EXIT:
+            exit_price = _as_float(chart_event.get("price"))
             exit_at = ChartExit(
-                action=str(event.get("action")),
+                action=str(chart_event.get("action")),
                 price=exit_price if exit_price is not None else candles[-1].close,
-                exit_time=_as_moment(event.get("timestamp")),
+                exit_time=_as_moment(chart_event.get("timestamp")),
             )
+            if exit_at.exit_time <= _as_moment(candles[0].open_time):
+                # A delayed redraw must not show a window entirely after the close.
+                log.warning("No cached bars at the chart close for %s %s", symbol, timeframe)
+                return None
         window = select_window(candles, timeframe, levels, exit_at)
         image_png = await asyncio.to_thread(
             self._renderer,
@@ -346,47 +419,101 @@ class PositionChartNotifier:
             display_zone=settings.telegram.display_zone,
             dpi=settings.chart.dpi,
         )
-        delivery = ChartDelivery(
-            strategy=strategy,
+        return ChartDelivery(
+            strategy=chart_event["strategy"],
             symbol=symbol,
             timeframe=timeframe,
-            signal_uxid=signal_uxid,
-            kind=kind,
-            action=str(event.get("action")),
+            signal_uxid=chart_event["signal_uxid"],
+            kind=CHART_KIND_EXIT if exit_at else CHART_KIND_ENTRY,
+            action=str(chart_event.get("action")),
             image_png=image_png,
             caption=chart_caption(symbol, timeframe, levels, exit_at),
             created_at=datetime.now(UTC),
-            pending={
-                (audience, target)
-                for audience, targets in self._audiences.items()
-                for target in targets
-            },
+            exit_at=exit_at,
         )
-        if settings.chart.export_png:
-            await asyncio.to_thread(export_png, delivery, settings.chart.png_dir)
-        if settings.chart.publish_to_broker and event.get("delivery_status") == "sent":
-            self._spawn(self.publish_to_broker(delivery))
-        if delivery.pending:
-            self._enqueue_delivery(delivery)
-        return delivery
 
     # ── Broker ────────────────────────────────────────────────────────
 
-    async def publish_to_broker(self, delivery: ChartDelivery, *, demo: bool = False) -> bool:
-        """Publish the picture on ``CHARTS.<strategy>``. Best-effort, logged."""
-        try:
+    async def _connect_broker(self) -> NatsBus:
+        async with self._broker_lock:
             if self._broker_bus is None:
                 self._broker_bus = NatsBus(
                     url=settings.broker_nats_url,
                     token=settings.broker_nats_token,
                     name="qte-charts",
                 )
+            if self._listening and not self._broker_bus.is_connected:
+                # The client restores its own subscriptions during a reconnect.
+                # A replacement connection, however, needs a new subscription.
+                if self._broker_bus.nc.is_reconnecting:
+                    return self._broker_bus
+                self._listening = False
             await self._broker_bus.connect()
+            if self._worker and not self._listening and not settings.state_scope.is_paper:
+                try:
+                    await self._broker_bus.subscribe(
+                        Subjects.broker_chart_redraw, self._queue_redraw
+                    )
+                    self._listening = True
+                except Exception as failure:  # noqa: BLE001 - retry on next use
+                    log.warning("Could not subscribe to chart redraws: %s", failure)
+            return self._broker_bus
+
+    async def _listen_for_redraws(self) -> None:
+        while self._worker and not self._listening:
+            try:
+                await self._connect_broker()
+            except Exception as failure:  # noqa: BLE001 - chart publishing remains independent
+                log.warning("Could not connect for chart redraws: %s", failure)
+            if not self._listening:
+                await asyncio.sleep(RETRY_DELAYS[-1])
+
+    async def _queue_redraw(self, message: Msg) -> None:
+        # Never let a caller direct the reply to a trading subject. Use the
+        # same bounded worker so matplotlib is only entered by one render.
+        if not (message.reply or "").startswith("_INBOX.") or len(message.data) > 2048:
+            return
+        if self._worker is not None and not self._queue.full():
+            self._queue.put_nowait(message)
+
+    async def _redraw(self, message: Msg) -> None:
+        try:
+            request = ChartRedraw.model_validate_json(message.data)
+        except ValidationError:
+            log.warning("Discarding invalid chart redraw request")
+            return
+        audited_entry = await self._audited_entry(
+            request.strategy, request.symbol, request.signal_uxid
+        )
+        if not audited_entry or audited_entry["delivery_status"] not in LIVE:
+            return
+        levels = levels_from_event(audited_entry)
+        if levels is None or request.exit_at < levels.entry_time:
+            return
+        delivery = await self._render(
+            {
+                "strategy": request.strategy,
+                "symbol": request.symbol,
+                "signal_uxid": request.signal_uxid,
+                "action": request.action,
+                "price": request.exit_price,
+                "timestamp": request.exit_at,
+            },
+            levels,
+            normalize_timeframe(audited_entry["timeframe"]),
+        )
+        if delivery:
+            await message.respond(json.dumps(broker_chart_envelope(delivery)).encode())
+
+    async def publish_to_broker(self, delivery: ChartDelivery, *, demo: bool = False) -> bool:
+        """Publish the picture on ``CHARTS.<strategy>``. Best-effort, logged."""
+        try:
+            broker_bus = await self._connect_broker()
             subject = Subjects.broker_chart(delivery.strategy)
-            await self._broker_bus.publish(
+            await broker_bus.publish(
                 subject, json.dumps(broker_chart_envelope(delivery, demo=demo)).encode()
             )
-            await self._broker_bus.confirm_published()
+            await broker_bus.confirm_published()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - the broker's copy is a nicety
@@ -504,10 +631,18 @@ class PositionChartNotifier:
     async def _remember_entry(
         self, strategy: str, symbol: str, signal_uxid: str, event: dict[str, Any]
     ) -> None:
-        entry = {
-            name: event.get(name)
-            for name in ("action", "price", "sl", "tp1", "tp2", "tp", "timestamp", "timeframe")
-        }
+        fields = (
+            "action",
+            "price",
+            "sl",
+            "tp1",
+            "tp2",
+            "tp",
+            "timestamp",
+            "timeframe",
+            "delivery_status",
+        )
+        entry = {name: event.get(name) for name in fields}
         await self._state.client.set(
             self._key("entry", strategy, symbol, signal_uxid),
             json.dumps(entry),
@@ -525,6 +660,33 @@ class PositionChartNotifier:
         except ValueError:
             return None
         return stored if isinstance(stored, dict) else None
+
+    async def _audited_entry(
+        self, strategy: str, symbol: str, signal_uxid: str
+    ) -> dict[str, Any] | None:
+        """Recover a missing or legacy chart entry in the runner's state namespace."""
+        try:
+            records = await self._signals.get_cycle(signal_uxid)
+        except Exception as failure:  # noqa: BLE001 - cached levels still allow a local chart
+            log.warning("Could not verify the chart entry of %s: %s", signal_uxid, failure)
+            return None
+        for record in records:
+            if record.strategy != strategy or record.symbol != symbol:
+                continue
+            if chart_kind(record.action) != CHART_KIND_ENTRY:
+                continue
+            return {
+                "action": record.action,
+                "price": record.price,
+                "timestamp": record.signal_time,
+                "timeframe": record.timeframe,
+                "sl": record.sl,
+                "tp1": record.tp1,
+                "tp2": record.tp2,
+                "tp": record.tp,
+                "delivery_status": record.delivery_status,
+            }
+        return None
 
 
 def _pending_order(pair: tuple[str, ChatTarget]) -> tuple[str, str, int]:

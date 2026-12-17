@@ -18,10 +18,10 @@ slot's window, before the strategy decides on it:
   (:meth:`BracketWatch.walk_restored`), so a fill while the runner was down is
   booked too.
 
-What it does with a fill is **book it and nothing else**: the factory, Redis and
+What it does with a fill is **book it**: the factory, Redis and
 Postgres through :meth:`DeliveryPipeline.track_cycle`, an ``engine_events`` row
-``bracket_filled``, and the cycle's Telegram message. It never stages an outbox
-row and never calls the broker — the broker already acted.
+``bracket_filled``, and the cycle's Telegram message. The notifier can send an
+exit chart to the broker. No outbox row or closing signal is created.
 
 A short's stop and targets are buys, filled at the ask, and the bars are bid.
 A bar that carries its spread (:attr:`Candle.spread`, every MT5 bar once its
@@ -249,7 +249,7 @@ class BracketWatch:
     ) -> None:
         log.warning(
             "Bracket filled at the broker, inferred from the %s bar %s: %s on %s %s uxid=%s "
-            "at %s qty=%s remaining=%s — nothing sent",
+            "at %s qty=%s remaining=%s — no trading signal sent",
             slot.timeframe,
             bracket_fill.bar_open_time.isoformat(),
             bracket_fill.action.value,

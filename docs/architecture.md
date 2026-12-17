@@ -838,7 +838,7 @@ strategy backtests profitably.
 ## Why the runner infers bracket fills
 
 An entry hands its stop and targets to the broker, which rests them and fills
-them without telling QTE — there is no execution feedback (see
+them without notifying the strategy loop (see
 [the broker contract](broker-contract.md#what-qte-does-not-do)). The replay's
 fill simulator closes the bracket and the replay forgets the cycle; the live
 runner, until it learnt to infer fills, forgot a cycle only when QTE itself sent
@@ -850,7 +850,10 @@ live and backtest disagreed about what was open from the first fill on.
 `qte_strategy_engine.bracket_watch` applies it to every closed bar that joins a
 slot's window, before the strategy decides on it — live, caught up, or kept as
 history only — and on start over the bars Redis still holds since each restored
-cycle's entry. It books the fill and sends nothing: the broker already acted.
+cycle's entry. It books the fill without sending a trading signal. For a
+terminal action the chart worker can still send the broker an exit picture
+on `CHARTS.<strategy>` for the existing Telegram message. A broker request on
+`CHART_REDRAW` changes only the picture used by the broker.
 
 What rests on the account is narrower than what the rule books. The worker rests
 the stop and **one** target — `tp` on a single-target entry, booked as a `TP`

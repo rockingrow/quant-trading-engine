@@ -371,21 +371,34 @@ publishes a JSON envelope on core NATS `CHARTS.<strategy>`
 base64 as `image_png`. The broker stores it on disk and attaches it to the
 cycle's broadcast message, which becomes a photo with the cycle's body as its
 caption (cut to 1024 characters); the exit picture replaces the entry one. The
-broker does not show `caption` — it is for QTE's own chats. Only a signal the
-broker accepted (delivery `sent`) is published — a shadow cycle has no broker
-message to carry it. Built in `src/qte_strategy_engine/chart_notify.py`; the
-broker side is its `broker/services/chart_service.py`. Both sides have to
-change together.
+broker does not show `caption` — it is for QTE's own chats. Charts for signals
+require delivery `sent` or `sent_pending`. For an inferred bracket close the
+runner checks the entry's delivery, consulting the audit for a missing or
+unsettled cache record.
+Shadow cycles stay local. The broker applies an exit picture once its own
+cycle is `CLOSED`, even if the picture arrives first.
+The runner builds the envelope in `src/qte_strategy_engine/chart_notify.py`.
+The broker reads it in `broker/services/chart_service.py`.
+
+Exit envelopes include `exit_at` (the pictured UTC time) and `exit_price`.
+`created_at` is only the render time. When the stored broadcast close differs
+or a worker closes before the exit picture arrives, the broker can request a
+replacement on core NATS `CHART_REDRAW`. The request contains `schema_version`
+`1`, `strategy`, `symbol`, `signal_uxid`, `action`, `exit_at` and `exit_price`.
+Only a live chart worker with broker publishing enabled handles it. It reads
+the matching delivered entry in its own namespace, renders from cached bars
+and replies with an exit envelope to the request inbox. It changes no position,
+strategy state, signal, outbox row or local Telegram message.
 
 ## What QTE does not do
 
 - It does not subscribe to `{strategy}`, `ADMIN`, `SYSTEM` or `TRADE`. Those are
   the broker↔worker conversation; QTE is upstream of all of it.
-- It does not receive execution feedback. A worker's fills go to the broker's
+- The strategy loop receives no execution feedback. A worker's fills go to the broker's
   `TRADE` subject and land in *its* database. Reconciling QTE's `signals` table
   against the broker's is a deliberate cross-check between two independent
   records, not a gap to be closed by wiring them together.
-- It does not send anything when the resting bracket fills. The entry carries
+- It does not send a trading signal when the resting bracket fills. The entry carries
   `sl` and its targets, and the **worker** rests `sl` and **one** target on the
   order — `tp`, or `tp2` on a two-target entry (the broker itself rests
   nothing). The trading platform fills those on its own, and a strategy whose
@@ -407,8 +420,9 @@ change together.
   bar without one, its target has to be cleared by the bid with a spread margin)
   and books it: the cycle leaves or shrinks, an
   `engine_events` row `bracket_filled` is written, and the Telegram message
-  says the close was inferred. Nothing is staged in the outbox and nothing is
-  published. A strategy's own exit for what its bracket already took — a
-  close naming a cycle no longer open, a second `TP1` — is refused by the
-  factory, in the replay and live alike. Where the inference can be wrong, and what
+  says the close was inferred. Nothing is staged in the outbox. Only an exit
+  picture can be published on `CHARTS.<strategy>`. The factory refuses a
+  strategy's own exit for what its bracket already took, such as a close naming
+  a cycle no longer open or a second `TP1`, in the replay and live alike.
+  Where the inference can be wrong, and what
   it cannot see: [architecture notes](architecture.md#why-the-runner-infers-bracket-fills).

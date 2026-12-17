@@ -347,10 +347,25 @@ log-directory: ## Let the containers' uid write the bind-mounted logs/ directory
 		echo "Could not give uid $(CONTAINER_UID) write access to logs/ - the services will log to the console only" >&2; \
 	fi
 
-up: market-plan strategy-requirements log-directory ## Start the application stack without the dev simulator
+# Docker creates a missing bind mount as root on Linux. Only the directory
+# needs to be writable for new PNGs. Leave existing charts untouched.
+chart-directory: ## Let the runner write its position charts on the host
+	@[ "$$(uname -s)" = "Linux" ] || exit 0; \
+	if [ -L data ] || [ -L data/chart_png ]; then \
+		echo "Skipping chart directory ownership on a symlink" >&2; exit 0; \
+	fi; \
+	[ "$$(stat -c %u data/chart_png 2>/dev/null)" = "$(CONTAINER_UID)" ] && exit 0; \
+	if mkdir -p data/chart_png && docker run --rm -v "$(CURDIR)/data/chart_png:/mount" alpine:3 \
+		sh -c "chown $(CONTAINER_UID):$$(id -g) /mount && chmod ug+rwX /mount" >/dev/null 2>&1; then \
+		echo "data/chart_png/ is now writable by uid $(CONTAINER_UID)"; \
+	else \
+		echo "Could not prepare data/chart_png/ - local chart copies may fail" >&2; \
+	fi
+
+up: market-plan strategy-requirements log-directory chart-directory ## Start the application stack without the dev simulator
 	docker compose $(COMPOSE_PROFILE) up -d --build
 
-start: market-plan strategy-requirements log-directory ## Start app images; migration completes before apps boot
+start: market-plan strategy-requirements log-directory chart-directory ## Start app images; migration completes before apps boot
 	docker compose $(COMPOSE_PROFILE) up -d --build
 	@echo "Stack is up. Data-ingestion / strategy-runner block until db-migrate exits 0."
 	@echo "For the simulator and source mounts, use make dev."
@@ -361,7 +376,7 @@ start: market-plan strategy-requirements log-directory ## Start app images; migr
 # environment and falls back to dev, which is a different namespace.
 PROD_COMPOSE_FILES := -f docker-compose.yml -f docker-compose.prod.yml
 
-start-prod: owner-preflight market-plan strategy-requirements log-directory ## Build and start production services with QTE_ENV=prod
+start-prod: owner-preflight market-plan strategy-requirements log-directory chart-directory ## Build and start production services with QTE_ENV=prod
 	docker compose $(PROD_COMPOSE_FILES) up -d --build db-migrate data-ingestion strategy-runner $(TAILSCALE_SERVICES) $(TELEGRAM_BOT_SERVICES)
 
 # ── Acting on the stack that is actually running ────────────────────────
@@ -546,7 +561,7 @@ restart-preflight:
 	$(require_running_project) \
 	$(resolve_compose_files)
 
-restart: restart-preflight market-plan strategy-requirements log-directory ## Recreate ingestion and runner on the running stack's own overlay
+restart: restart-preflight market-plan strategy-requirements log-directory chart-directory ## Recreate ingestion and runner on the running stack's own overlay
 	@$(resolve_qte_project) \
 	$(require_running_project) \
 	$(resolve_compose_files) \
@@ -563,7 +578,7 @@ restart: restart-preflight market-plan strategy-requirements log-directory ## Re
 
 DEV_COMPOSE := -f docker-compose.yml -f docker-compose.dev.yml --profile dev $(COMPOSE_PROFILE)
 
-dev: market-plan strategy-requirements log-directory ## `start` with src/ bind-mounted for live editing
+dev: market-plan strategy-requirements log-directory chart-directory ## `start` with src/ bind-mounted for live editing
 	docker compose $(DEV_COMPOSE) up -d --build
 
 dev-restart: ## Reload ingestion and runner code, preserving the simulator clock
@@ -835,7 +850,7 @@ owner-preflight:
 	uv run qte-control owner check
 
 .PHONY: help install install-dev lock test lint format check tiingo mt5 binance simulator market-plan \
-	build build-prod log-directory up start stop down restart restart-preflight dev dev-restart logs logging logging-broker nuke tailscale-status \
+	build build-prod log-directory chart-directory up start stop down restart restart-preflight dev dev-restart logs logging logging-broker nuke tailscale-status \
 	strategy-mount strategy-audit strategy-requirements strategy-test strategies audit audit-strict strategy-mapping \
 	db-upgrade db-downgrade db-revision db-current db-history db-check \
 	download backtest chart doc-reference reports csv-import costs \

@@ -69,12 +69,24 @@ Each cycle also gets a candlestick picture, replied under its message:
   entry, stop and targets as dashed lines (blue, red, green) with their price
   above the line, and a right-hand column with every level plus the window's
   highest and lowest price;
-- **at the close** (`TP2`, `TP`, `SL`, `R_SL`, `FLAT`) — the same chart carried on
-  to the exit bar with a dashed path from the entry to the exit, green for a
-  target and red for a stop. It *replaces* the entry picture in place; a cycle
-  never carries two. When the entry bar has already left Redis the path
+- **at the close** (`TP2`, `TP`, `SL`, `R_SL`, `FLAT`) — the exit picture replaces
+  the entry picture. The left title shows the last action after the side,
+  for example `XAGUSD · M15 · SHORT  ◉ TP2`. The action and dashed exit path
+  turn green when the exit price is above entry for a long or below entry for
+  a short. They turn red for a loss or break-even. This compares the final
+  exit with entry before costs and excludes any earlier partial profit.
+  When the entry bar has already left Redis the path
   starts from the chart's left corner: bottom-left if the first bar on the
   chart opened above the entry, top-left if below.
+
+The runner also draws an exit when a closed candle implies that a resting
+stop or target filled. The chart uses the inferred level and bar close time.
+The broker may receive a worker's close before or after that bar. It waits
+for a picture matching its own `CLOSED` event. If the action, time or price
+differs, it requests a redraw using the broker's recorded close. For a worker
+close this time is when the broker recorded the event. The runner's own
+picture still describes its bar inference.
+An inferred `TP1` leaves the entry chart in place.
 
 The image goes three ways, each switchable: a reply in QTE's own chats (both
 audiences; QTE's messages stay text and keep their full body and JSON dump),
