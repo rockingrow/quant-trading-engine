@@ -622,7 +622,7 @@ class ChartSettings(BaseSettings):
       which is what lets an operator look at a chart without opening Telegram.
     * ``publish_to_broker`` — hand the image to ``algo-trading-broker`` on
       ``CHARTS.<strategy>`` so its own broadcast messages get it too. Only
-      a signal the broker actually took (delivery ``sent``) has a broker
+      a signal the broker actually took (``sent`` or ``sent_pending``) has a broker
       message to reply to, so a shadow-mode cycle is never published.
     * ``reply_retry_seconds`` — how long a chart waits for the message it
       replies to. The text goes out on its own queue and may land after the
@@ -637,9 +637,8 @@ class ChartSettings(BaseSettings):
     publish_to_broker: bool = True
     reply_retry_seconds: float = Field(default=600.0, gt=0)
     queue_capacity: int = Field(default=200, gt=0)
-    #: How long a cycle's entry levels and photo ids are kept in Redis. The
-    #: exit chart is drawn from them, so a position held longer than this gets
-    #: no exit chart.
+    #: How long Redis keeps entry levels and photo ids. The signal audit can
+    #: recover expired levels, but a missing photo id requires a fresh reply.
     cycle_ttl_seconds: int = Field(default=45 * 24 * 3600, gt=0)
     #: Image resolution. 110 dpi on the 12 x 6.6 inch figure is ~1300 px wide,
     #: which Telegram shows without recompressing it into mush.

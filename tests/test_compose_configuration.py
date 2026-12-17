@@ -191,6 +191,17 @@ def test_the_makefile_pre_stops_exactly_the_services_that_hold_a_claim(render_co
         assert stop_timeout >= grace_period_seconds(periods), service_name
 
 
+def test_runner_startup_prepares_only_the_chart_directory_for_png_exports():
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    for target in ("up", "start", "start-prod", "restart", "dev"):
+        requirements = makefile.split(f"\n{target}:", 1)[1].split("##", 1)[0].split()
+        assert "chart-directory" in requirements
+    recipe = makefile.split("\nchart-directory:", 1)[1].split("\n\n", 1)[0]
+    assert "$(CURDIR)/data/chart_png:/mount" in recipe
+    assert "chown $(CONTAINER_UID)" in recipe
+    assert "chown -R" not in recipe and "chmod -R" not in recipe
+
+
 def test_the_ownership_pre_flight_starts_what_it_reads_the_claim_through():
     # The check reads the claim from Redis and pings NATS for a process that
     # answers for it. On the `make stop` -> `make start-prod` redeploy both are

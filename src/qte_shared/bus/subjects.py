@@ -14,6 +14,7 @@ Two namespaces meet here and they belong to different owners:
   :mod:`qte_strategy_engine.demo_signal`.
 * ``CHARTS.<strategy>`` — the broker's as well: a position chart image it
   replies under its own broadcast message. Core NATS, never a worker's.
+* ``CHART_REDRAW`` — core NATS request for a replacement exit PNG.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ from qte_shared.config import settings
 
 class Subjects:
     """Subject builders. Instantiate with a prefix or use the module default."""
+
+    broker_chart_redraw = "CHART_REDRAW"
 
     def __init__(self, prefix: str | None = None) -> None:
         namespace = settings.state_scope.namespace.replace(":", ".")

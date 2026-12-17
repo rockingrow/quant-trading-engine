@@ -47,6 +47,14 @@ and an empty value turns them off. Only these services write files: a CLI
 (`qte-control`, `qte-backtest`, the audit) prints to the console and leaves no
 dated file behind.
 
+## Position chart files
+
+On Linux the Makefile startup targets prepare the runner's bind mount
+`data/chart_png/` for UID 10001. Run `make chart-directory` to prepare that
+directory separately. The target leaves existing files and symlinks alone.
+An export error affects the local PNG copy only. The runner can still send
+the chart to the broker and Telegram.
+
 ## One image per service
 
 Each service builds its **own image**: `QTE_EXTRAS` selects which

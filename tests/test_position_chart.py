@@ -14,6 +14,9 @@ import pytest
 
 from qte_shared.models import Candle
 from qte_strategy_engine.position_chart import (
+    EXIT_MARKS,
+    STOP_COLOR,
+    TARGET_COLOR,
     ChartExit,
     ChartLevels,
     charts_available,
@@ -129,14 +132,51 @@ def test_a_signal_stamped_a_moment_early_still_finds_its_bar():
     assert window.candles[window.entry_index] == candles[40]
 
 
-def test_exit_win_is_by_action_then_by_price():
-    levels = ChartLevels(side="SHORT", entry=100.0, entry_time=FIRST_OPEN)
-    assert ChartExit("TP2", 90.0, FIRST_OPEN).is_win(levels)
-    assert ChartExit("TP", 90.0, FIRST_OPEN).is_win(levels)
-    # A trailed stop that locked profit is still drawn as a stop.
-    assert not ChartExit("R_SL", 95.0, FIRST_OPEN).is_win(levels)
-    assert ChartExit("FLAT", 99.0, FIRST_OPEN).is_win(levels)
-    assert not ChartExit("FLAT", 101.0, FIRST_OPEN).is_win(levels)
+@pytest.mark.parametrize("action", ["TP", "TP2", "SL", "R_SL", "FLAT"])
+@pytest.mark.parametrize("position_side", ["LONG", "SHORT"])
+def test_exit_needs_positive_price_gain_even_for_a_target_or_trailed_stop(action, position_side):
+    levels = ChartLevels(side=position_side, entry=100.0, entry_time=FIRST_OPEN)
+    direction = 1 if levels.is_long else -1
+    assert ChartExit(action, 100.0 + direction, FIRST_OPEN).is_win(levels)
+    assert not ChartExit(action, 100.0, FIRST_OPEN).is_win(levels)
+    assert not ChartExit(action, 100.0 - direction, FIRST_OPEN).is_win(levels)
+
+
+@pytest.mark.skipif(not charts_available(), reason="needs the charts extra")
+@pytest.mark.parametrize(
+    ("action", "change", "expected_color"),
+    [
+        ("TP2", -1, TARGET_COLOR),
+        ("TP", -1, TARGET_COLOR),
+        ("SL", 1, STOP_COLOR),
+        ("R_SL", 0, STOP_COLOR),
+        ("FLAT", 1, STOP_COLOR),
+    ],
+)
+def test_exit_action_is_coloured_and_anchored_after_the_side(
+    monkeypatch, action, change, expected_color
+):
+    from matplotlib.figure import Figure
+
+    candles = _candles(50)
+    levels = _levels(candles, 35, side="SHORT")
+    exit_at = ChartExit(action, levels.entry + change, candles[-1].open_time + BAR)
+    window = select_window(candles, "M15", levels, exit_at)
+    save_figure = Figure.savefig
+
+    def inspect_title(figure, *arguments, **keywords):
+        price_axis = figure.axes[0]
+        assert price_axis.get_title(loc="left") == "XAGUSD · M15 · SHORT"
+        assert price_axis.get_title(loc="right").startswith("Closed 2026-")
+        expected = f"{EXIT_MARKS[action]} {action}"
+        (suffix,) = [artist for artist in price_axis.texts if artist.get_text() == expected]
+        assert suffix.get_color() == expected_color
+        assert suffix.xycoords.get_text() == price_axis.get_title(loc="left")
+        assert suffix.xy == (1, 0)
+        return save_figure(figure, *arguments, **keywords)
+
+    monkeypatch.setattr(Figure, "savefig", inspect_title)
+    render_position_chart(window, symbol="XAGUSD", timeframe="M15", levels=levels, exit_at=exit_at)
 
 
 def test_price_decimals_follow_the_price_level():

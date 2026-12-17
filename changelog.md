@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Exit charts show the last action beside the trade side.** The icon,
+  action and exit path are green for a positive price gain, including a
+  stop moved into profit. They are red for a loss or break-even.
+
 - **Every list the Telegram bot shows is paged to one phone screen.** A bare
   `/flat` (and `/prevent`, `/allow`, `/warmup`, `/flush`, `/demo`) printed every
   symbol and strategy into one message that grew with the mount, and the other
@@ -37,6 +41,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted under every page, so it cannot wait unseen behind Next.
 
 ### Fixed
+
+- **Broker close charts use the recorded exit.** A live chart worker can
+  redraw the broker's picture on `CHART_REDRAW` when the inferred exit
+  differs. Inferred closes recheck unresolved cached delivery outcomes
+  and accept the live `sent_pending` checkpoint.
+- **Inferred stop and target closes now replace the entry chart.** The
+  runner sends the exit picture to the broker for a delivered entry even
+  when its own chats are disabled. It can recover entry levels from the
+  signal audit after cache expiry. Linux startup also prepares the chart
+  directory for the runner's local PNG copies.
 
 - **The broker contract no longer says the broker rests `tp1`.** The worker
   rests the stop and one target (`tp`, else `tp2`); `tp1` runs only on a `TP1`
