@@ -199,7 +199,13 @@ def _event(levels: ChartLevels, action: str, price: float, moment: datetime) -> 
 
 
 def _broker_signal(
-    symbol: str, timeframe: str, uxid: str, action: str, price: float, levels: ChartLevels
+    symbol: str,
+    timeframe: str,
+    uxid: str,
+    action: str,
+    price: float,
+    levels: ChartLevels,
+    timestamp: datetime,
 ) -> BrokerSignal:
     is_entry = action in ("LONG", "SHORT")
     return BrokerSignal(
@@ -207,6 +213,7 @@ def _broker_signal(
         symbol=symbol,
         timeframe=str(timeframe_seconds(timeframe) // 60),
         signal_uxid=uxid,
+        timestamp=timestamp,
         position=PositionBlock(
             action=SignalAction(action),
             price=price,
@@ -293,6 +300,7 @@ async def run_demo_chart(
         action=exit_at.action,
         image_png=exit_png,
         caption=chart_caption(symbol, label, levels, exit_at),
+        exit_at=exit_at,
         created_at=now + timedelta(seconds=1),
     )
 
@@ -428,7 +436,8 @@ async def _deliver_to_broker(
         for index, (action, price, delivery) in enumerate(steps):
             if index:
                 await asyncio.sleep(pause_seconds)
-            signal = _broker_signal(symbol, timeframe, uxid, action, price, levels)
+            moment = exit_at.exit_time if index else levels.entry_time
+            signal = _broker_signal(symbol, timeframe, uxid, action, price, levels, moment)
             signal_subject = Subjects.broker_signal_demo(DEMO_STRATEGY)
             await bus.publish(
                 signal_subject, {"payload": authenticated_signal(signal, settings.broker.token)}

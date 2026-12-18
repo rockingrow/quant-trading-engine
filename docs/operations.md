@@ -75,6 +75,24 @@ in place, so a `FLAT` the broker rejects over a closed weekend is retried at
 the next start. Why these two are separate mechanisms:
 [architecture notes](architecture.md).
 
+A cycle whose stop or target the broker filled while the runner was down is
+closed on start too, from the bars Redis still holds — nothing is sent, the
+broker already filled it. Each such close, like every one inferred while
+running, is a WARNING log line and an `engine_events` row `bracket_filled`
+(`SELECT payload FROM engine_events WHERE event = 'bracket_filled' ORDER BY
+created_at DESC`). A cycle older than the bars Redis holds is checked only from
+the oldest one, and the log says so. `QTE_RUNNER__BRACKET_WATCH=off` stops the
+inference; see [architecture notes](architecture.md#why-the-runner-infers-bracket-fills).
+
+A short's target is booked only once the bar's low clears it by a spread margin.
+When the log says a target "was reached by the bid … but not cleared", look at
+the broker: it may or may not have filled. If a symbol's spread is wider than the
+default margin (3 basis points of the price), give it its own price distance:
+
+```
+QTE_RUNNER__BRACKET_SHORT_MARGINS={"XAUUSD": 0.8, "USOIL": 0.08}
+```
+
 ## When NATS is down
 
 Closed candles are staged in Redis before they are published, and a staged
@@ -133,6 +151,7 @@ Everything else the engine knows is a CLI command or a SQL query:
 | Signal audit trail | `SELECT * FROM signals ORDER BY created_at DESC LIMIT 20` |
 | One trade cycle end to end | `SELECT * FROM signals WHERE signal_uxid = '…' ORDER BY created_at` |
 | What is open right now | `SELECT strategy, symbol, signal_uxid, remaining, updated_at FROM open_positions` |
+| Stops and targets the broker filled | `SELECT created_at, payload FROM engine_events WHERE event = 'bracket_filled' ORDER BY created_at DESC` |
 | What strategies are loaded | `make strategies` |
 | Look at a report | `make chart REPORT=data/reports/….json`, then open the HTML |
 | Rehearse the live path | `make sim`, then `qte-simulator replay …` (dev only) |

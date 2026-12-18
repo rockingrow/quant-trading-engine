@@ -7,7 +7,7 @@ looks at a running engine and steers it.
 ## Telegram notifications for a position's lifecycle
 
 One Telegram message per trade cycle, **edited in place** as the position
-progresses: the entry posts it, and every `TP1`/`TP2`/`R_SL`/`SL`/`FLAT` that
+progresses: the entry posts it, and every `TP1`/`TP2`/`TP`/`R_SL`/`SL`/`FLAT` that
 follows appends to its Actions block until the header flips to `CLOSED`. It is
 the same message shape `algo-trading-broker` broadcasts, so a trade reads the
 same way whichever service posted it, and it is keyed by the same triple —
@@ -29,6 +29,9 @@ Price: 2350 | Quantity: 0.025
 2026-10-08 12:30:00 UTC
 -----------
 ```
+
+A single-target entry (`tp`) shows `SL: 2330 | TP: 2360` instead, and its
+close is a `🚀 TP` action that flips the header to `CLOSED`.
 
 Create a send-only bot with @BotFather (the broker's own bot works too), add it
 to the chats, and fill in `.env`:
@@ -66,12 +69,24 @@ Each cycle also gets a candlestick picture, replied under its message:
   entry, stop and targets as dashed lines (blue, red, green) with their price
   above the line, and a right-hand column with every level plus the window's
   highest and lowest price;
-- **at the close** (`TP2`, `SL`, `R_SL`, `FLAT`) — the same chart carried on
-  to the exit bar with a dashed path from the entry to the exit, green for a
-  target and red for a stop. It *replaces* the entry picture in place; a cycle
-  never carries two. When the entry bar has already left Redis the path
+- **at the close** (`TP2`, `TP`, `SL`, `R_SL`, `FLAT`) — the exit picture replaces
+  the entry picture. The left title shows the last action after the side,
+  for example `XAGUSD · M15 · SHORT  ◉ TP2`. The action and dashed exit path
+  turn green when the exit price is above entry for a long or below entry for
+  a short. They turn red for a loss or break-even. This compares the final
+  exit with entry before costs and excludes any earlier partial profit.
+  When the entry bar has already left Redis the path
   starts from the chart's left corner: bottom-left if the first bar on the
   chart opened above the entry, top-left if below.
+
+The runner also draws an exit when a closed candle implies that a resting
+stop or target filled. The chart uses the inferred level and bar close time.
+The broker may receive a worker's close before or after that bar. It waits
+for a picture matching its own `CLOSED` event. If the action, time or price
+differs, it requests a redraw using the broker's recorded close. For a worker
+close this time is when the broker recorded the event. The runner's own
+picture still describes its bar inference.
+An inferred `TP1` leaves the entry chart in place.
 
 The image goes three ways, each switchable: a reply in QTE's own chats (both
 audiences; QTE's messages stay text and keep their full body and JSON dump),
@@ -182,6 +197,17 @@ because only one process may poll `getUpdates` for a token at a time.
 | `/warmup all \| SYMBOL` | Asks the vendor for the warm-up window again |
 | `/flush all \| SYMBOL` | Drops the warm-up bars Redis holds |
 | `/demo all \| STRATEGY` | Fires one demo open cycle per strategy — Telegram sees the card, no worker does |
+
+**Long answers are paged.** Anything that lists something — the tables, the
+boxes, a bare `/flat`'s choices, the report of a FLAT or a drill — is one message
+of at most one phone screen (sized to an iPhone 14 Pro at the default text size)
+with ◀ Prev and Next ▶ underneath. The pages hold what the command answered when
+it ran: turning one never runs the command again, so send it again for fresh
+numbers. The bot keeps them in memory, so after a restart an old button says the
+list has expired. What was refused or failed — a position a FLAT could not close,
+a strategy that raised in a drill, a series that did not warm — is listed first
+and counted under every page. `/closed` is the exception: it reads its page from
+Postgres on every press.
 
 `/strategies` is the one command that asks neither the runner nor a database. It
 scans the `__strategies__/` mount and, for every strategy folder, prints one

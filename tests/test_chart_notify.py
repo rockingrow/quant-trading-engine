@@ -15,22 +15,28 @@ import asyncio
 import base64
 import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
 from qte_shared.config import settings
-from qte_shared.models import Candle
+from qte_shared.models import Candle, SignalAction
 from qte_shared.notifications.telegram_sink import ChatTarget, EditOutcome, TelegramSink
+from qte_shared.strategies.brackets import BracketFill
 from qte_strategy_engine.chart_notify import (
     CHART_KIND_ENTRY,
     CHART_KIND_EXIT,
     PositionChartNotifier,
     broker_chart_envelope,
+    chart_caption,
     chart_file_name,
     chart_kind,
+    levels_from_event,
 )
 from qte_strategy_engine.db.repository import TelegramCycleRecord
+from qte_strategy_engine.telegram_notify import TelegramLifecycleNotifier, bracket_event
 
 CYCLE_UXID = "9F2C4B7E18A3D605"
 PRIVATE_CHAT = ChatTarget("-1002173777783", 924584)
@@ -120,7 +126,12 @@ class FakePhotoSink:
 
 class RecordingBus:
     def __init__(self) -> None:
+        self.is_connected = True
         self.published: list[tuple[str, bytes]] = []
+        self.subscriptions = {}
+
+    async def subscribe(self, subject, handler):
+        self.subscriptions[subject] = handler
 
     async def connect(self):
         return None
@@ -177,12 +188,15 @@ def chart_settings(monkeypatch, tmp_path):
 
 
 def _notifier(sink, cycles, state, bus=None, *, retry_delays=(0.01,)):
+    signals = AsyncMock()
+    signals.get_cycle.return_value = []
     return PositionChartNotifier(
         sink=sink,
         cycles=cycles,
         audiences={"private": [PRIVATE_CHAT], "broadcast": []},
         state=state,
-        broker_bus=bus,
+        signals=signals,
+        broker_bus=bus or RecordingBus(),
         renderer=lambda *arguments, **keywords: FAKE_PNG,
         retry_delays=retry_delays,
     )
@@ -197,6 +211,16 @@ def test_chart_kind_draws_entries_and_closes_only():
     # A partial take-profit leaves the position open: no new picture.
     assert chart_kind("TP1") is None
     assert chart_kind("bogus") is None
+
+
+def test_a_single_target_entry_caption_names_tp_alone():
+    levels = levels_from_event(
+        {"action": "LONG", "price": 2340.0, "sl": 2330.0, "tp": 2360.0, "timestamp": FIRST_OPEN}
+    )
+    assert levels is not None and levels.tp == 2360.0
+    caption = chart_caption("XAUUSD", "M15", levels, None)
+    assert caption.endswith("Entry 2340.00 | SL 2330.00 | TP 2360.00")
+    assert "TP1" not in caption
 
 
 def test_chart_file_name_names_the_cycle():
@@ -315,6 +339,252 @@ async def test_only_a_signal_the_broker_took_is_published(chart_settings):
     assert base64.b64decode(envelope["image_png"]) == FAKE_PNG
 
 
+@pytest.mark.parametrize("action", ["TP2", "TP", "SL", "R_SL"])
+async def test_bracket_close_reaches_broker_without_local_chats(
+    chart_settings, monkeypatch, action
+):
+    monkeypatch.setattr(settings.telegram, "broadcast_chat_ids", "")
+    monkeypatch.setattr(settings.telegram, "private_chat_ids", "")
+    monkeypatch.setattr("qte_strategy_engine.chart_notify.charts_available", lambda: True)
+    broker_bus = RecordingBus()
+    candles = _candles()
+    charts = PositionChartNotifier(
+        sink=FakePhotoSink(),
+        cycles=FakeCycles(),
+        audiences={},
+        state=FakeState(candles),
+        broker_bus=broker_bus,
+        renderer=lambda *arguments, **keywords: FAKE_PNG,
+    )
+    notifier = TelegramLifecycleNotifier(sink=FakePhotoSink(), cycles=FakeCycles(), charts=charts)
+    await notifier.start()
+    try:
+        charts.note(_event("LONG", 2360.0, 200))
+        for current in ("TP1", action):
+            notifier.note_bracket_fill(
+                strategy="QTE_EXAMPLE",
+                symbol="XAUUSD",
+                timeframe="M15",
+                signal_uxid=CYCLE_UXID,
+                bracket_fill=BracketFill(
+                    action=SignalAction(current),
+                    level=2370.0 if current.startswith("TP") else 2355.0,
+                    quantity=0.1,
+                    bar_open_time=candles[260].open_time,
+                    terminal=current != "TP1",
+                ),
+                filled_by=candles[260].open_time + BAR,
+            )
+        await asyncio.wait_for(charts._queue.join(), 2)
+        await asyncio.gather(*charts._side_tasks)
+    finally:
+        await notifier.stop()
+
+    assert [subject for subject, _ in broker_bus.published] == ["CHARTS.QTE_EXAMPLE"] * 2
+    opening, closing = [json.loads(payload) for _, payload in broker_bus.published]
+    assert opening["kind"] == "entry" and closing["kind"] == "exit"
+    assert opening["signal_uxid"] == closing["signal_uxid"] == CYCLE_UXID
+    assert closing["action"] == action and closing["timeframe"] == "M15"
+    assert "exit_at" not in opening
+    assert closing["exit_at"] == (candles[260].open_time + BAR).isoformat()
+    assert closing["exit_price"] == (2370.0 if action.startswith("TP") else 2355.0)
+
+
+def _bracket_stop() -> dict:
+    stop_event = bracket_event(
+        signal_uxid=CYCLE_UXID,
+        action=SignalAction.SL,
+        level=2355.0,
+        quantity=0.1,
+        filled_by=FIRST_OPEN + BAR * 261,
+    )
+    return dict(
+        stop_event, strategy="QTE_EXAMPLE", symbol="XAUUSD", timeframe="M15", signal_uxid=CYCLE_UXID
+    )
+
+
+@pytest.mark.parametrize("status", ["sent", "sent_pending", "shadow", "failed", "unknown"])
+async def test_bracket_exit_uses_original_delivery_after_restart(chart_settings, status):
+    broker_bus = RecordingBus()
+    cached_state = FakeState(_candles())
+    cycles = FakeCycles()
+    cycles.messages[f"private:{PRIVATE_CHAT.stored_key}"] = "77"
+    photos = FakePhotoSink()
+    opening = _notifier(photos, cycles, cached_state, broker_bus)
+    await opening.process(_event("LONG", 2360.0, 200, delivery_status=status))
+    await asyncio.gather(*opening._line_tasks.values(), *opening._side_tasks)
+    restored = _notifier(photos, cycles, cached_state, broker_bus)
+    delivery = await restored.process(_bracket_stop())
+    await asyncio.gather(*restored._line_tasks.values(), *restored._side_tasks)
+
+    assert len(photos.edits) == 1 and photos.edits[0][1] == "501"
+    assert "Closed by SL at 2355.00" in delivery.caption
+    assert [json.loads(payload)["kind"] for _, payload in broker_bus.published] == (
+        ["entry", "exit"] if status in ("sent", "sent_pending") else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("cached", "audited", "published"),
+    [
+        (None, "sent_pending", True),
+        ("unknown", "sent", True),
+        ("pending", "sent_pending", True),
+        ("prepared", "sent", True),
+        ("unknown", "unknown", False),
+        ("pending", "failed", False),
+        (None, "shadow_pending", False),
+        ("shadow", "sent", False),
+        ("failed", "sent", False),
+    ],
+)
+async def test_bracket_rechecks_unsettled_delivery(chart_settings, cached, audited, published):
+    broker_bus = RecordingBus()
+    notifier = _notifier(FakePhotoSink(), FakeCycles(), FakeState(_candles()), broker_bus)
+    notifier._audiences = {}
+    if cached:
+        await notifier._remember_entry(
+            "QTE_EXAMPLE", "XAUUSD", CYCLE_UXID, _event("LONG", 2360.0, 200, delivery_status=cached)
+        )
+    opening = _event("LONG", 2360.0, 200, delivery_status=audited)
+    notifier._signals.get_cycle.return_value = [
+        SimpleNamespace(**opening, signal_time=FIRST_OPEN, tp=None)
+    ]
+    delivery = await notifier.process(_bracket_stop())
+    await asyncio.gather(*notifier._side_tasks)
+    assert delivery.kind == CHART_KIND_EXIT
+    assert len(broker_bus.published) == int(published)
+    assert notifier._signals.get_cycle.await_count == int(cached not in {"shadow", "failed"})
+
+
+@pytest.mark.parametrize(
+    ("changes", "status", "reply_inbox", "accepted"),
+    [
+        ({}, "sent", "_INBOX.chart", True),
+        ({"action": "FLAT"}, "sent_pending", "_INBOX.chart", True),
+        ({"action": "TP1"}, "sent", "_INBOX.chart", False),
+        ({"symbol": "OTHER"}, "sent", "_INBOX.chart", False),
+        ({"exit_price": -2}, "sent", "_INBOX.chart", False),
+        ({"exit_at": "2026-11-01T00:00:00Z"}, "sent", "_INBOX.chart", False),
+        ({}, "sent", "SIGNALS.QTE_EXAMPLE", False),
+        ({}, "shadow", "_INBOX.chart", False),
+        ({}, "unknown", "_INBOX.chart", False),
+    ],
+)
+async def test_redraw_uses_only_a_live_entry_and_replies_to_the_broker_inbox(
+    chart_settings, monkeypatch, changes, status, reply_inbox, accepted
+):
+    monkeypatch.setattr("qte_strategy_engine.chart_notify.charts_available", lambda: True)
+    monkeypatch.setattr(settings, "env", "staging")
+    monkeypatch.setattr(settings.state_config, "execution_mode", "live")
+    broker_bus = RecordingBus()
+    photos = FakePhotoSink()
+    notifier = _notifier(photos, FakeCycles(), FakeState(_candles()), broker_bus)
+    opening = _event("LONG", 2360.0, 200, delivery_status=status)
+    notifier._signals.get_cycle.return_value = [
+        SimpleNamespace(**opening, signal_time=FIRST_OPEN, tp=None)
+    ]
+    request = dict(
+        schema_version=1,
+        strategy="QTE_EXAMPLE",
+        symbol="XAUUSD",
+        signal_uxid=CYCLE_UXID,
+        action="SL",
+        exit_at=(FIRST_OPEN + BAR * 260).isoformat(),
+        exit_price=2354.75,
+    )
+    request.update(changes)
+    message = SimpleNamespace(
+        reply=reply_inbox, data=json.dumps(request).encode(), respond=AsyncMock()
+    )
+    await notifier.start()
+    try:
+        await asyncio.gather(*notifier._side_tasks)
+        await broker_bus.subscriptions["CHART_REDRAW"](message)
+        await asyncio.wait_for(notifier._queue.join(), 2)
+    finally:
+        await notifier.stop()
+    assert not broker_bus.published and not photos.edits and not notifier._lines
+    assert message.respond.await_count == int(accepted)
+    if accepted:
+        response = json.loads(message.respond.await_args.args[0])
+        assert response["kind"] == "exit" and response["timeframe"] == "M15"
+        assert response["action"] == request["action"]
+        assert response["exit_at"] == request["exit_at"]
+        assert response["exit_price"] == 2354.75 and "2354.75" in response["caption"]
+
+
+async def test_exit_older_than_all_cached_candles_never_renders_future_bars(chart_settings):
+    broker_bus = RecordingBus()
+    notifier = _notifier(FakePhotoSink(), FakeCycles(), FakeState(_candles()[270:]), broker_bus)
+    opening = _event("LONG", 2360.0, 200)
+    notifier._signals.get_cycle.return_value = [
+        SimpleNamespace(**opening, signal_time=FIRST_OPEN, tp=None)
+    ]
+    assert await notifier.process(_bracket_stop()) is None
+    assert not broker_bus.published
+
+
+@pytest.mark.parametrize("verified", [True, False])
+async def test_pre_upgrade_bracket_needs_a_matching_sent_entry(chart_settings, verified):
+    broker_bus = RecordingBus()
+    cached_state = FakeState(_candles())
+    notifier = _notifier(FakePhotoSink(), FakeCycles(), cached_state, broker_bus)
+    notifier._audiences = {}
+    legacy = _event("LONG", 2360.0, 200)
+    del legacy["delivery_status"]
+    entry_key = cached_state.key("chart", "entry", "QTE_EXAMPLE", "XAUUSD", CYCLE_UXID)
+    cached_state.client.values[entry_key] = json.dumps(legacy)
+    record = SimpleNamespace(**legacy, delivery_status="sent", signal_time=FIRST_OPEN, tp=None)
+    if not verified:
+        record.strategy = "DIFFERENT"
+    notifier._signals.get_cycle.return_value = [record]
+    delivery = await notifier.process(_bracket_stop())
+    await asyncio.gather(*notifier._side_tasks)
+    assert delivery.kind == CHART_KIND_EXIT
+    assert bool(broker_bus.published) is verified
+
+
+@pytest.mark.parametrize("inferred", [True, False])
+async def test_exit_recovers_expired_chart_levels_despite_export_error(
+    chart_settings, monkeypatch, inferred
+):
+    broker_bus = RecordingBus()
+    notifier = _notifier(FakePhotoSink(), FakeCycles(), FakeState(_candles()), broker_bus)
+    notifier._audiences = {}
+    opening = _event("SHORT", 2360.0, 200)
+    notifier._signals.get_cycle.return_value = [
+        SimpleNamespace(**opening, signal_time=FIRST_OPEN, tp=None)
+    ]
+    # A file in place of the output directory makes the disk copy fail.
+    unavailable = chart_settings / "unavailable"
+    unavailable.touch()
+    monkeypatch.setattr(settings.chart, "export_png", True)
+    monkeypatch.setattr(settings.chart, "png_dir", unavailable)
+    closing = _bracket_stop() if inferred else _event("FLAT", 2360.0, 250)
+    delivery = await notifier.process(closing)
+    await asyncio.gather(*notifier._side_tasks)
+    assert delivery.kind == CHART_KIND_EXIT
+    assert ("(won)" if inferred else "(break-even)") in delivery.caption
+    assert len(broker_bus.published) == 1
+
+
+async def test_failed_lookup_of_legacy_entry_stays_local(chart_settings):
+    broker_bus = RecordingBus()
+    cached_state = FakeState(_candles())
+    notifier = _notifier(FakePhotoSink(), FakeCycles(), cached_state, broker_bus)
+    notifier._audiences = {}
+    entry_key = cached_state.key("chart", "entry", "QTE_EXAMPLE", "XAUUSD", CYCLE_UXID)
+    cached_state.client.values[entry_key] = json.dumps(
+        {"action": "LONG", "price": 2360.0, "timestamp": FIRST_OPEN.isoformat()}
+    )
+    notifier._signals.get_cycle.side_effect = RuntimeError("audit unavailable")
+    delivery = await notifier.process(_bracket_stop())
+    await asyncio.gather(*notifier._side_tasks)
+    assert delivery.kind == CHART_KIND_EXIT
+    assert not broker_bus.published
+
+
 async def test_export_writes_the_png_under_its_cycle_name(chart_settings, monkeypatch):
     monkeypatch.setattr(settings.chart, "export_png", True)
     notifier = _notifier(FakePhotoSink(), FakeCycles(), FakeState(_candles()))
@@ -386,8 +656,7 @@ class RecordingCharts:
 
 
 async def test_lifecycle_notifier_feeds_charts_even_without_chats_of_its_own(monkeypatch):
-    from qte_shared.models import BrokerSignal, PositionBlock, SignalAction
-    from qte_strategy_engine.telegram_notify import TelegramLifecycleNotifier
+    from qte_shared.models import BrokerSignal, PositionBlock
 
     monkeypatch.setattr(settings.telegram, "broadcast_chat_ids", "")
     monkeypatch.setattr(settings.telegram, "private_chat_ids", "")

@@ -68,6 +68,16 @@ QTE_MARKET_DATA__PROVIDER=mt5         # in .env
   other version is logged with its version and dropped, never decoded on a
   guess — so **any** ingester bump, a patch one included, needs this list edited
   with it, and until it is the feed goes quiet with that warning in the log.
+- **Give every symbol its point.** `points` in the `[provider]` table of
+  `config/data_providers/mt5.toml` holds each symbol's MT5 `symbol_info.point`
+  (`US30 = 0.1`, `XAUUSD = 0.001`, …). The ingester sends each bar's smallest
+  spread in points; with the point QTE keeps it in price units, and the runner
+  judges a short's resting stop and targets on that bar's ask rather than on its
+  bid ([why](architecture.md#why-the-runner-infers-bracket-fills)). A symbol left
+  out is named in a warning at start and its shorts fall back to
+  `QTE_RUNNER__BRACKET_SHORT_MARGINS`. A point coarser than the prices is
+  reported and its spread dropped; one too fine cannot be told from the prices,
+  so copy it from the terminal.
 - **Beside another vendor.** `QTE_MARKET_DATA__PROVIDER=mt5,binance` runs both,
   each feeding the symbols of its own `config/data_providers/<provider>.toml`; a symbol may be
   planned by only one. The list is part of the state identity — see

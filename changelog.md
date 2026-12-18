@@ -5,6 +5,116 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-18
+
+### Added
+
+- **A single-target trade has its own exit: action `TP` and entry field `tp`.**
+  A strategy with one full-position target sets `tp=` on its entry instead of
+  `tp1`/`tp2` and, if it closes there itself, answers from a new optional
+  `tp()` method (asked after `tp1`, before `tp2`). The factory adds no partial
+  share or break-even move to such an entry and refuses one that names `tp`
+  together with `tp1` or `tp2`. `TP` is terminal: it closes whatever is left,
+  as `TP2` does. The bracket watch and the replay book a fill of the target as
+  `TP` (exit reason `TP`, diagnostic `TP_NEVER_REACHED`); Telegram, the position
+  chart and the dashboard draw it. `signals`, `open_positions` and
+  `backtest_trades` gain a `tp` column (migration `f7c4e2a9b318`). The legacy
+  spelling — `tp2` with `tp1 = None`, closed as `TP2` — is still accepted. The
+  broker and the worker must know `TP` before a strategy sends it.
+
+### Changed
+
+- **Exit charts show the last action beside the trade side.** The icon,
+  action and exit path are green for a positive price gain, including a
+  stop moved into profit. They are red for a loss or break-even.
+
+- **Every list the Telegram bot shows is paged to one phone screen.** A bare
+  `/flat` (and `/prevent`, `/allow`, `/warmup`, `/flush`, `/demo`) printed every
+  symbol and strategy into one message that grew with the mount, and the other
+  listings each split their own way or not at all. All of them now go through
+  `qte_bot.pagination.Paginator`: pages sized to an iPhone 14 Pro, counted in
+  the lines the phone draws, turned in place with Prev/Next. Turning a page
+  never repeats the command; after a bot restart the button says the list has
+  expired. `/closed` shows 8 rows a page instead of 10, and `/strategies` lists
+  every published strategy instead of counting those past the fortieth. What
+  `/flat`, `/demo` or `/warmup` refused or failed is now listed first and
+  counted under every page, so it cannot wait unseen behind Next.
+
+### Fixed
+
+- **Broker close charts use the recorded exit.** A live chart worker can
+  redraw the broker's picture on `CHART_REDRAW` when the inferred exit
+  differs. Inferred closes recheck unresolved cached delivery outcomes
+  and accept the live `sent_pending` checkpoint.
+- **Inferred stop and target closes now replace the entry chart.** The
+  runner sends the exit picture to the broker for a delivered entry even
+  when its own chats are disabled. It can recover entry levels from the
+  signal audit after cache expiry. Linux startup also prepares the chart
+  directory for the runner's local PNG copies.
+
+- **The broker contract no longer says the broker rests `tp1`.** The worker
+  rests the stop and one target (`tp`, else `tp2`); `tp1` runs only on a `TP1`
+  signal, which QTE does not send for a fill its bracket watch infers. The
+  document now says so, and names the gap that leaves on two-target cycles.
+- **A short's resting stop and targets are judged on the bar's own ask.** MT5
+  bars are bid prices and a short's bracket orders are buys, filled at the ask;
+  the runner made up for it with a flat margin of 3 basis points, about 15
+  points on US30 against a spread of ~1.3, so a target the broker had filled
+  stayed open in QTE's book. Every MT5 bar already carries its smallest spread,
+  in points: QTE now keeps it on the candle in price units (`Candle.spread`,
+  optional; each symbol's point in the MT5 plan's new `[provider].points`), also
+  through the history a backfill asks for, and the bracket watch books a short's
+  target when `low + spread` reaches it and its stop when `high + spread` does.
+  Longs are unchanged. A bar without a spread (stored before, or a symbol with
+  no point) keeps the margin rule, now with per-symbol distances sized to what
+  each account quotes (US30 4.0, USTEC 2.5, US500 1.0, XAUUSD 1.0); the bps
+  default stays for anything else. A configured point the prices are not
+  multiples of is reported and its spread dropped.
+- **A cycle the broker's stop or target closed now leaves QTE's book.** QTE takes
+  no execution feedback and a strategy sends nothing when its own bracket
+  fills, so a cycle left the live book only when QTE itself sent a close: every
+  one a resting SL, TP1 or TP2 filled stayed open in the runner, Redis,
+  `open_positions`, `/history` and Telegram for good, while the replay dropped
+  it. The runner now applies each closed bar to every open cycle's bracket with
+  the fill simulator's own rule — live, caught up, kept as history, and on start
+  over the bars Redis holds since a restored cycle's entry — and books the fill
+  without sending anything: the cycle closes or shrinks, an `engine_events` row
+  `bracket_filled` is written, Telegram marks the close as inferred, and
+  `/history` lists it by its fill. `QTE_RUNNER__BRACKET_WATCH=off` disables it.
+  The cycle record gains an optional `bracket_checked_through`; no migration.
+  One departure from the simulator: a short's target is a buy filled at the ask
+  while the bars are bid, so it is booked only once the bid clears it by a spread
+  margin (`QTE_RUNNER__BRACKET_SHORT_MARGIN_BPS`, 3 by default, or a price
+  distance per symbol in `QTE_RUNNER__BRACKET_SHORT_MARGINS`). A target reached
+  inside the margin is logged and left open.
+- **A strategy's exit can no longer re-close what its bracket already took.**
+  The signal factory now refuses, in the replay and live alike, a close that
+  names a cycle no longer open — it went out with the strategy's own unscaled
+  size for a position the broker had already closed — and a second `TP1` on a
+  cycle whose `TP1` already filled, which closed another share of a position
+  the broker had already reduced. Both are dropped with a warning, as every
+  refused intent is.
+- **A redeploy no longer strands the ingestion ownership claim and refuses every
+  container that follows.** `data-ingestion` carried no `stop_grace_period`, so
+  Docker killed it ten seconds into a shutdown that cancels the flush and
+  history tasks, closes every history source, stops the feeds and announces the
+  stop to Telegram before it releases its Redis claim — the release never ran.
+  The claim is deliberately permanent, so it survived the teardown in Redis and
+  then refused every new container with `Ingestion ownership is already held in
+  this Redis namespace`, a crash loop that only an operator's `make owner-clear`
+  could end. It now has the same 60s period the runner has, and `make down`
+  pre-stops every claim holder on that timeout rather than the runner alone —
+  addressed by project name, `down` cannot read `stop_grace_period` out of the
+  compose file, so a longer period there was a promise nothing kept.
+- **`make start-prod` now sees a stale ownership claim instead of deploying into
+  the crash loop.** `owner-preflight` reads the claim from Redis and pings NATS
+  for a process answering for it, but it ran before `docker compose up` — on the
+  `make stop` → `make start-prod` redeploy both were down, so it printed
+  `ownership not checked` for every claim and exited 0, and the guardrail never
+  fired in the one flow that produces the problem. It now brings `redis-cache`
+  and `nats` up first and waits for them. It still never blocks on a dependency
+  it could not reach, and still reports nothing it could not verify.
+
 ## [1.0.0] - 2026-12-06
 
 ### Added
@@ -1084,6 +1194,7 @@ interfaces may still move.
   token is only enforced on the HTTP path, which is the one to use across any
   boundary you do not control.
 
+[1.0.1]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v1.0.1
 [1.0.0]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v1.0.0
 [0.1.1]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v0.1.1
 [0.0.1]: https://github.com/rockingrow/quant-trading-engine/releases/tag/v0.0.1

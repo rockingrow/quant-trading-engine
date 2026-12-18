@@ -25,10 +25,10 @@ uv run qte-backtest run --strategy MY_EDGE --symbol XAUUSD --timeframe M15 \
 | `data` | Bar count, first and last bar, decision-eligible bars including the warm-up boundary, gap count. |
 | `market` | The OHLC window of the replayed history for drawing — normally the run's own bars — plus the buy-and-hold basis, the one thing the trades cannot re-derive. |
 | `costs` | Spread, slippage, commission, contract size, derived round-trip cost — and where each came from: `profile` names the account type in `config/costs.toml` that priced the run, `profile_file` the file it was read from, and `sources` says per key whether it came from a `flag`, `profile.symbols`, `profile.defaults` or the `account` fallback. All three are null/empty for a run priced entirely from `QTE_ACCOUNT__*`. |
-| `metrics` | Currency **and** R-multiple statistics, excursion averages, exit-reason counts, direction split, exposure, streaks, equity curve. |
+| `metrics` | Currency **and** R-multiple statistics, excursion averages, exit-reason counts (`TP1`, `TP2`, `TP`, `SL`, `R_SL`, `FLAT`, `END_OF_DATA`), direction split, exposure, streaks, equity curve. |
 | `diagnostics` | Findings, most severe first, each with its threshold, its evidence and one concrete change. |
 | `activity` | Trades taken, entries rejected, closes rejected, signals emitted. `rejected_entries` and `rejected_closes` are the intents the signal factory refused to build a payload from, counted apart because only the first has the entries that did fill to be read against. Neither counts anything refused for being a second position: nothing caps the cycles a pair stacks. |
-| `trades` | Every trade — entry, exit, bars held, initial risk, the `risk_percent` it was sized at, R-multiple, MAE/MFE, and each partial leg. `exit_note` (also on each leg) is the strategy's own explanation for that close, taken verbatim from `SignalIntent.reason`; null on a bracket fill, since the strategy is never consulted when a TP/SL level is simply touched. |
+| `trades` | Every trade — entry, exit, its levels (`sl`, `tp1`, `tp2`, or `tp` for a single-target trade), bars held, initial risk, the `risk_percent` it was sized at, R-multiple, MAE/MFE, and each partial leg. `exit_note` (also on each leg) is the strategy's own explanation for that close, taken verbatim from `SignalIntent.reason`; null on a bracket fill, since the strategy is never consulted when a TP/SL level is simply touched. |
 | `signals` | Broker trading fields the run would have published; authentication token omitted. |
 
 Two design choices to know about:
@@ -144,6 +144,7 @@ gets read.
 | `EXITS_NEVER_TRIGGER` | ≥50% of exits were the replay running out of bars — usually a units bug in the levels. |
 | `ALL_EXITS_ARE_STOPS` | ≥90% stop-outs; targets are theoretical. |
 | `TP2_NEVER_REACHED` | A second target was set and never hit. |
+| `TP_NEVER_REACHED` | A single target (`tp`) was set and never hit. |
 | `ENTRIES_REJECTED` | ≥30% of entry signals dropped because a position was open — the missing `context.open_uxid is None` guard. |
 | `ONE_SIDED` | Every trade the same direction across a real sample. |
 | `TRADES_LAST_ONE_BAR` | Average hold ≤1.5 bars, so intrabar path decides the result. |

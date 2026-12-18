@@ -7,8 +7,8 @@ Redis:
   setup (:data:`LOOKBACK`), with the entry, stop and targets drawn as dashed
   levels that run on into an empty margin on the right.
 * **exit** — the same window carried on to the bar that closed the position,
-  with a dashed path from the entry to the exit, green for a target and red
-  for a stop.
+  with a dashed path and a title showing the final action, green for a
+  profitable exit and red otherwise.
 
 The exit picture has one awkward case. Redis keeps a capped window
 (``QTE_REDIS__CANDLE_HISTORY``), so a long-held position's entry bar may have
@@ -35,6 +35,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 
+from qte_shared import emoji_constants
 from qte_shared.models import Candle
 from qte_shared.timeframes import CLOCK_TOLERANCE, normalize_timeframe, timeframe_seconds
 
@@ -70,11 +71,13 @@ EXTREME_COLOR = "#607d8b"
 UP_COLOR = "#26a69a"
 DOWN_COLOR = "#ef5350"
 
-#: Actions that close a position at a profit by definition. ``FLAT`` is judged
-#: by its price, and a stop (``SL``/``R_SL``) is a loss-side close by contract
-#: even when a trailed stop locked some profit in.
-TARGET_ACTIONS = frozenset({"TP1", "TP2"})
-STOP_ACTIONS = frozenset({"SL", "R_SL"})
+EXIT_MARKS = {
+    "TP": emoji_constants.CHART_TARGET,
+    "TP2": emoji_constants.CHART_TARGET,
+    "SL": emoji_constants.CHART_STOP,
+    "R_SL": emoji_constants.CHART_REVISED_STOP,
+    "FLAT": emoji_constants.CHART_FLAT,
+}
 
 _RENDER_LOCK = threading.Lock()
 
@@ -98,6 +101,8 @@ class ChartLevels:
     sl: float | None = None
     tp1: float | None = None
     tp2: float | None = None
+    #: A single-target cycle's one take-profit; ``tp1``/``tp2`` are then ``None``.
+    tp: float | None = None
 
     @property
     def is_long(self) -> bool:
@@ -113,15 +118,8 @@ class ChartExit:
     exit_time: datetime
 
     def is_win(self, levels: ChartLevels) -> bool:
-        """Green or red: a target is a win, a stop is not, a FLAT is its price."""
-        action = self.action.upper()
-        if action in TARGET_ACTIONS:
-            return True
-        if action in STOP_ACTIONS:
-            return False
-        if levels.is_long:
-            return self.price >= levels.entry
-        return self.price <= levels.entry
+        """Whether this exit made a positive price gain before costs."""
+        return self.price > levels.entry if levels.is_long else self.price < levels.entry
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,7 +275,9 @@ def render_position_chart(
     window_high = float(candle_frame["High"].max())
     window_low = float(candle_frame["Low"].min())
     level_prices = [
-        price for price in (levels.entry, levels.sl, levels.tp1, levels.tp2) if price is not None
+        price
+        for price in (levels.entry, levels.sl, levels.tp1, levels.tp2, levels.tp)
+        if price is not None
     ]
     if exit_at is not None:
         level_prices.append(exit_at.price)
@@ -348,11 +348,13 @@ def render_position_chart(
             level(levels.sl, "SL", STOP_COLOR)
             level(levels.tp1, "TP1", TARGET_COLOR)
             level(levels.tp2, "TP2", TARGET_COLOR)
+            level(levels.tp, "TP", TARGET_COLOR)
 
             # Right-hand column: the window's two extremes, then every level.
             price_tag(window_high, EXTREME_COLOR)
             price_tag(window_low, EXTREME_COLOR)
             for price, color in (
+                (levels.tp, TARGET_COLOR),
                 (levels.tp2, TARGET_COLOR),
                 (levels.tp1, TARGET_COLOR),
                 (levels.sl, STOP_COLOR),
@@ -428,7 +430,7 @@ def render_position_chart(
             price_axis.yaxis.set_major_formatter(ticker.FuncFormatter(tick_label))
 
             side = levels.side.upper()
-            price_axis.set_title(
+            left_title = price_axis.set_title(
                 f"{symbol} · {label} · {side}",
                 loc="left",
                 fontsize=TITLE_FONT_SIZE,
@@ -439,8 +441,24 @@ def render_position_chart(
                 moment = _as_utc(levels.entry_time).astimezone(display_zone)
                 note = f"Entry {moment:%Y-%m-%d %H:%M %Z}"
             else:
+                action = exit_at.action.upper()
+                # Anchor to the title's measured edge so different symbol
+                # lengths and output resolutions keep the same gap.
+                price_axis.annotate(
+                    f"{EXIT_MARKS.get(action, '')} {action}".strip(),
+                    xy=(1, 0),
+                    xycoords=left_title,
+                    xytext=(9, 0),
+                    textcoords="offset points",
+                    va="bottom",
+                    fontfamily="DejaVu Sans",
+                    fontsize=TITLE_FONT_SIZE,
+                    fontweight="bold",
+                    color=TARGET_COLOR if exit_at.is_win(levels) else STOP_COLOR,
+                    annotation_clip=False,
+                )
                 moment = _as_utc(exit_at.exit_time).astimezone(display_zone)
-                note = f"Closed {exit_at.action.upper()} {moment:%Y-%m-%d %H:%M %Z}"
+                note = f"Closed {moment:%Y-%m-%d %H:%M %Z}"
             price_axis.set_title(note, loc="right", fontsize=9, color="#546e7a")
 
             price_axis.text(

@@ -70,6 +70,8 @@ class BacktestTrade(Base):
     sl: Mapped[float | None] = mapped_column(Float)
     tp1: Mapped[float | None] = mapped_column(Float)
     tp2: Mapped[float | None] = mapped_column(Float)
+    #: A single-target trade's one take-profit; ``tp1``/``tp2`` are then null.
+    tp: Mapped[float | None] = mapped_column(Float)
     exit_reason: Mapped[str | None] = mapped_column(String(16))
     gross_pnl: Mapped[float] = mapped_column(Float, default=0.0)
     fees: Mapped[float] = mapped_column(Float, default=0.0)

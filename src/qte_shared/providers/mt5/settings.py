@@ -48,6 +48,9 @@ from qte_shared.providers.mt5.protocol import (
 #: A JetStream consumer name may not contain ``.``, ``*``, ``>`` or whitespace.
 _UNSAFE_CONSUMER_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 
+#: One symbol's MT5 point: a positive price distance.
+PricePoint = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
 
 class Mt5Settings(ProviderSettings):
     """Where the ingester publishes closed bars, and how QTE consumes them."""
@@ -126,6 +129,18 @@ class Mt5Settings(ProviderSettings):
     #: ingester that is simply not running is reported at once, not retried
     #: here — ingestion asks again on its own schedule.
     history_attempts: int = Field(default=2, ge=1)
+    #: Each symbol's MT5 point (``symbol_info.point``), the unit the ingester's
+    #: ``spread`` is counted in: ``{ US30 = 0.1, XAUUSD = 0.001 }``. With it a
+    #: bar carries its spread in price units, and a short's stop and targets are
+    #: judged on that bar's ask (:mod:`qte_shared.strategies.brackets`). A symbol
+    #: left out keeps no spread, and its shorts fall back to the runner's margin
+    #: (``QTE_RUNNER__BRACKET_SHORT_MARGINS``).
+    points: dict[str, PricePoint] = Field(default_factory=dict)
+
+    @field_validator("points", mode="after")
+    @classmethod
+    def _upper_case_points(cls, value: dict[str, float]) -> dict[str, float]:
+        return {symbol.strip().upper(): point for symbol, point in value.items()}
 
     @field_validator("schema_versions", mode="before")
     @classmethod

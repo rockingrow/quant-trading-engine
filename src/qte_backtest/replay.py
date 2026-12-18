@@ -186,6 +186,7 @@ class BacktestResult:
                 "sl": position.sl,
                 "tp1": position.tp1,
                 "tp2": position.tp2,
+                "tp": position.tp,
                 "exit_reason": position.exit_reason,
                 "gross_pnl": position.gross_pnl,
                 "fees": position.fees,
@@ -429,6 +430,7 @@ class BacktestEngine:
                 sl=block.sl,
                 tp1=block.tp1,
                 tp2=block.tp2,
+                tp=block.tp,
                 tp1_percent=block.tp1_percent,
                 move_sl_to_be=bool(block.move_sl_to_be),
                 signal_uxid=signal.signal_uxid,
@@ -477,6 +479,7 @@ class BacktestEngine:
 _EXIT_REASONS = {
     SignalAction.TP1: ExitReason.TP1,
     SignalAction.TP2: ExitReason.TP2,
+    SignalAction.TP: ExitReason.TP,
     SignalAction.SL: ExitReason.SL,
     SignalAction.R_SL: ExitReason.R_SL,
     SignalAction.FLAT: ExitReason.FLAT,

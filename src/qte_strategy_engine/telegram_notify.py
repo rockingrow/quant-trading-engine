@@ -1,6 +1,6 @@
 """One Telegram message per position, edited in place for its whole lifecycle.
 
-The runner emits a trade as a series of signals — an entry, then its TP1/TP2,
+The runner emits a trade as a series of signals — an entry, then its TP1/TP2 (or TP),
 ``R_SL``, ``SL`` or ``FLAT``. Posted one message each, a chat shows four
 unrelated notifications and a reader has to stitch the position back together
 by eye. So a cycle owns **one** message per chat: the entry sends it, every
@@ -53,7 +53,7 @@ from qte_shared.notifications.telegram_sink import (
     parse_chat_targets,
 )
 from qte_shared.timeframes import normalize_timeframe
-from qte_strategy_engine.chart_notify import PositionChartNotifier
+from qte_strategy_engine.chart_notify import BRACKET_SOURCE, PositionChartNotifier
 from qte_strategy_engine.db.repository import TelegramCycleRecord, TelegramCycleRepository
 
 log = get_logger(__name__)
@@ -74,6 +74,7 @@ ACTION_ICONS: dict[SignalAction, str] = {
     SignalAction.SHORT: emoji_constants.SHORT,
     SignalAction.TP1: emoji_constants.TP1,
     SignalAction.TP2: emoji_constants.TP2,
+    SignalAction.TP: emoji_constants.TP,
     SignalAction.R_SL: emoji_constants.R_SL,
     SignalAction.SL: emoji_constants.SL,
     SignalAction.FLAT: emoji_constants.FLAT,
@@ -149,6 +150,7 @@ def lifecycle_event(
         "sl": position.sl,
         "tp1": position.tp1,
         "tp2": position.tp2,
+        "tp": position.tp,
         "risk_percent": position.risk_percent,
         "tp1_percent": position.tp1_percent,
         "move_sl_to_be": position.move_sl_to_be,
@@ -161,6 +163,37 @@ def lifecycle_event(
         "indicators": signal.indicators,
         "inputs": signal.inputs,
     }
+
+
+BRACKET_NOTE = "Filled by the broker's resting order — inferred from the bar, not confirmed"
+
+
+def bracket_event(
+    *,
+    signal_uxid: str,
+    action: SignalAction,
+    level: float,
+    quantity: float | None,
+    filled_by: datetime,
+) -> dict[str, Any]:
+    """The record of one bracket fill, in the shape :func:`lifecycle_event` writes.
+
+    Its ``delivery_id`` is derived from the cycle and the action, so a start-up
+    walk that books the same fill again updates this line instead of adding one.
+    """
+    return {
+        "delivery_id": f"{BRACKET_SOURCE}:{signal_uxid}:{action.value}",
+        "action": action.value,
+        "timestamp": filled_by.astimezone(UTC).isoformat(),
+        "price": level,
+        "quantity": quantity,
+        "source": BRACKET_SOURCE,
+        "delivery_status": BRACKET_SOURCE,
+    }
+
+
+def _is_bracket_event(event: dict) -> bool:
+    return event.get("source") == BRACKET_SOURCE
 
 
 def _event_action(event: dict) -> SignalAction | None:
@@ -237,7 +270,7 @@ def _joined_fields(event: dict, fields: tuple[tuple[str, str], ...]) -> str:
 def _delivery_warning(event: dict) -> str:
     """The line that says the broker never took this action, or ``""``."""
     status = str(event.get("delivery_status") or "")
-    if status in ACCEPTED_DELIVERY:
+    if status in ACCEPTED_DELIVERY or _is_bracket_event(event):
         return ""
     detail = str(event.get("detail") or "").strip()
     suffix = f" — {clipped(escaped(detail), MAX_DETAIL_CHARS)}" if detail else ""
@@ -253,7 +286,7 @@ def _entry_block(event: dict) -> str:
         if event.get("risk_percent") is not None:
             sizing += "%"
         lines.append(sizing)
-    levels = _joined_fields(event, (("SL", "sl"), ("TP1", "tp1"), ("TP2", "tp2")))
+    levels = _joined_fields(event, (("SL", "sl"), ("TP", "tp"), ("TP1", "tp1"), ("TP2", "tp2")))
     if levels:
         lines.append(levels)
     moment = _format_moment(event.get("timestamp"))
@@ -272,6 +305,8 @@ def _action_block(event: dict) -> str:
     numbers = _joined_fields(event, (("Price", "price"), ("Quantity", "quantity")))
     if numbers:
         lines.append(numbers)
+    if _is_bracket_event(event):
+        lines.append(escaped(BRACKET_NOTE))
     moment = _format_moment(event.get("timestamp"))
     if moment:
         lines.append(moment)
@@ -546,6 +581,38 @@ class TelegramLifecycleNotifier:
         event["timeframe"] = signal.timeframe
         event["signal_uxid"] = signal.signal_uxid
         if self._charts is not None:
+            self._charts.note(event)
+        self.enqueue(event)
+
+    def note_bracket_fill(
+        self,
+        *,
+        strategy: str,
+        symbol: str,
+        timeframe: str,
+        signal_uxid: str,
+        bracket_fill: Any,
+        filled_by: datetime,
+    ) -> None:
+        """Queue the message update for a fill the broker made on its own.
+
+        The broker can update the caption from a worker report, but only the
+        runner has the candles for the closing picture.
+        """
+        if self._worker is None and self._charts is None:
+            return
+        event = bracket_event(
+            signal_uxid=signal_uxid,
+            action=bracket_fill.action,
+            level=bracket_fill.level,
+            quantity=bracket_fill.quantity,
+            filled_by=filled_by,
+        )
+        event["strategy"] = strategy
+        event["symbol"] = symbol
+        event["timeframe"] = timeframe
+        event["signal_uxid"] = signal_uxid
+        if self._charts is not None and is_terminal_event(event):
             self._charts.note(event)
         self.enqueue(event)
 

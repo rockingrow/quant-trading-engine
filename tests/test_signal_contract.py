@@ -1,4 +1,4 @@
-"""The seven-method interface every strategy in ``__strategies__/`` presents.
+"""The one-method-per-action interface every strategy in ``__strategies__/`` presents.
 
 Two things are under test here and they are separable. One is the *dispatch*:
 given a strategy that implements ``long``/``short``/``tp1``/``tp2``/``sl``, does
@@ -83,20 +83,23 @@ class Recorder(SignalStrategy):
     def flat(self, df, context):
         return self._answer("flat")
 
+    def tp(self, df, context):
+        return self._answer("tp")
+
 
 # ── The contract's own shape ─────────────────────────────────────────────
 
 
 def test_the_required_and_optional_split_is_what_the_docs_promise():
     assert REQUIRED_SIGNAL_METHODS == ("long", "short", "tp1", "tp2", "sl")
-    assert OPTIONAL_SIGNAL_METHODS == ("r_sl", "flat")
+    assert OPTIONAL_SIGNAL_METHODS == ("r_sl", "flat", "tp")
     assert SIGNAL_METHODS == REQUIRED_SIGNAL_METHODS + OPTIONAL_SIGNAL_METHODS
 
 
 def test_every_signal_method_maps_to_a_broker_action():
     """The names are not decoration — each one *is* a ``SignalAction``.
 
-    If the broker ever grew an eighth action, a method for it would have to
+    When the broker grew an eighth action (``TP``), a method for it had to
     appear here rather than being smuggled through an existing hook.
     """
     assert set(SIGNAL_METHOD_ACTIONS) == set(SIGNAL_METHODS)
@@ -170,13 +173,34 @@ def test_the_error_names_the_method_the_decision_belongs_in(trending_frame):
 
 
 def test_a_signal_strategy_is_drivable_without_writing_on_candle_closed():
-    """The point of the base: implement the seven, get the driver hook free."""
+    """The point of the base: implement the methods, get the driver hook free."""
     assert implements_strategy_contract(Recorder)
     assert implements_signal_contract(Recorder)
 
 
 def test_describe_reports_which_actions_the_class_can_emit():
     assert Recorder().describe()["signals"] == list(SIGNAL_METHODS)
+
+
+def test_a_single_target_exit_is_asked_after_tp1_and_before_tp2(trending_frame):
+    """``tp`` closes a single-target trade; it sits among the targets."""
+    strategy = Recorder(fires=("tp",))
+    intents = as_intents(strategy.on_candle_closed(trending_frame, context(open_uxid="C1")))
+
+    exits = strategy.asked[: len(EXIT_SIGNAL_ORDER)]
+    assert exits.index("tp1") < exits.index("tp") < exits.index("tp2")
+    assert [intent.action for intent in intents] == [SignalAction.TP]
+
+
+def test_tp_emitting_tp2_is_refused(trending_frame):
+    """A single-target exit and the runner's close are different actions."""
+
+    class Confused(Recorder):
+        def tp(self, df, context):
+            return SignalIntent(action=SignalAction.TP2, price=2000.0)
+
+    with pytest.raises(ValueError, match="tp2"):
+        Confused().on_candle_closed(trending_frame, context(open_uxid="C1"))
 
 
 # ── Recognition: implemented, or inherited placeholder? ──────────────────

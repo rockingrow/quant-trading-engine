@@ -562,17 +562,50 @@ def test_a_restarted_runner_closes_what_it_was_holding_at_the_right_size():
 
 
 def test_a_close_for_a_cycle_we_no_longer_hold_does_not_disturb_the_current_one():
+    # Built while its cycle was open, committed after that cycle was gone.
     factory = _priced()
+    earlier = _open(factory)
     stale = factory.build(
-        SignalIntent(action=SignalAction.SL, price=2300.0, signal_uxid="AAAAAAAAAAAAAAAA"),
+        SignalIntent(action=SignalAction.SL, price=2300.0, signal_uxid=earlier.signal_uxid),
         symbol="XAUUSD",
         moment=NOW,
+        commit=False,
     )
-    assert stale.signal_uxid == "AAAAAAAAAAAAAAAA"
+    factory.forget_cycle("XAUUSD", earlier.signal_uxid)
 
     current = _open(factory)
     factory.commit(stale)
     assert factory.open_cycle("XAUUSD") == current.signal_uxid
+
+
+def test_a_close_naming_a_cycle_that_is_already_over_is_refused():
+    # Its bracket closed it (the fill simulator, the live bracket watch): there
+    # is nothing to size the close against, and nothing left at the broker.
+    factory = _priced()
+    closed = _open(factory)
+    factory.forget_cycle("XAUUSD", closed.signal_uxid)
+
+    with pytest.raises(ValueError, match="no longer open"):
+        factory.build(
+            SignalIntent(action=SignalAction.SL, price=2300.0, signal_uxid=closed.signal_uxid),
+            symbol="XAUUSD",
+            moment=NOW,
+        )
+
+
+def test_a_second_tp1_on_one_cycle_is_refused():
+    # A resting TP1 already filled and was booked before the strategy decided:
+    # its own TP1 on the same bar would close a second share.
+    factory = _priced()
+    entry = _open(factory, tp1=2340.0)
+    factory.open_position("XAUUSD").tp1_filled = True
+
+    with pytest.raises(ValueError, match="already filled"):
+        factory.build(
+            SignalIntent(action=SignalAction.TP1, price=2340.0, signal_uxid=entry.signal_uxid),
+            symbol="XAUUSD",
+            moment=NOW,
+        )
 
 
 def test_a_rejected_entry_does_not_leave_its_scale_behind_for_the_next_one():
@@ -592,3 +625,72 @@ def test_a_rejected_entry_does_not_leave_its_scale_behind_for_the_next_one():
     )
     factory.commit(signal)
     assert factory.open_position("XAUUSD").scale == pytest.approx(1.0)
+
+
+# ── Single-target entries: ``tp`` and the ``TP`` exit ────────────────────
+
+
+def test_a_single_target_entry_gets_no_synthesized_tp1_or_tp2():
+    """A ``tp`` entry is one target; the bracket policy must not add a second shape."""
+    factory = _factory()
+    entry_signal = factory.build(
+        SignalIntent(action=SignalAction.LONG, price=2000.0, quantity=1.0, sl=1990.0, tp=2030.0),
+        symbol="XAUUSD",
+        moment=NOW,
+    )
+    position_block = entry_signal.position
+    assert position_block.tp == 2030.0
+    assert (position_block.tp1, position_block.tp2) == (None, None)
+    # A partial share and a break-even move mean nothing to a one-target trade.
+    assert (position_block.tp1_percent, position_block.move_sl_to_be) == (None, None)
+    assert factory.open_position("XAUUSD", entry_signal.signal_uxid).tp == 2030.0
+
+
+def test_a_tp_close_takes_everything_left_and_ends_the_cycle():
+    factory = _factory()
+    entry_signal = factory.build(
+        SignalIntent(action=SignalAction.LONG, price=2000.0, quantity=1.0, sl=1990.0, tp=2030.0),
+        symbol="XAUUSD",
+        moment=NOW,
+    )
+    remaining = factory.open_position("XAUUSD", entry_signal.signal_uxid).remaining
+    close_signal = factory.build(
+        SignalIntent(action=SignalAction.TP, price=2030.0), symbol="XAUUSD", moment=NOW
+    )
+    assert close_signal.signal_uxid == entry_signal.signal_uxid
+    assert close_signal.position.quantity == pytest.approx(remaining)
+    assert close_signal.position.is_running is False
+    assert factory.open_cycle("XAUUSD") is None
+
+
+def test_an_entry_naming_tp_and_tp2_is_refused():
+    factory = _factory()
+    with pytest.raises(ValueError, match="together with tp1/tp2"):
+        factory.build(
+            SignalIntent(
+                action=SignalAction.LONG,
+                price=2000.0,
+                quantity=1.0,
+                sl=1990.0,
+                tp=2030.0,
+                tp2=2040.0,
+            ),
+            symbol="XAUUSD",
+            moment=NOW,
+        )
+    assert factory.open_cycle("XAUUSD") is None
+
+
+def test_a_legacy_tp2_only_entry_is_unchanged():
+    """``tp2`` with no ``tp1`` still means one target, closed as ``TP2``."""
+    factory = _factory()
+    entry_signal = factory.build(
+        SignalIntent(action=SignalAction.LONG, price=2000.0, quantity=1.0, sl=1990.0, tp2=2030.0),
+        symbol="XAUUSD",
+        moment=NOW,
+    )
+    assert (entry_signal.position.tp1, entry_signal.position.tp2, entry_signal.position.tp) == (
+        None,
+        2030.0,
+        None,
+    )

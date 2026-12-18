@@ -305,3 +305,21 @@ def test_findings_are_ordered_most_severe_first():
 @pytest.mark.parametrize("count", [0, 1, 5, 40])
 def test_diagnose_never_raises_whatever_the_run_looked_like(count):
     diagnose(_context([_position(pnl=1.0, index=i) for i in range(count)]))
+
+
+def test_a_single_target_that_is_never_reached_is_flagged():
+    positions = [_position(pnl=-10.0, index=i, reason=ExitReason.SL, mae=10.0) for i in range(40)]
+    for position in positions:
+        position.tp, position.tp1, position.tp2 = position.tp2, None, None
+    finding_codes = _codes(positions)
+    assert "TP_NEVER_REACHED" in finding_codes
+    assert "TP2_NEVER_REACHED" not in finding_codes
+
+
+def test_a_single_target_that_is_reached_is_not_flagged():
+    positions = _healthy_positions()
+    for position in positions:
+        position.tp, position.tp1, position.tp2 = position.tp2, None, None
+        if position.legs[0].reason is ExitReason.TP2:
+            position.legs[0].reason = ExitReason.TP
+    assert "TP_NEVER_REACHED" not in _codes(positions)

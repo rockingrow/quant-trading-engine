@@ -30,6 +30,8 @@ from qte_shared.models import SignalAction
 class ExitReason(str, Enum):
     TP1 = "TP1"
     TP2 = "TP2"
+    #: The one target of a single-target position (its entry carried ``tp``).
+    TP = "TP"
     SL = "SL"
     R_SL = "R_SL"
     FLAT = "FLAT"
@@ -94,6 +96,8 @@ class SimulatedPosition:
     sl: float | None = None
     tp1: float | None = None
     tp2: float | None = None
+    #: A single-target position's one take-profit; ``tp1``/``tp2`` are then ``None``.
+    tp: float | None = None
     tp1_percent: float | None = None
     move_sl_to_be: bool = False
     signal_uxid: str | None = None
@@ -241,6 +245,7 @@ class FillSimulator:
         move_sl_to_be: bool = False,
         signal_uxid: str | None = None,
         risk_percent: float | None = None,
+        tp: float | None = None,
     ) -> SimulatedPosition:
         direction = 1 if action is SignalAction.LONG else -1
         fill = self.costs.entry_fill(price, direction)
@@ -253,6 +258,7 @@ class FillSimulator:
             sl=sl,
             tp1=tp1,
             tp2=tp2,
+            tp=tp,
             tp1_percent=tp1_percent,
             move_sl_to_be=move_sl_to_be,
             signal_uxid=signal_uxid,
@@ -301,6 +307,18 @@ class FillSimulator:
                 position.remaining,
                 reason,
             )
+            return
+
+        if position.tp is not None:
+            # A single-target position: its one target closes everything.
+            if self._touched(position.tp, position.direction, high, low, is_stop=False):
+                self._close(
+                    position,
+                    bar_time,
+                    self._fill_level(position.tp, open_price, position.direction, is_stop=False),
+                    position.remaining,
+                    ExitReason.TP,
+                )
             return
 
         if (

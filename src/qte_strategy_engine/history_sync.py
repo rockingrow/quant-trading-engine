@@ -130,15 +130,30 @@ class HistorySync:
                         <= self._context.history_started_at
                     ):
                         strategy_slot.buffer.append(candle)
+                        # A restored cycle on a slot whose window arrived late:
+                        # the start-up walk had no bars to read for it then.
+                        await self._hooks.apply_bracket(strategy_slot, candle)
                     else:
                         await self.feed_if_current(strategy_slot, candle)
                 return
         historical = {candle.open_time: candle for candle in strategy_slot.buffer}
+        merged = sorted(
+            (
+                candle
+                for candle in stored
+                if candle.open_time <= newest_fed and candle.open_time not in historical
+            ),
+            key=lambda candle: candle.open_time,
+        )
         historical.update(
             (candle.open_time, candle) for candle in stored if candle.open_time <= newest_fed
         )
         strategy_slot.buffer.clear()
         strategy_slot.buffer.extend(historical[moment] for moment in sorted(historical))
+        # Bars the window never held — an empty cache refilled, a backfill — may
+        # still carry a fill. A bar older than a booked fill is not re-tested.
+        for candle in merged:
+            await self._hooks.apply_bracket(strategy_slot, candle)
         for candle in stored:
             if candle.open_time > newest_fed:
                 await self.feed_if_current(strategy_slot, candle)
@@ -151,6 +166,9 @@ class HistorySync:
             await self._hooks.check_ownership()
             strategy_slot.buffer.append(candle)
             await self.record_decided(strategy_slot, candle)
+            # Too old to decide on, never too old to have filled a resting
+            # order: the broker does not wait for the runner to come back.
+            await self._hooks.apply_bracket(strategy_slot, candle)
             log.warning(
                 "Skipped the decision on missed close of %s/%s at %s: older than "
                 "QTE_RUNNER__CATCH_UP_MAX_AGE; retained as history",

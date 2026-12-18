@@ -33,15 +33,42 @@ QTE emits the broker's `WebhookPayload` (`broker/schemas/webhook_schema.py`):
 }
 ```
 
-`action` ∈ `LONG`, `SHORT`, `TP1`, `TP2`, `R_SL`, `SL`, `FLAT`
+`action` ∈ `LONG`, `SHORT`, `TP1`, `TP2`, `TP`, `R_SL`, `SL`, `FLAT`
 (`qte_shared.models.SignalAction`).
+
+A single-target entry names its one target `tp` instead of `tp1`/`tp2`:
+
+```json
+"position": {
+  "action": "LONG", "price": 2334.5, "quantity": 0.01,
+  "sl": 2329.5, "tp": 2345.0, "tp1": null, "tp2": null,
+  "risk_percent": 3.0, "tp1_percent": null, "move_sl_to_be": null
+}
+```
 
 Field-level notes:
 
-- **A supplied `tp2` with `tp1 = null` is a single full-position target.**
-  The shared factory preserves that null instead of inventing an earlier TP1.
-  Replay closes the remaining position at TP2; the chart omits a null TP1.
-  Entries without either target still receive the default bracket.
+- **`tp` is a single full-position target, and `TP` is its close.** An entry
+  carries either `tp` or `tp1`/`tp2`, never both, and
+  `BrokerSignal.validate_shape()` refuses the mix here, where the payload is
+  built — nothing downstream does. The broker routes signals and never judges a
+  bracket, so it relays whatever a producer sends; the worker then rests `tp2`
+  when a payload carries it and `tp` otherwise, leaving the unused level alone.
+  All three levels are optional on every hop. A `tp` entry gets no
+  `tp1_percent`/`move_sl_to_be` default, because there is no partial. `TP` is
+  terminal — it closes whatever is left, exactly as `TP2` does at the worker —
+  and the worker rests `tp` as the order's take-profit. A strategy returns
+  `tp=` on its entry intent and closes with its optional `tp()` method; the
+  bracket watch and the replay book a fill of that target as `TP`.
+- **`TP` needs a broker and a worker that know it.** `algo-trading-worker`
+  and `algo-trading-broker` (with its migration adding `TP` to the
+  `signalactionenum` type) must be deployed before a strategy sends one: an
+  older broker rejects the `TP` action itself with a 422 (`tp` is simply a field it does not know, and it drops it).
+- **A supplied `tp2` with `tp1 = null` is the legacy spelling of one target**,
+  still accepted for strategy repositories that predate `tp`. The shared factory
+  preserves that null instead of inventing an earlier TP1; the cycle closes as
+  `TP2`, and the chart omits a null TP1. Entries without any target still
+  receive the default bracket.
 - **`timeframe` is TradingView's spelling** — the bare minute count (`"15"`,
   `"60"`), not QTE's `M15`. `qte_shared.timeframes.to_broker_timeframe` converts.
 - **`price`/`quantity` are optional in the schema** because a `FLAT` carries
@@ -183,7 +210,7 @@ predicts what live trading does. The one ceiling that exists is on the account
 as a whole, is off by default, and is described [below](#the-one-ceiling-and-why-it-is-on-the-account).
 
 Each is its own cycle: its own `signal_uxid`, minted on its entry, and its own
-bracket. Every `TP1`/`TP2`/`SL`/`R_SL`/`FLAT` carries the `signal_uxid` of the
+bracket. Every `TP1`/`TP2`/`TP`/`SL`/`R_SL`/`FLAT` carries the `signal_uxid` of the
 one cycle it closes — QTE refuses an unnamed close while more than one is open,
 and the weekend flat, the start-up orphan close and the optional stale-position
 flush each send one close per cycle. The
@@ -214,7 +241,7 @@ whatever strategy or symbol it belongs to, and refuses an entry past its own
 limit. QTE never hears about that refusal — the publish was acked, the webhook
 returned 200, and the order was declined two hops later with nothing coming
 back (see [What QTE does not do](#what-qte-does-not-do)). The cycle stays in
-QTE's book, and from then on its `TP1`/`TP2`/`SL`/`R_SL` go out on schedule
+QTE's book, and from then on its `TP1`/`TP2`/`TP`/`SL`/`R_SL` go out on schedule
 against a position the account does not hold.
 
 So this setting is QTE's **copy of a number it cannot read**. Set it to
@@ -240,7 +267,7 @@ single strategy, and the ceiling is a property of the account that the whole
 book shares. A configured ceiling therefore makes the traded book a subset of
 the replayed one, which is why the default is off.
 
-A cycle ends on `TP2`, `SL`, `R_SL` or `FLAT` — and also on a `TP1` that happens
+A cycle ends on `TP2`, `TP`, `SL`, `R_SL` or `FLAT` — and also on a `TP1` that happens
 to close the entry's whole quantity. A strategy taking "50%" of a position that
 was sized at one unit has finished the trade, and treating that as a partial
 would leave the runner holding a cycle the broker is done with, refusing every
@@ -344,17 +371,58 @@ publishes a JSON envelope on core NATS `CHARTS.<strategy>`
 base64 as `image_png`. The broker stores it on disk and attaches it to the
 cycle's broadcast message, which becomes a photo with the cycle's body as its
 caption (cut to 1024 characters); the exit picture replaces the entry one. The
-broker does not show `caption` — it is for QTE's own chats. Only a signal the
-broker accepted (delivery `sent`) is published — a shadow cycle has no broker
-message to carry it. Built in `src/qte_strategy_engine/chart_notify.py`; the
-broker side is its `broker/services/chart_service.py`. Both sides have to
-change together.
+broker does not show `caption` — it is for QTE's own chats. Charts for signals
+require delivery `sent` or `sent_pending`. For an inferred bracket close the
+runner checks the entry's delivery, consulting the audit for a missing or
+unsettled cache record.
+Shadow cycles stay local. The broker applies an exit picture once its own
+cycle is `CLOSED`, even if the picture arrives first.
+The runner builds the envelope in `src/qte_strategy_engine/chart_notify.py`.
+The broker reads it in `broker/services/chart_service.py`.
+
+Exit envelopes include `exit_at` (the pictured UTC time) and `exit_price`.
+`created_at` is only the render time. When the stored broadcast close differs
+or a worker closes before the exit picture arrives, the broker can request a
+replacement on core NATS `CHART_REDRAW`. The request contains `schema_version`
+`1`, `strategy`, `symbol`, `signal_uxid`, `action`, `exit_at` and `exit_price`.
+Only a live chart worker with broker publishing enabled handles it. It reads
+the matching delivered entry in its own namespace, renders from cached bars
+and replies with an exit envelope to the request inbox. It changes no position,
+strategy state, signal, outbox row or local Telegram message.
 
 ## What QTE does not do
 
 - It does not subscribe to `{strategy}`, `ADMIN`, `SYSTEM` or `TRADE`. Those are
   the broker↔worker conversation; QTE is upstream of all of it.
-- It does not receive execution feedback. A worker's fills go to the broker's
+- The strategy loop receives no execution feedback. A worker's fills go to the broker's
   `TRADE` subject and land in *its* database. Reconciling QTE's `signals` table
   against the broker's is a deliberate cross-check between two independent
   records, not a gap to be closed by wiring them together.
+- It does not send a trading signal when the resting bracket fills. The entry carries
+  `sl` and its targets, and the **worker** rests `sl` and **one** target on the
+  order — `tp`, or `tp2` on a two-target entry (the broker itself rests
+  nothing). The trading platform fills those on its own, and a strategy whose
+  bracket filled sends no close.
+- **`tp1` is never rested.** The worker takes the TP1 partial and moves the
+  stop to break-even only when it receives a `TP1` signal, and QTE sends none
+  for a `tp1` its bracket watch infers. On a two-target cycle the runner's book
+  therefore records a TP1 partial and a break-even stop that did not happen on
+  the account: the position stays whole with its original stop until `tp2`, the
+  stop or a strategy exit. This is a known gap (audit 2026-12-16, §2.1), left
+  open for now; a single-target entry (`tp`) has nothing to miss.
+- After a bracket fill QTE still has to know the
+  cycle is over — otherwise it stays open in the runner's book, Redis,
+  `open_positions` and Telegram for good — so the runner **infers** the fill
+  from its own closed bars with the fill simulator's rule (stop before target on
+  a bar that covers both; TP1 takes its share of the entry size and moves the
+  stop for the *next* bar; a short's stop and targets, bought at the ask, are
+  judged on the bar's ask — its bid plus the spread the bar records — or, on a
+  bar without one, its target has to be cleared by the bid with a spread margin)
+  and books it: the cycle leaves or shrinks, an
+  `engine_events` row `bracket_filled` is written, and the Telegram message
+  says the close was inferred. Nothing is staged in the outbox. Only an exit
+  picture can be published on `CHARTS.<strategy>`. The factory refuses a
+  strategy's own exit for what its bracket already took, such as a close naming
+  a cycle no longer open or a second `TP1`, in the replay and live alike.
+  Where the inference can be wrong, and what
+  it cannot see: [architecture notes](architecture.md#why-the-runner-infers-bracket-fills).

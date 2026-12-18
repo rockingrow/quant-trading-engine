@@ -132,9 +132,11 @@ the trading namespace while runners are active.
 
 Three things keep that rule from turning every unclean exit into an outage:
 
-- **A shutdown that is allowed to finish.** `strategy-runner` sets
-  `stop_grace_period: 60s`. Docker's default kills ten seconds after SIGTERM,
-  before the runner has drained NATS and released the claim. The targets that
+- **A shutdown that is allowed to finish.** `strategy-runner` and
+  `data-ingestion` both set `stop_grace_period: 60s`. Docker's default kills
+  ten seconds after SIGTERM, before either has drained NATS and released the
+  claim — the release is the last thing each does, after the tasks are
+  cancelled, the sink or the feeds are stopped and Telegram has been told. The targets that
   take a stack down honour that, and none of them derives the project name it
   acts on: the name differs between the base file and the production overlay,
   so a derived one addressed the wrong stack — `make stop` silently stopped
@@ -143,9 +145,12 @@ Three things keep that rule from turning every unclean exit into an outage:
   `PROJECT=`, else `COMPOSE_PROJECT_NAME` (which outranks the files' own
   `name:`, and is how `docs/simulator.md` has an operator run a second
   rehearsal stack), and only otherwise ask the daemon for the one running
-  `qte-` project. `make stop` and `make down` then stop the runner first, on
-  its full grace period and while Redis and NATS still answer, before
-  bringing the rest of the project down. `make restart` has to build, so it
+  `qte-` project. `make stop` and `make down` then stop every claim holder
+  first — the runner, then ingestion (`OWNER_CLAIM_SERVICES`) — each on its
+  full grace period and while Redis and NATS still answer, before bringing
+  the rest of the project down. By project name `down` cannot read
+  `stop_grace_period` out of the compose file, so a service left off that
+  list is killed at ten seconds whatever the file says. `make restart` has to build, so it
   needs the compose files and not just the name; it reads back the ones
   compose stamped on the project's containers, which both applies the right
   overlay and lets `up --force-recreate` read `stop_grace_period` out of
@@ -192,7 +197,14 @@ Three things keep that rule from turning every unclean exit into an outage:
   into the build, by which time the container that could explain it is gone. A
   claim whose runner answers is the normal state mid-deploy and passes, and an
   unreachable Redis or NATS reports nothing rather than blocking — the deploy is
-  what brings those back up. `SKIP_OWNER_CHECK=1` is for the incident where
+  what brings those back up. That last part is why the pre-flight brings
+  `redis-cache` and `nats` up itself and waits for them before it reads
+  anything: on the `make stop` → `make start-prod` redeploy the stack is down,
+  so every claim came back "not checked" and the guardrail passed a stale claim
+  straight into the crash loop it exists to prevent. The two hold no claim of
+  their own, they are what a claim is read and verified through, and the deploy
+  was going to start them anyway; the claim itself survives the teardown
+  because Redis keeps its volume. `SKIP_OWNER_CHECK=1` is for the incident where
   ingestion has to be redeployed while the runner's claim is still stale.
 
 A refused start logs `Runner ownership is already held` with the namespace and
@@ -399,7 +411,7 @@ The loader does not ask `issubclass(cls, StrategyBase)`. It asks whether a class
 *behaves* like a strategy — a concrete `on_candle_closed`, a `name`, a
 `history_window()` — and converts the intents it returns into this repo's
 pydantic models at the boundary (`coerce_intent`). The audit recognises the
-seven signal methods the same way, so a repo that restates the interface is
+eight signal methods the same way, so a repo that restates the interface is
 held to it without ever importing it.
 
 The nominal check would have forced every strategy repository to
@@ -415,8 +427,8 @@ The nominal check would have forced every strategy repository to
   module here would break a repository whose only real dependency on us is the
   shape of a dataclass.
 
-What is actually shared is small and stable: seven action names the broker
-validates, eighteen intent fields, and the four hooks a driver calls. Both sides
+What is actually shared is small and stable: eight action names the broker
+validates, twenty intent fields, and the four hooks a driver calls. Both sides
 state it independently and `tests/test_plugin_contract.py` pins ours —
 including a fixture plugin written without a single `qte_shared` import, driven
 end to end into a `BrokerSignal`.
@@ -520,7 +532,7 @@ The sweep only ever fires at moments that have no bar, which is precisely the
 set a backtest cannot represent, so it costs no parity.
 `QTE_RUNNER__WEEKEND_FLAT_SWEEP_INTERVAL=0` turns it off.
 
-## Why the strategy interface is seven methods, not one
+## Why the strategy interface is one method per action, not one
 
 A strategy could say everything it has to say through `on_candle_closed`, and
 for a while it did. The problem is not that the single hook cannot express a
@@ -531,16 +543,18 @@ the two questions an operator actually asks — "does this ever take a partial?"
 the body and hoping.
 
 So `SignalStrategy` names one method per broker action: `long`, `short`, `tp1`,
-`tp2` and `sl` required, `r_sl` and `flat` optional. The required five are the
-two that open a position and the three that close one; a strategy with no stated
-stop is not a strategy. The optional two are refinements — `r_sl` is a stop
-moved to break-even or trailed, `flat` a close that is neither a target nor a
-stop — and most strategies hand both to the broker-side bracket, which is a
-legitimate answer and worth stating rather than leaving as an absence.
+`tp2` and `sl` required, `r_sl`, `flat` and `tp` optional. The required five are
+the two that open a position and the three that close one; a strategy with no
+stated stop is not a strategy. The optional three are refinements — `r_sl` is a
+stop moved to break-even or trailed, `flat` a close that is neither a target nor
+a stop, `tp` the close of a single-target trade — and most strategies hand them
+to the resting bracket, which is a legitimate answer and worth stating rather
+than leaving as an absence. `tp` came last and is optional for that reason: a
+strategy repository written before it still passes the audit.
 
 `on_candle_closed` did not go away; it is still what the drivers call, and
-`SignalStrategy` implements it by asking the seven in a fixed order — exits
-while a position is open (`sl`, `r_sl`, `tp1`, `tp2`, `flat`), entries while
+`SignalStrategy` implements it by asking the eight in a fixed order — exits
+while a position is open (`sl`, `r_sl`, `tp1`, `tp`, `tp2`, `flat`), entries while
 flat (`long`, `short`, first answer wins). The stop is asked before any target
 because a bar that both stopped out and reached a target stopped out. A method
 returning someone else's action raises: a `tp1()` emitting a `SHORT` would
@@ -820,6 +834,71 @@ Listed in [Backtesting](backtesting.md#cost-profiles). The one worth repeating: 
 the stop and the target, the simulator takes the **stop**. Without tick data
 there is no ordering, and assuming the favourable one is precisely how a losing
 strategy backtests profitably.
+
+## Why the runner infers bracket fills
+
+An entry hands its stop and targets to the broker, which rests them and fills
+them without notifying the strategy loop (see
+[the broker contract](broker-contract.md#what-qte-does-not-do)). The replay's
+fill simulator closes the bracket and the replay forgets the cycle; the live
+runner, until it learnt to infer fills, forgot a cycle only when QTE itself sent
+a close. Every cycle a resting order closed stayed open in its book forever, and
+live and backtest disagreed about what was open from the first fill on.
+
+`qte_shared.strategies.brackets` is the simulator's rule restated over an
+`OpenPosition`, and a parity test walks both bar for bar.
+`qte_strategy_engine.bracket_watch` applies it to every closed bar that joins a
+slot's window, before the strategy decides on it — live, caught up, or kept as
+history only — and on start over the bars Redis still holds since each restored
+cycle's entry. It books the fill without sending a trading signal. For a
+terminal action the chart worker can still send the broker an exit picture
+on `CHARTS.<strategy>` for the existing Telegram message. A broker request on
+`CHART_REDRAW` changes only the picture used by the broker.
+
+What rests on the account is narrower than what the rule books. The worker rests
+the stop and **one** target — `tp` on a single-target entry, booked as a `TP`
+fill of the whole remaining size; `tp2` on a two-target one. `tp1` is never
+rested: the worker takes that partial, and moves the stop to break-even, only on
+a `TP1` signal, and the runner sends none for a fill it infers. On a two-target
+cycle the booked TP1 is therefore the runner's reading of the bar, not a fill
+the account made — a known gap, left open for now
+([the broker contract](broker-contract.md#what-qte-does-not-do)).
+
+What the bid bar can say, on the MT5 feed: a long's stop and targets fill at
+the bid, which the bar records, and a rising ask reaches a short's stop before
+the bid does. **A short's bracket is the exception.** Its stop and targets are
+buys filled at the ask, and a falling bid reaches a target first. Booking a bare
+touch would drop a short the broker still holds: no later strategy exit or
+weekend flat would be sent for it. So a short is judged on the **ask of the same
+bar**. Every MT5 bar records its smallest spread, in points; with the symbol's
+point (`[provider].points` in the MT5 plan) the candle carries it in price units,
+and `low + spread` is the lowest the ask traded: a target at or above it is the
+fill the broker made, one below it was never reached. `high + spread` at or
+above the stop is a stop the ask surely reached, which the bid alone would have
+booked late. What is left is the spread at that very tick being wider than the
+bar's minimum. This is the one place the live book departs from the replay's
+rule.
+
+A bar without a spread — stored before bars carried one, or a symbol with no
+point — falls back to the bid clearing a short's target by a margin: a price
+distance per symbol (`QTE_RUNNER__BRACKET_SHORT_MARGINS`, built in for the
+mounted symbols at two to three times what each account quotes), else
+`QTE_RUNNER__BRACKET_SHORT_MARGIN_BPS` of the price. It used to be the only rule,
+with a flat 3 bps: about 15 points on US30, twelve times its spread, and a TP2
+the broker filled on 2026-12-08 stayed open in the book. A margin errs one way
+by design — a target the broker fills inside it is not booked, and the cycle
+stays open until a later bar clears it, price reaches the stop, or the strategy
+exits — and a spread wider than it can still book a short early. A feed whose
+bars are not bid prices is off by their distance from the bid, on long targets
+too.
+
+What it cannot see: a level decided on a tick the bar does not show (inside a
+spread, through a gap); a late backfill that inserts a bar between bars already
+fed; and fills older than the oldest bar Redis holds at start, which are logged
+and left open. `bracket_checked_through` on the cycle makes a re-walk after a
+restart idempotent — a TP1 is never booked twice, and the stop it moved is never
+tested against the bars before it. `QTE_RUNNER__BRACKET_WATCH=off` turns the
+whole thing off.
 
 ## Why fill costs live in a profile file, not in the environment
 

@@ -58,8 +58,9 @@ missing bar — and the warning names both sides, so the fix is one config edit.
 from __future__ import annotations
 
 import json
+import math
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -67,8 +68,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from qte_shared.interfaces.market_data import HistoryNotServed, ProviderError, WarmupBatch
+from qte_shared.logging_setup import get_logger
 from qte_shared.models import Candle
 from qte_shared.timeframes import normalize_timeframe, timeframe_seconds
+
+log = get_logger(__name__)
 
 #: What a gateway accepts when its plan says nothing: the ingester's own
 #: default (``ContractSettings.VERSION``), written in full.
@@ -88,6 +92,14 @@ _WIRE_VERSION_SPEC = re.compile(r"\d+(?:\.\d+){0,2}")
 
 #: The ingester's ``EventTypeEnum.BAR_CLOSED``.
 BAR_CLOSED_EVENT = "bar.closed"
+
+#: How far, in points, a price may sit from a whole number of points and still
+#: be read as on the grid — float noise, never a real digit.
+_POINT_GRID_TOLERANCE = 1e-3
+
+#: Symbols already reported for prices off their configured point's grid — once
+#: per process: a corrected point takes a restart, which resets it.
+_reported_off_grid: set[str] = set()
 
 
 class IngesterPayloadError(ValueError):
@@ -205,12 +217,15 @@ def _warmup_count(document: dict[str, Any], field_name: str) -> int:
 
 
 def decode_bar_closed(
-    raw: bytes | str, schema_versions: Sequence[str] = DEFAULT_SCHEMA_VERSIONS
+    raw: bytes | str,
+    schema_versions: Sequence[str] = DEFAULT_SCHEMA_VERSIONS,
+    points: Mapping[str, float] | None = None,
 ) -> IngestedBar:
     """Read one ``bar.closed`` message; raise :class:`IngesterPayloadError` otherwise.
 
     *schema_versions* is the calling gateway's accept-list, normally straight
-    from its ``[provider]`` table.
+    from its ``[provider]`` table, and *points* each symbol's MT5 point from the
+    same table, which turns the bar's ``spread`` into a price distance.
     """
     try:
         document = json.loads(raw)
@@ -238,15 +253,20 @@ def decode_bar_closed(
         timeframe = normalize_timeframe(str(document.get("timeframe", "")))
     except ValueError as exc:
         raise IngesterPayloadError(str(exc)) from exc
-    candle = _candle_from_bar(symbol, timeframe, document.get("bar"))
+    candle = _candle_from_bar(symbol, timeframe, document.get("bar"), _point_for(symbol, points))
     return IngestedBar(event_id=str(document.get("event_id", "")), candle=candle, warmup=warmup)
 
 
-def _candle_from_bar(symbol: str, timeframe: str, bar: Any) -> Candle:
+def _point_for(symbol: str, points: Mapping[str, float] | None) -> float | None:
+    return (points or {}).get(symbol.strip().upper())
+
+
+def _candle_from_bar(symbol: str, timeframe: str, bar: Any, point: float | None = None) -> Candle:
     """One ``Bar`` object off the wire as a closed candle.
 
     The same shape arrives two ways — inside a ``bar.closed`` event and as an
-    element of a history reply — so it is read in one place.
+    element of a history reply — so it is read in one place. *point* is the
+    symbol's MT5 point; without it the bar's spread is not kept.
     """
     if not isinstance(bar, dict):
         raise IngesterPayloadError("missing bar")
@@ -270,9 +290,56 @@ def _candle_from_bar(symbol: str, timeframe: str, bar: Any) -> Candle:
             volume=bar.get("volume") or 0.0,
             tick_count=bar.get("tick_count") or 0,
             is_closed=True,
+            spread=_spread_in_price(symbol, bar, point),
         )
     except ValidationError as exc:
         raise IngesterPayloadError(f"unusable bar: {exc.errors()[0]['msg']}") from exc
+
+
+def _spread_in_price(symbol: str, bar: dict[str, Any], point: float | None) -> float | None:
+    """The bar's spread, counted in points on the wire, as a price distance.
+
+    ``None`` when the symbol has no configured point, the bar carries no spread
+    or a spread of 0 (the ingester's default for a rate record without one —
+    read as known it would judge a short on the bare bid), or the bar's prices
+    are not whole multiples of the point. That last case means the point is
+    wrong — too coarse, and the spread would come out too wide by the same
+    factor — so it is reported once per symbol and the spread dropped rather
+    than trusted. A point too *fine* cannot be told from the
+    prices; it is the operator's ``symbol_info.point`` to copy.
+    """
+    raw_spread = bar.get("spread")
+    if point is None or isinstance(raw_spread, bool) or not isinstance(raw_spread, int | float):
+        return None
+    if not math.isfinite(raw_spread) or raw_spread <= 0:
+        return None
+    prices = [bar.get(column) for column in ("open", "high", "low", "close")]
+    off_grid = [
+        price
+        for price in prices
+        if isinstance(price, int | float)
+        and abs(price / point - round(price / point)) > _POINT_GRID_TOLERANCE
+    ]
+    if off_grid:
+        symbol_name = symbol.strip().upper()
+        if symbol_name not in _reported_off_grid:
+            _reported_off_grid.add(symbol_name)
+            log.warning(
+                "%s price %s is not a multiple of its configured MT5 point %s: the point is "
+                "wrong, so its bars carry no spread and its shorts fall back to the runner's "
+                "margin. Set [provider].points.%s to the symbol's symbol_info.point",
+                symbol_name,
+                off_grid[0],
+                point,
+                symbol_name,
+            )
+        return None
+    spread = raw_spread * point
+    if not math.isfinite(spread):
+        return None
+    # Rounded to the point's own digits, so 13 x 0.1 reads 1.3 and not 1.3000000000000003.
+    digits = max(0, -math.floor(math.log10(point))) + 2
+    return round(spread, digits)
 
 
 # -- History, on request ----------------------------------------------------
@@ -318,6 +385,7 @@ def decode_history_reply(
     symbol: str,
     timeframe: str,
     schema_versions: Sequence[str] = DEFAULT_SCHEMA_VERSIONS,
+    points: Mapping[str, float] | None = None,
 ) -> HistoryAnswer:
     """Read the reply to a history request for *symbol* and *timeframe*.
 
@@ -369,7 +437,10 @@ def decode_history_reply(
     # assumed order would write a window the runner reads back to front.
     by_open_time = {
         candle.open_time: candle
-        for candle in (_candle_from_bar(symbol, wanted_timeframe, bar) for bar in bars)
+        for candle in (
+            _candle_from_bar(symbol, wanted_timeframe, bar, _point_for(symbol, points))
+            for bar in bars
+        )
     }
     source = document.get("source") if isinstance(document.get("source"), dict) else {}
     return HistoryAnswer(

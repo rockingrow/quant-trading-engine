@@ -32,7 +32,7 @@ reuses the id of a cycle already open, which would merge two trades into one
 record. Every close must name the cycle it closes (an unnamed close is only
 unambiguous while a single cycle is open). The factory is
 also what decides when a cycle is over:
-``TP2``/``SL``/``R_SL``/``FLAT`` end it outright, and so does a ``TP1`` that
+``TP2``/``TP``/``SL``/``R_SL``/``FLAT`` end it outright, and so does a ``TP1`` that
 takes the entry's whole quantity. That state is an
 :class:`~qte_shared.models.OpenPosition`, which the live runner persists to
 Redis and Postgres so a restart resumes the cycle instead of orphaning it.
@@ -103,6 +103,15 @@ class BracketPolicy:
                 self.sl_pct,
                 intent.sl,
             )
+
+        if intent.tp is not None:
+            # A single-target entry: its one target is ``tp``. Synthesizing
+            # ``tp1``/``tp2`` beside it would make the payload name two shapes
+            # at once, and a partial share or a break-even move means nothing
+            # to a trade that closes whole at its only target.
+            if intent.risk_percent is None and self.risk_percent is not None:
+                intent.risk_percent = self.risk_percent
+            return intent
 
         risk = abs(intent.price - intent.sl)
         # A supplied TP2 with no TP1 is an intentional single-target bracket.
@@ -263,6 +272,7 @@ class SignalFactory:
                 sl=block.sl,
                 tp1=block.tp1,
                 tp2=block.tp2,
+                tp=block.tp,
                 risk_percent=block.risk_percent,
                 tp1_percent=block.tp1_percent,
                 move_sl_to_be=block.move_sl_to_be,
@@ -429,9 +439,26 @@ class SignalFactory:
                 f"{intent.action.value} for {symbol} has no cycle to close — "
                 "the strategy emitted an exit with no matching entry"
             )
-        if position is not None:
-            self._size_close(intent, position)
-            self._carry_entry_context(intent, position)
+        if position is None:
+            # Named, but not held: the cycle is already over — closed by an exit
+            # QTE sent, or by its own resting bracket (the replay's fill
+            # simulator, the live runner's bracket watch). Without a position
+            # there is nothing to size the close against, and the broker
+            # already closed what it names.
+            raise ValueError(
+                f"{intent.action.value} for {symbol} names cycle {uxid}, which is no longer "
+                "open — its bracket or an earlier exit already closed it"
+            )
+        if intent.action is SignalAction.TP1 and position.tp1_filled:
+            # One partial per cycle. A resting TP1 already filled — booked by the
+            # fill simulator or the bracket watch before the strategy decided on
+            # the bar — and a second would close another share of a position
+            # the broker has already reduced.
+            raise ValueError(
+                f"TP1 for {symbol} cycle {uxid} is already filled — refusing a second partial"
+            )
+        self._size_close(intent, position)
+        self._carry_entry_context(intent, position)
         if intent.risk_percent is None:
             intent.risk_percent = self.sizer.risk_percent
         return uxid

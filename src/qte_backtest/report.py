@@ -82,12 +82,13 @@ READING_GUIDE = {
         "bar. Read a good result as an upper bound on a bad fill model, not a promise."
     ),
     "exit_reasons": (
-        "TP1/TP2 targets, SL stop, R_SL stop after it moved to breakeven, FLAT a "
+        "TP1/TP2 targets, TP the one target of a single-target trade (its entry "
+        "carried tp instead of tp1/tp2), SL stop, R_SL stop after it moved to breakeven, FLAT a "
         "discretionary close, END_OF_DATA the replay running out of bars with the "
         "position still open — the last one is usually a bug, not a trade. "
         "exit_note is the strategy's own explanation for the final leg, taken "
         "verbatim from SignalIntent.reason wherever it set one; null on a bracket "
-        "fill (TP1/TP2/SL hit on a level, never routed through the strategy) or "
+        "fill (TP1/TP2/TP/SL hit on a level, never routed through the strategy) or "
         "when the strategy left reason blank."
     ),
     "position_sizing": (
@@ -444,6 +445,7 @@ def _trade_to_dict(index: int, position: SimulatedPosition) -> dict[str, Any]:
         "final_sl": position.sl,
         "tp1": position.tp1,
         "tp2": position.tp2,
+        "tp": position.tp,
         "initial_risk": position.initial_risk,
         "risk_percent": position.risk_percent,
         "exit_reason": position.exit_reason,

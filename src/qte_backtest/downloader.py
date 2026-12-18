@@ -36,6 +36,7 @@ from qte_shared.history_cache import (
     fetch_history,
 )
 from qte_shared.interfaces.market_data import (
+    SPREAD_COLUMN,
     Capability,
     HistoryRequest,
     MarketDataProvider,
@@ -120,6 +121,9 @@ class HistoryDownloader:
                 "spelling and your plan's history depth"
             )
         _warn_if_short(frame, history, self.provider.name)
+        # The parquet history is OHLCV; a spread column the live backfill keeps
+        # (the MT5 ingester's) is not merged into files written without one.
+        frame = frame.drop(columns=[SPREAD_COLUMN], errors="ignore")
 
         write = self._cache.replace if replace else self._cache.store
         path = write(frame, history.symbol, history.timeframe)

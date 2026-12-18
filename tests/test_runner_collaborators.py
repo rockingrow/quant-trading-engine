@@ -63,6 +63,9 @@ class StubHooks:
     async def feed_candle_serialized(self, slot, candle) -> None:
         raise AssertionError("the pipeline never re-enters the decision path")
 
+    async def apply_bracket(self, slot, candle) -> None:
+        raise AssertionError("the pipeline never re-enters the decision path")
+
 
 def standalone_pipeline() -> tuple[DeliveryPipeline, RunnerContext, StubHooks]:
     context = RunnerContext(

@@ -42,10 +42,19 @@ LONG: str = _glyph("green_square")
 SHORT: str = _glyph("red_square")
 TP1: str = _glyph("bullseye")
 TP2: str = _glyph("rocket")
+#: A single-target trade's one target: the same full exit as TP2, the same glyph.
+TP: str = _glyph("rocket")
 R_SL: str = _glyph("shield")
 SL: str = _glyph("hollow_red_circle")
 FLAT: str = _glyph("white_flag")
 DEFAULT_SIGNAL: str = _glyph("satellite_antenna")
+
+# Text symbols in Matplotlib's bundled DejaVu Sans. The headless renderer
+# cannot rely on a system emoji font and colours each mark with its label.
+CHART_TARGET: str = "◉"
+CHART_STOP: str = "⊗"
+CHART_REVISED_STOP: str = "◈"
+CHART_FLAT: str = "⚑"
 
 # ── Cycle status ──────────────────────────────────────────────────────────
 # The lifecycle message's header, which changes in place as the cycle runs.

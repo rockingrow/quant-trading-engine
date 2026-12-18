@@ -107,6 +107,11 @@ class Candle(BaseModel):
     tick_count: int = 0
     is_closed: bool = True
     origin: MarketDataOrigin | None = None
+    #: The smallest ask-minus-bid distance the bar saw, in **price units**, when
+    #: the feed reports one (MT5 bars do, in points, converted on decode); else
+    #: ``None``. The OHLC are bid prices, so ``low + spread`` is the lowest the
+    #: ask can have been — what decides a short's resting stop and targets.
+    spread: float | None = Field(default=None, ge=0)
 
 
 class CandleClosedEvent(BaseModel):
@@ -136,6 +141,9 @@ class SignalAction(str, Enum):
     SHORT = "SHORT"
     TP1 = "TP1"
     TP2 = "TP2"
+    #: The one target of a single-target trade: a full close, as ``TP2`` is. Its
+    #: entry carries ``tp`` instead of ``tp1``/``tp2``.
+    TP = "TP"
     R_SL = "R_SL"
     SL = "SL"
     FLAT = "FLAT"
@@ -179,6 +187,9 @@ class PositionBlock(BaseModel):
     sl: float | None = None
     tp1: float | None = None
     tp2: float | None = None
+    #: A single-target entry's one take-profit, sent instead of ``tp1``/``tp2``.
+    #: The broker rests it as it rests ``tp2``; the trade's exit is ``TP``.
+    tp: float | None = None
     risk_percent: float | None = None
     tp1_percent: float | None = None
     move_sl_to_be: bool | None = None
@@ -231,8 +242,7 @@ class BrokerSignal(BaseModel):
         normalised = text.upper()
         if not is_valid_uxid(normalised):
             raise ValueError(
-                f"signal_uxid must be exactly {UXID_LENGTH} hex characters, "
-                f"got {value!r}"
+                f"signal_uxid must be exactly {UXID_LENGTH} hex characters, got {value!r}"
             )
         return normalised
 
@@ -267,6 +277,14 @@ class BrokerSignal(BaseModel):
         to a long — and expensive to discover at the fill.
         """
         position = self.position
+        if position.tp is not None and (position.tp1 is not None or position.tp2 is not None):
+            # One target or two, never both: a worker rests a single take-profit,
+            # and the broker refuses the mix with a 422.
+            raise ValueError(
+                f"{position.action.value} {self.symbol} carries tp {position.tp} together "
+                f"with tp1/tp2 ({position.tp1}/{position.tp2}) — a single target is tp "
+                "alone, a split one is tp1/tp2"
+            )
         price = position.price
         if price is None:
             return
@@ -285,7 +303,7 @@ class BrokerSignal(BaseModel):
                 f"{side} {self.symbol} entered at {price} has its stop at {position.sl}, "
                 f"which is not {loss_side} the entry — it would be stopped out on the fill"
             )
-        for name, level in (("tp1", position.tp1), ("tp2", position.tp2)):
+        for name, level in (("tp1", position.tp1), ("tp2", position.tp2), ("tp", position.tp)):
             if level is not None and (level - price) * direction < 0:
                 raise ValueError(
                     f"{side} {self.symbol} entered at {price} has {name} at {level}, "
@@ -306,7 +324,7 @@ class BrokerSignal(BaseModel):
 #: size rather than about the action. :meth:`OpenPosition.apply_close` answers
 #: it in the one place that knows the remaining size.
 TERMINAL_ACTIONS: frozenset[SignalAction] = frozenset(
-    {SignalAction.TP2, SignalAction.SL, SignalAction.R_SL, SignalAction.FLAT}
+    {SignalAction.TP2, SignalAction.TP, SignalAction.SL, SignalAction.R_SL, SignalAction.FLAT}
 )
 
 #: Below this, a remaining size is rounding dust rather than a live position.
@@ -322,7 +340,7 @@ class OpenPosition(BaseModel):
     the signals themselves. This is what the runner has to *remember*, and the
     reason it is a model rather than a bare ``uxid`` string is the exit rule.
 
-    A cycle ends on ``TP2``/``SL``/``R_SL``/``FLAT``, and also on a ``TP1``
+    A cycle ends on ``TP2``/``TP``/``SL``/``R_SL``/``FLAT``, and also on a ``TP1``
     that happens to close the entry's whole quantity — a strategy taking "50%"
     of a position it sized at one lot has closed the trade, and treating it as
     a partial would leave the runner holding a cycle the broker has finished
@@ -360,6 +378,8 @@ class OpenPosition(BaseModel):
     sl: float | None = None
     tp1: float | None = None
     tp2: float | None = None
+    #: A single-target cycle's one take-profit; ``tp1``/``tp2`` are then ``None``.
+    tp: float | None = None
     risk_percent: float | None = None
     tp1_percent: float | None = None
     move_sl_to_be: bool | None = None
@@ -370,6 +390,12 @@ class OpenPosition(BaseModel):
     #: QTE's entry size ÷ the strategy's proposed entry size.
     scale: float = 1.0
     tp1_filled: bool = False
+    #: Open time of the last bar whose bracket fill was booked against this
+    #: cycle — see :mod:`qte_shared.strategies.brackets`. A re-walk after a
+    #: restart starts after it, so a ``TP1`` is never booked twice and the stop
+    #: it moved is never tested against bars from before the move. ``None``
+    #: until the first inferred fill.
+    bracket_checked_through: datetime | None = None
     #: Stable outbox ids already reflected in ``remaining``.  Persisting them
     #: makes replay after an acknowledgement/storage crash idempotent.
     applied_delivery_ids: list[str] = Field(default_factory=list)

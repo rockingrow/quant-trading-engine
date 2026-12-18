@@ -53,6 +53,8 @@ class SignalAudit(Base):
     sl: Mapped[float | None] = mapped_column(Float)
     tp1: Mapped[float | None] = mapped_column(Float)
     tp2: Mapped[float | None] = mapped_column(Float)
+    #: A single-target entry's one take-profit; ``tp1``/``tp2`` are then null.
+    tp: Mapped[float | None] = mapped_column(Float)
 
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     indicators: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
@@ -112,6 +114,8 @@ class OpenPositionRow(Base):
     sl: Mapped[float | None] = mapped_column(Float)
     tp1: Mapped[float | None] = mapped_column(Float)
     tp2: Mapped[float | None] = mapped_column(Float)
+    #: A single-target cycle's one take-profit; ``tp1``/``tp2`` are then null.
+    tp: Mapped[float | None] = mapped_column(Float)
 
     state: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
 

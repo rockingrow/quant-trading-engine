@@ -24,9 +24,14 @@ NAMESPACE = "dev-shadow-mt5"
 TARGET = "every mounted strategy"
 
 
+def text_of(listing) -> str:
+    """Everything a reply says, across all of its pages."""
+    return "\n".join(listing.page_texts)
+
+
 def _report(*arguments) -> str:
-    """The whole report, however many messages it is sent as."""
-    return "\n".join(presenters.demo_result(*arguments))
+    """The whole report, across all of its pages."""
+    return "\n".join(presenters.demo_result(*arguments).page_texts)
 
 
 def _signal(strategy: str = "MT5_GOLD_M15_V2", symbol: str = "XAUUSD") -> BrokerSignal:
@@ -74,7 +79,7 @@ def test_a_name_that_is_not_in_the_mount_is_refused():
 
 
 def test_the_usage_line_offers_the_mounted_names_and_all():
-    body = presenters.usage("demo", MOUNTED)
+    body = text_of(presenters.usage("demo", MOUNTED))
     assert "/demo all" in body
     assert "/demo MT5_GOLD_M15_V2" in body
 
