@@ -426,6 +426,33 @@ async def test_an_undelivered_forecast_is_sent_on_the_next_close(state):
     assert len(notifier.groups) == 2
 
 
+async def test_two_closes_at_once_leave_the_newer_one_marked(state):
+    """A backlog closes two bars together, and the first message is the slow one."""
+
+    class SlowFirstNotifier(FakeNotifier):
+        async def send(self, results):
+            if not self.groups:
+                self.groups.append(list(results))
+                await asyncio.sleep(0.05)
+                return True
+            return await super().send(results)
+
+    private_model = model_class(schedule={"trigger": "candle_close"})
+    newest = await store(state, MONDAY + HOUR)
+    service = ClockedService(
+        state, private_model, notifier=SlowFirstNotifier(), now=MONDAY + HOUR, group_seconds=0.01
+    )
+    for closed in (bar(MONDAY), newest):
+        await service.on_candle(closed)
+    await service.settled()
+    assert [group[0].as_of for group in service.notifier.groups] == [MONDAY, MONDAY + HOUR]
+
+    restarted = ClockedService(state, private_model, now=MONDAY + HOUR)
+    await restarted.catch_up()
+    await restarted.settled()
+    assert restarted.notifier.groups == []
+
+
 async def test_a_forecast_that_cannot_be_stored_is_still_sent(state, monkeypatch):
     async def unreachable(*_):
         raise TimeoutError("redis")

@@ -2,6 +2,10 @@
 
 Eight symbols close the same H4 bar within a second of each other. Their results
 are held for a short window and handed over together.
+
+Groups are delivered one at a time, in the order they began. Two closes of one
+series can arrive together after an outage, and whoever receives them records the
+last one it was given as the newest.
 """
 
 from __future__ import annotations
@@ -39,6 +43,8 @@ class ForecastDigest:
         self._groups: dict[DigestKey, list[ForecastResult]] = {}
         self._deliveries: set[asyncio.Task[None]] = set()
         self._closing = asyncio.Event()
+        #: Held for one delivery. ``asyncio.Lock`` is first come, first served.
+        self._turn = asyncio.Lock()
 
     def add(self, key: DigestKey, result: ForecastResult) -> None:
         """Queue *result*; the first of a group starts its clock."""
@@ -60,10 +66,11 @@ class ForecastDigest:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._closing.wait(), self._group_seconds)
         results = sorted(self._groups.pop(key), key=lambda result: result.symbol)
-        try:
-            await self._deliver(key, results)
-        except Exception:
-            log.exception("Could not deliver the %s forecast", key.model_name)
+        async with self._turn:
+            try:
+                await self._deliver(key, results)
+            except Exception:
+                log.exception("Could not deliver the %s forecast", key.model_name)
 
 
 __all__ = ["DigestKey", "ForecastDigest"]
