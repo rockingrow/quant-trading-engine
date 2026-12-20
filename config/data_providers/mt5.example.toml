@@ -97,8 +97,9 @@ deliver_policy = "all"
 #
 # Closed bars asked for per series. Keep it at or above the longest `warmup` a
 # mapped strategy declares, or the runner sits at x/<warmup> until live closes
-# fill the rest. The ingester answers with at most its NATS_HISTORY_MAX_BARS
-# (5000) and with fewer when the broker's archive is shorter.
+# fill the rest. A forecast model wants its own `history_bars` the same way. The
+# ingester answers with at most its NATS_HISTORY_MAX_BARS (5000) and with fewer
+# when the broker's archive is shorter.
 history_bars = 500
 # The ingester's NATS_RPC_SUBJECT_PREFIX. Blank = "<subject_prefix>_RPC", which
 # is what the ingester derives when its own is blank. It may not sit under
@@ -150,6 +151,8 @@ points = { XAUUSD = 0.001, USOIL = 0.001 }
 market = "fx"
 # Must be timeframes the ingester publishes (MT5_TIMEFRAMES). A timeframe the
 # ingester does not send never closes, and the runner waits on it forever.
+# A forecast model needs its timeframes here too, e.g. ["M15", "H1", "H4"]: add
+# them to the ingester first. Strategies do not listen to the extra ones.
 timeframes = ["M15"]
 
 [symbols.USOIL]

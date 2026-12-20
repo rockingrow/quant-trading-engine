@@ -27,6 +27,7 @@ make forecast-mount FORECAST=my-forecasts   # install its deps, then audit it
 make tiingo                          # config/data_providers/tiingo.toml — symbols, timeframes, vendor knobs
 make strategy-mapping                # config/strategies_mapping.toml, git-ignored — edit it
 make audit-strict                    # fails on anything the runner would skip
+make forecast-check                  # forecast models only: fails when a timeframe is not fed
 
 # 5. `make start-prod` freezes plugin requirements into deploy/ first,
 #    and a one-shot db-migrate container creates the schema before the services
