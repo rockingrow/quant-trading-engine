@@ -24,8 +24,8 @@ class ForecastSettings(BaseSettings):
     chat_ids: str = ""
     #: Seconds one model may take on one symbol before it is reported as failed.
     model_timeout: float = Field(default=20.0, gt=0)
-    #: How long the first result of a close waits for the other symbols', so
-    #: that one close is one message.
+    #: How long the first result of a weekly run waits for its other symbols and
+    #: timeframes, so that one run is one message.
     group_seconds: float = Field(default=10.0, ge=0)
 
 

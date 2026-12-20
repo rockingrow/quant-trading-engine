@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 
 from qte_shared import emoji_constants
+from qte_shared.chart_watermark import draw_watermark
 from qte_shared.models import Candle
 from qte_shared.timeframes import CLOCK_TOLERANCE, normalize_timeframe, timeframe_seconds
 
@@ -53,16 +54,8 @@ LOOKBACK: dict[str, timedelta] = {
 }
 DEFAULT_LOOKBACK_BARS = 200
 
-WATERMARK_TEXT = "@Rockingrow"
 #: Points for the "SYMBOL · TF · SIDE" title.
 TITLE_FONT_SIZE = 13
-#: The watermark: centred, a little smaller than the title, black at 30%
-#: opacity and drawn beneath the candles, so it never hides a bar.
-WATERMARK_FONT_SIZE = TITLE_FONT_SIZE - 2
-WATERMARK_COLOR = "#000000"
-WATERMARK_ALPHA = 0.3
-#: Below every artist mplfinance draws (candles and wicks sit at 1 and up).
-WATERMARK_ZORDER = 0
 
 ENTRY_COLOR = "#1e63d6"
 STOP_COLOR = "#d32f2f"
@@ -461,18 +454,7 @@ def render_position_chart(
                 note = f"Closed {moment:%Y-%m-%d %H:%M %Z}"
             price_axis.set_title(note, loc="right", fontsize=9, color="#546e7a")
 
-            price_axis.text(
-                0.5,
-                0.5,
-                WATERMARK_TEXT,
-                transform=price_axis.transAxes,
-                ha="center",
-                va="center",
-                fontsize=WATERMARK_FONT_SIZE,
-                color=WATERMARK_COLOR,
-                alpha=WATERMARK_ALPHA,
-                zorder=WATERMARK_ZORDER,
-            )
+            draw_watermark(price_axis)
 
             buffer = io.BytesIO()
             figure.savefig(

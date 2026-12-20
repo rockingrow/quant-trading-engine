@@ -29,9 +29,16 @@ from __future__ import annotations
 from typing import Any
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
 
 from qte_bot import presenters
 from qte_bot.access import IsOperator
@@ -39,10 +46,15 @@ from qte_bot.commands import HELP
 from qte_bot.engine_client import EngineClient
 from qte_bot.pagination import CALLBACK_PREFIX, PageStore, page_keyboard
 from qte_shared import emoji_constants as em
-from qte_shared.forecasts import ForecastResult
+from qte_shared.forecasts import SymbolForecast
 from qte_shared.logging_setup import get_logger
 
 log = get_logger(__name__)
+
+#: Most pictures Telegram takes in one album.
+ALBUM_LIMIT = 10
+#: What ``/forecast`` takes in place of a model, and the service with it.
+EVERY_MODEL = "all"
 
 router = Router(name="qte-bot")
 router.message.filter(IsOperator())
@@ -233,7 +245,10 @@ async def fire_demo(
 def _forecast_request(
     argument: str,
 ) -> tuple[str, str, str | None, dict[str, str]]:
-    """``MODEL SYMBOL [TIMEFRAME] [name=value …]``, in any order around the pairs."""
+    """``MODEL SYMBOL [TIMEFRAME] [name=value …]``, in any order around the pairs.
+
+    Either of the first two may be ``all``.
+    """
     words: list[str] = []
     params: dict[str, str] = {}
     for word in argument.split():
@@ -274,36 +289,40 @@ async def run_forecast(
         await show_models(models)
         return
     requested = argument.split()[0]
-    described = next(
-        (entry for entry in models if str(entry.get("name")).lower() == requested.lower()), None
-    )
-    if described is None:
+    chosen = [
+        entry
+        for entry in models
+        if requested.lower() in (EVERY_MODEL, str(entry.get("name")).lower())
+    ]
+    if not chosen:
         await show_models(
             models, f"<code>{presenters.problem(requested)}</code> is not a running model."
         )
         return
     if argument == requested:
-        await show_models([described])
+        await show_models(chosen)
         return
     try:
         _, wanted_symbol, timeframe, params = _forecast_request(argument)
     except ValueError as refusal:
-        await show_models([described], presenters.problem(refusal))
+        await show_models(chosen, presenters.problem(refusal))
         return
 
-    model_name = str(described["name"])
+    is_every_model = requested.lower() == EVERY_MODEL
+    model_name = EVERY_MODEL if is_every_model else str(chosen[0]["name"])
+    title = "Every model" if is_every_model else model_name
     symbols = (
-        [str(symbol) for symbol in described.get("symbols") or []]
+        list(dict.fromkeys(str(symbol) for entry in chosen for symbol in entry["symbols"]))
         if wanted_symbol.lower() == "all"
         else [wanted_symbol.upper()]
     )
-    announced = await message.answer(f"Running <code>{presenters.escaped(model_name)}</code>…")
-    results: list[ForecastResult] = []
+    announced = await message.answer(f"Running <code>{presenters.escaped(title)}</code>…")
+    answered: list[SymbolForecast] = []
     problems: list[str] = []
     for symbol in symbols:
         answer = await engine.run_forecast(model_name, symbol, timeframe, params)
-        if isinstance(answer, ForecastResult):
-            results.append(answer)
+        if isinstance(answer, SymbolForecast):
+            answered.append(answer)
             continue
         reason = "no answer in time" if answer is None else answer
         problems.append(
@@ -313,8 +332,36 @@ async def run_forecast(
             # A silent service stays silent: asking for each remaining symbol
             # would only add one timeout after another.
             break
-    report = presenters.forecast_results(model_name, results, problems, engine.namespace)
+    report = presenters.forecast_results(
+        title,
+        [result for forecast in answered for result in forecast.results],
+        problems,
+        engine.namespace,
+    )
     await _safe_edit(announced, **page_store.publish(report))
+    await _send_pictures(message, answered)
+
+
+async def _send_pictures(message: Message, forecasts: list[SymbolForecast]) -> None:
+    """The picture of each symbol after the text, in as few messages as Telegram allows."""
+    pictures = [
+        InputMediaPhoto(
+            media=BufferedInputFile(forecast.image_png, "chart.png"),
+            caption=presenters.escaped(forecast.symbol),
+        )
+        for forecast in forecasts
+        if forecast.image_png is not None
+    ]
+    try:
+        for begins in range(0, len(pictures), ALBUM_LIMIT):
+            album = pictures[begins : begins + ALBUM_LIMIT]
+            if len(album) > 1:
+                await message.answer_media_group(album)
+            else:
+                await message.answer_photo(album[0].media, caption=album[0].caption)
+    except TelegramAPIError as refusal:
+        # The text is already in the chat, and it says everything the charts do.
+        log.warning("Could not send the forecast charts: %s", refusal)
 
 
 # ── Scope parsing ─────────────────────────────────────────────────────────

@@ -16,6 +16,8 @@ from qte_shared.notifications.telegram_errors import TelegramErrorNotifier
 from qte_shared.notifications.telegram_sink import (
     ChatTarget,
     EditOutcome,
+    SendReceipt,
+    SendVerdict,
     TelegramSink,
     boxed,
     clipped,
@@ -26,6 +28,8 @@ from qte_shared.notifications.telegram_sink import (
 __all__ = [
     "ChatTarget",
     "EditOutcome",
+    "SendReceipt",
+    "SendVerdict",
     "ServiceStatusNotifier",
     "TelegramErrorNotifier",
     "TelegramSink",

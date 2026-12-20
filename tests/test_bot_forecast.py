@@ -54,6 +54,10 @@ class GapModel:
         return {
             "lines": [{"label": "Gap <1>", "price_low": 4010.2, "price_high": 4015.7}],
             "note": f"gap {self.params['min_gap_atr']} side {self.params['side']}",
+            "chart": {
+                "title": "Gap",
+                "zones": [{"since": candles.index[-2], "price_low": 102, "price_high": 103}],
+            },
         }
 
 
@@ -87,6 +91,7 @@ class FakeMessage:
     def __init__(self, text: str = "") -> None:
         self.text = text
         self.answers: list[FakeMessage] = []
+        self.pictures: list[list[str]] = []
 
     async def answer(self, text, reply_markup=None):
         self.answers.append(FakeMessage(text))
@@ -94,6 +99,13 @@ class FakeMessage:
 
     async def edit_text(self, text, reply_markup=None):
         self.text = text
+
+    async def answer_photo(self, photo, caption):
+        assert photo.data.startswith(b"\x89PNG")
+        self.pictures.append([caption])
+
+    async def answer_media_group(self, media):
+        self.pictures.append([entry.caption for entry in media])
 
 
 @pytest.fixture
@@ -122,9 +134,9 @@ async def bus() -> ServiceBus:
     return ServiceBus(service)
 
 
-async def ask(bus: ServiceBus, argument: str) -> str:
+async def ask(bus: ServiceBus, argument: str, message: FakeMessage | None = None) -> str:
     """What the chat shows once ``/forecast <argument>`` has been answered."""
-    message = FakeMessage()
+    message = message or FakeMessage()
     engine = EngineClient(bus=bus, state=SimpleNamespace(), signals=object(), positions=object())
     await handlers.run_forecast(
         message, SimpleNamespace(args=argument or None), engine, PageStore()
@@ -153,8 +165,10 @@ async def test_the_example_shown_is_a_command_the_service_accepts():
     state._client = FakeRedis(decode_responses=True)
     service = ForecastService(planned=planned, feeds=feeds, state=state, clock=lambda: MONDAY)
     listed = await ask(ServiceBus(service), "")
-    assert "/forecast PATTERN XAUUSD M15</code>" in listed
-    assert "name a timeframe" not in await ask(ServiceBus(service), "PATTERN XAUUSD M15")
+    assert "/forecast PATTERN XAUUSD</code>" in listed
+    # Nothing is stored, so each timeframe says it is warming up, and neither was refused.
+    shown = await ask(ServiceBus(service), "PATTERN XAUUSD")
+    assert "XAUUSD M15: warming up" in shown and "XAUUSD H1: warming up" in shown
 
 
 async def test_a_run_shows_what_the_model_said_and_the_parameters_it_had(bus):
@@ -162,6 +176,23 @@ async def test_a_run_shows_what_the_model_said_and_the_parameters_it_had(bus):
     assert "Gap &lt;1&gt;  4010.2–4015.7" in shown
     assert "gap 0.5 side up" in shown and "2026-12-21 00:00 UTC" in shown
     assert "min_gap_atr=0.5 side=up" in shown
+
+
+async def test_the_charts_follow_the_text_as_one_message(bus):
+    message = FakeMessage()
+    await ask(bus, "FVG XAUUSD", message)
+    assert message.pictures == [["XAUUSD"]]
+
+    for hours_back in reversed(range(4)):
+        opened = MONDAY - timedelta(hours=hours_back + 1)
+        prices = {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0}
+        origin = settings.state_scope.origin()
+        await bus.service.state.push_candle(
+            Candle(symbol="US500", timeframe="H1", open_time=opened, origin=origin, **prices)
+        )
+    message = FakeMessage()
+    await ask(bus, "FVG all", message)
+    assert message.pictures == [["XAUUSD", "US500"]]
 
 
 async def test_all_runs_every_configured_symbol_and_names_the_one_with_no_answer(bus):
@@ -172,6 +203,24 @@ async def test_all_runs_every_configured_symbol_and_names_the_one_with_no_answer
     ]
     assert "<b>XAUUSD</b>" in shown
     assert "US500 H1: warming up" in shown and "0 of 3 closed candles" in shown
+
+
+async def test_every_model_answers_in_one_text_and_one_picture_per_symbol(bus):
+    shapes = ForecastModel.read("SHAPES", type("Shapes", (GapModel,), {}), Path("manifest.py"))
+    models = {"FVG": bus.service.planned[0].model, "SHAPES": shapes}
+    bus.service.planned = load_forecast_plan(Path("absent.toml"), models, FEEDS)
+    message = FakeMessage()
+    shown = await ask(bus, "all all", message)
+    assert [asked["symbol"] for asked in bus.asked if asked["action"] == "run"] == [
+        "XAUUSD",
+        "US500",
+    ]
+    assert "<b>Every model</b>" in shown
+    assert "<b>XAUUSD</b> FVG H1" in shown and "<b>XAUUSD</b> SHAPES H1" in shown
+    assert "US500 SHAPES H1: warming up" in shown
+    # US500 has no candles, so nothing to draw.
+    assert message.pictures == [["XAUUSD"]]
+    assert "<b>SHAPES</b>" in await ask(bus, "all")
 
 
 async def test_a_service_that_goes_silent_is_not_asked_for_every_symbol(bus):
@@ -185,6 +234,7 @@ async def test_a_service_that_goes_silent_is_not_asked_for_every_symbol(bus):
     [
         ("NOPE XAUUSD", "is not a running model"),
         ("FVG min_gap_atr=1", "name a symbol after the model, or all"),
+        ("all XAUUSD side=up", "name one model to set its parameters"),
         ("FVG XAUUSD H1 0.5", "unexpected 0.5; a parameter is written name=value"),
         ("FVG XAUUSD side=up side=both", "side is given twice"),
         # Refused by the service, in its own words.

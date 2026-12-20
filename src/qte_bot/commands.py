@@ -22,7 +22,7 @@ COMMANDS = [
     BotCommand(command="strategies", description="Mounted strategy repos and their build"),
     BotCommand(command="mapping", description="Which strategies trade which symbols"),
     BotCommand(command="provider", description="What each data provider is asked to feed"),
-    BotCommand(command="forecast", description="Run a forecast model: MODEL SYMBOL"),
+    BotCommand(command="forecast", description="Run forecasts: all | MODEL, all | SYMBOL"),
     BotCommand(command="positions", description="Open positions"),
     BotCommand(command="closed", description="Recently closed positions"),
     BotCommand(command="flat", description="Close positions: all | SYMBOL | STRATEGY"),
@@ -42,7 +42,7 @@ HELP = """<b>QTE engine</b> — book <code>{namespace}</code>
 /strategies — each mounted strategy repository: the build deployed and what it publishes
 /mapping — the symbol to strategy table, and the parameters each pair runs with
 /provider — each data provider's plan: the symbols it feeds, and its own knobs
-/forecast <code>MODEL SYMBOL</code> — run a forecast model now; bare, it lists them
+/forecast <code>all | MODEL  all | SYMBOL</code> — run forecasts now; bare, it lists the models
 /positions — what is open right now
 /closed — positions that are over, newest first
 

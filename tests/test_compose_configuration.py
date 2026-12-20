@@ -558,6 +558,10 @@ FORECAST_WITHHELD = {
     "POSTGRES_PASSWORD": "postgres-secret",
     "QTE_MT5__NATS_TOKEN": "ingester-secret",
     "TAILSCALE_AUTHKEY": "tailnet-secret",
+    # An address may carry a login, and no model has a reason to reach the broker.
+    "ALGO_BROKER__NATS_URL": "nats://user:first-login@broker:4222",
+    "ALGO_CONTAINER_BROKER_NATS_URL": "nats://user:second-login@broker:4222",
+    "ALGO_BROKER__HTTP_URL": "http://user:third-login@broker:8080",
 }
 
 
@@ -630,7 +634,9 @@ def test_a_new_secret_in_env_example_must_be_withheld_or_claimed_by_the_forecast
     template = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
     secrets = set(
         re.findall(
-            r"^#?((?:QTE|ALGO|POSTGRES|TAILSCALE)\w*(?:TOKEN|KEY|PASSWORD|DSN))=", template, re.M
+            r"^#?((?:QTE|ALGO|POSTGRES|TAILSCALE)\w*(?:TOKEN|KEY|PASSWORD|DSN)|ALGO\w*URL)=",
+            template,
+            re.M,
         )
     )
     used = {"QTE_NATS__TOKEN", "QTE_TELEGRAM__BOT_TOKEN", "QTE_TELEGRAM__LOG_BOT_TOKEN"}

@@ -192,7 +192,7 @@ because only one process may poll `getUpdates` for a token at a time.
 | `/provider` | Each data provider's plan: the symbols it feeds, their market and timeframes, and the vendor's own knobs |
 | `/positions` | What is open: symbol, timeframe, strategy, `signal_uxid`, opened |
 | `/closed` | Positions that are over, newest first, paged |
-| `/forecast MODEL SYMBOL` | Runs a [forecast model](forecasts.md#asking-by-hand) now; bare, it lists the models and their parameters |
+| `/forecast MODEL SYMBOL` | Runs a [forecast model](forecasts.md#asking-by-hand) now; `all` stands for every model or symbol; bare, it lists the models and their parameters |
 | `/flat all \| SYMBOL \| STRATEGY` | Closes positions, after a confirmation |
 | `/prevent all \| SYMBOL \| STRATEGY` | Stops deciding — on closed bars and on ticks |
 | `/allow all \| SYMBOL \| STRATEGY` | Resumes deciding |

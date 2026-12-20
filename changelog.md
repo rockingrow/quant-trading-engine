@@ -15,8 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model runs on every close of its timeframe or once a week, on the first
   close at or after a configured weekday and time; `config/forecast.toml`
   overrides its symbols, timeframes, schedule and parameters. Results go to
-  the private Telegram chats, one message per close for all symbols, and the
-  latest of each series is kept in Redis. A stated probability must carry its
+  the private Telegram chats: what a model finds on a close is one message, and a
+  weekly run is one message for all its symbols and timeframes. The latest of
+  each series is kept in Redis. A stated probability must carry its
   baseline. The service sends no orders and has no tables. See
   `docs/forecasts.md`.
 - **Its container, off until `QTE_FORECAST__ENABLED=true`.** It has its own
@@ -26,8 +27,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `forecast-restart` manage it, and `make status` reports it as a warning at
   worst.
 - **`/forecast MODEL SYMBOL` in the operator bot** runs a model on request, with
-  its parameters written as `name=value`; bare, it lists the models and what
-  each one takes.
+  its parameters written as `name=value`; `all` stands for every model or every
+  symbol, and bare, it lists the models and what each one takes.
+- **Forecasts come with one picture per symbol.** A model may describe a chart
+  in its report: turning points, levels, price zones, and up to two arrows to
+  where price could go next, each with its chance and its baseline. The service
+  draws the charts of every model on that symbol in one picture, a column per
+  model from the longest timeframe down, and sends it with the scheduled message
+  and in answer to `/forecast`. It carries the same watermark as a position
+  chart. The forecast image installs the `charts` extra for it.
 - **`QTE_TELEGRAM__ATTACH_FORECASTS`** (off by default) adds to a position's
   private message the forecasts in force on its symbol when it was opened.
 

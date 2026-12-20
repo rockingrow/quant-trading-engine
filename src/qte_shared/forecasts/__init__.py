@@ -8,6 +8,13 @@ and discovery belong to :mod:`qte_forecast`.
 
 from __future__ import annotations
 
+from qte_shared.forecasts.chart import (
+    ChartLine,
+    ChartPoint,
+    ChartScenario,
+    ChartZone,
+    ForecastChart,
+)
 from qte_shared.forecasts.forecast_base import (
     ForecastBase,
     ForecastContext,
@@ -21,11 +28,17 @@ from qte_shared.forecasts.report import (
     ForecastResult,
     ForecastState,
     ForecastTrigger,
+    SymbolForecast,
 )
 
 __all__ = [
     "RESULT_SCHEMA_VERSION",
+    "ChartLine",
+    "ChartPoint",
+    "ChartScenario",
+    "ChartZone",
     "ForecastBase",
+    "ForecastChart",
     "ForecastContext",
     "ForecastLike",
     "ForecastLine",
@@ -33,5 +46,6 @@ __all__ = [
     "ForecastResult",
     "ForecastState",
     "ForecastTrigger",
+    "SymbolForecast",
     "implements_forecast_contract",
 ]

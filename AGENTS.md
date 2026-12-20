@@ -154,6 +154,8 @@ package; never scan from the repository root.
 | The `qte-forecast` container: the `forecast` profile, its blanked credentials, `QTE_FORECAST__ENABLED`, `make forecast-*`, `deploy/forecast-requirements.txt` | `docker-compose.yml`, `Dockerfile` (`PLUGIN_REQUIREMENTS`), `Makefile`, `tests/test_compose_configuration.py` |
 | `/forecast`, and the forecasts shown in a trade's private message (`QTE_TELEGRAM__ATTACH_FORECASTS`) | `run_forecast` in `src/qte_bot/handlers.py`, `src/qte_strategy_engine/entry_forecasts.py`, `tests/test_bot_forecast.py` |
 | A forecast as chat rows, for all three posters | `src/qte_shared/forecasts/rendering.py` |
+| The `@Rockingrow` mark under every chart, position and forecast alike | `src/qte_shared/chart_watermark.py`, `tests/test_chart_watermark.py` |
+| A forecast's picture: what a model may ask for, and how it is drawn | `src/qte_shared/forecasts/chart.py`, `src/qte_forecast/chart_image.py`, `tests/test_forecast_chart.py` |
 | Importing a plugin file by path, for strategies and forecasts alike | `src/qte_shared/plugin_import.py` |
 | Backtest replay, fills, metrics, reports | `src/qte_backtest/{replay,execution,metrics,report,diagnostics}.py` |
 | What a replay charges a fill, per symbol and per account type (`--cost-profile`) | `src/qte_backtest/costs.py`, `config/costs.example.toml` |

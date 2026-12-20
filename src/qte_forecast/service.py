@@ -20,17 +20,20 @@ message; the other order would lose one.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
 from nats.aio.msg import Msg
 
+from qte_forecast.chart_image import charts_available, render_forecast_board
 from qte_forecast.digest import DigestKey, ForecastDigest
 from qte_forecast.forecast_loader import ForecastLoader
 from qte_forecast.forecast_plan import ForecastSeries, PlannedModel, load_forecast_plan
-from qte_forecast.model_runner import ModelRunner
+from qte_forecast.model_runner import ModelAnswer, ModelRunner
 from qte_forecast.parameters import resolve_parameters
+from qte_forecast.schedule import CANDLE_CLOSE
 from qte_forecast.settings import ForecastSettings, forecast_settings
 from qte_forecast.telegram import ForecastNotifier
 from qte_shared.bus import NatsBus, Subjects
@@ -38,15 +41,20 @@ from qte_shared.bus.control_router import ControlRouter
 from qte_shared.cache import RedisState
 from qte_shared.config import market_data_plan, settings
 from qte_shared.forecasts import (
-    ForecastResult,
     ForecastState,
     ForecastTrigger,
+    SymbolForecast,
 )
 from qte_shared.logging_setup import get_logger
 from qte_shared.market_data_plan import SymbolFeed
 from qte_shared.models import Candle, CandleClosedEvent
 from qte_shared.notifications import ServiceStatusNotifier, TelegramErrorNotifier
-from qte_shared.timeframes import CLOCK_TOLERANCE, bucket_close, normalize_timeframe
+from qte_shared.timeframes import (
+    CLOCK_TOLERANCE,
+    bucket_close,
+    normalize_timeframe,
+    timeframe_seconds,
+)
 
 log = get_logger(__name__)
 
@@ -55,6 +63,9 @@ SERVICE_NAME = "qte-forecast"
 #: Bars read beyond a model's window, so that dropping one newer than the bar
 #: being answered still leaves the model its full history.
 HISTORY_SLACK = 2
+
+#: What a manual run names to ask every model at once.
+EVERY_MODEL = "all"
 
 #: ``(model, symbol, timeframe)``, as the occurrence bookkeeping is keyed.
 RunKey = tuple[str, str, str]
@@ -153,7 +164,11 @@ class ForecastService:
                 ",".join(planned.symbols),
                 planned.schedule.describe(),
             )
-        log.info("Forecast service started telegram=%s", self.notifier.describe())
+        log.info(
+            "Forecast service started telegram=%s charts=%s",
+            self.notifier.describe(),
+            "on" if charts_available() else "off (the `charts` extra is not installed)",
+        )
         await self.status.announce_started(
             {
                 "Book": self._scope.namespace,
@@ -274,10 +289,11 @@ class ForecastService:
         async with self._turn:
             if await self._already_answered(run_key, occurrence):
                 return
+            candles = await self._closed_candles(series, planned.model.history_bars, up_to=candle)
             result = await self._runner.run(
                 planned.model,
                 series,
-                await self._closed_candles(series, planned.model.history_bars, up_to=candle),
+                candles,
                 params=planned.params,
                 trigger=ForecastTrigger.SCHEDULE,
             )
@@ -306,19 +322,58 @@ class ForecastService:
                 # The stored copy is for other readers; the message goes out without it.
                 log.exception("Could not store the %s %s %s forecast", *run_key)
             self._answered[run_key] = occurrence
-            self._digest.add(DigestKey(planned.model_name, series.timeframe, occurrence), result)
+            speaks_alone = planned.schedule.trigger == CANDLE_CLOSE
+            self._digest.add(
+                DigestKey(planned.model_name, occurrence, series if speaks_alone else None),
+                ModelAnswer(result, candles),
+            )
 
-    async def _deliver(self, key: DigestKey, results: list[ForecastResult]) -> None:
-        """Send one group, then mark its occurrence answered for good."""
-        delivered = await self.notifier.send(results)
-        for result in results:
-            run_key = (key.model_name, result.symbol, key.timeframe)
+    async def _deliver(self, key: DigestKey, answers: list[ModelAnswer]) -> None:
+        """Send one message, then mark its occurrence answered for good."""
+        answers = sorted(
+            answers,
+            key=lambda entry: (entry.result.symbol, -timeframe_seconds(entry.result.timeframe)),
+        )
+        by_symbol: dict[str, list[ModelAnswer]] = {}
+        for answer in answers:
+            by_symbol.setdefault(answer.result.symbol, []).append(answer)
+        delivered = await self.notifier.send(
+            [
+                SymbolForecast(
+                    symbol,
+                    tuple(answer.result for answer in found),
+                    await self._drawn(found) if self.notifier.active else None,
+                )
+                for symbol, found in by_symbol.items()
+            ],
+            stopping=self._stopping,
+        )
+        for result, _ in answers:
+            run_key = (key.model_name, result.symbol, result.timeframe)
             if delivered:
                 await self.state.set_flag(_answered_flag(run_key), key.occurrence.isoformat())
             elif self._answered.get(run_key) == key.occurrence:
                 # Telegram took nothing. While the occurrence is still due, the
-                # next close runs the model again and sends what it says then.
+                # next close runs the model again and sends what it says then. That
+                # rescues a weekly run; a finding made on one close is gone by then.
                 del self._answered[run_key]
+
+    async def _drawn(self, answers: Sequence[ModelAnswer]) -> bytes | None:
+        """One picture of every chart among *answers*, which are about one symbol.
+
+        ``None`` when there is none to draw, or when drawing failed: a forecast is worth
+        sending without its picture.
+        """
+        charted = [answer for answer in answers if answer.result.chart is not None]
+        if not charted or not charts_available():
+            return None
+        try:
+            return await asyncio.to_thread(
+                render_forecast_board, charted, settings.telegram.display_zone
+            )
+        except Exception:
+            log.exception("Could not draw the forecasts of %s", charted[0].result.symbol)
+            return None
 
     async def _already_answered(self, run_key: RunKey, occurrence: datetime) -> bool:
         answered = self._answered.get(run_key)
@@ -395,26 +450,55 @@ class ForecastService:
         }
 
     async def _answer_run(self, command: dict[str, Any]) -> dict[str, Any]:
-        """One manual run. It leaves the schedule and the stored result alone.
+        """One manual request: the models it names, on one symbol. The schedule and the
+        stored results are left alone.
 
         A request that cannot be made answers with ``error``: an ordinary reply,
         unlike the router's ``control_error``, which means the service is broken.
         """
         try:
-            planned = self._requested_model(command.get("model"))
-            series = self._requested_series(planned, command)
-            supplied = command.get("params") or {}
-            if not isinstance(supplied, dict):
-                raise ValueError("params must be an object")
-            params = resolve_parameters(planned.model.parameters, planned.params, supplied)
+            runs = self._requested_runs(command)
         except ValueError as refusal:
             return {"error": str(refusal)}
-        candles = await self._closed_candles(series, planned.model.history_bars)
-        async with self._turn:
-            result = await self._runner.run(
-                planned.model, series, candles, params=params, trigger=ForecastTrigger.REQUEST
-            )
-        return {"result": result.model_dump(mode="json")}
+        answers: list[ModelAnswer] = []
+        for planned, series, params in runs:
+            candles = await self._closed_candles(series, planned.model.history_bars)
+            async with self._turn:
+                result = await self._runner.run(
+                    planned.model, series, candles, params=params, trigger=ForecastTrigger.REQUEST
+                )
+            answers.append(ModelAnswer(result, candles))
+        image_png = await self._drawn(answers)
+        return {
+            "results": [answer.result.model_dump(mode="json") for answer in answers],
+            "image_png": None if image_png is None else base64.b64encode(image_png).decode(),
+        }
+
+    def _requested_runs(
+        self, command: dict[str, Any]
+    ) -> list[tuple[PlannedModel, ForecastSeries, dict[str, Any]]]:
+        """What a request asks to run: one model or every one, on one symbol."""
+        supplied = command.get("params") or {}
+        if not isinstance(supplied, dict):
+            raise ValueError("params must be an object")
+        asks_every_model = str(command.get("model") or "").casefold() == EVERY_MODEL
+        if asks_every_model and supplied:
+            raise ValueError("name one model to set its parameters")
+        models = self.planned if asks_every_model else [self._requested_model(command.get("model"))]
+        runs: list[tuple[PlannedModel, ForecastSeries, dict[str, Any]]] = []
+        refusals: list[str] = []
+        for planned in models:
+            try:
+                params = resolve_parameters(planned.model.parameters, planned.params, supplied)
+                runs += [
+                    (planned, series, params) for series in self._requested_series(planned, command)
+                ]
+            except ValueError as refusal:
+                # Another model may still support the timeframe this one does not.
+                refusals.append(str(refusal))
+        if not runs:
+            raise ValueError("; ".join(dict.fromkeys(refusals)))
+        return runs
 
     def _requested_model(self, requested: Any) -> PlannedModel:
         for planned in self.planned:
@@ -423,23 +507,31 @@ class ForecastService:
         available = ", ".join(planned.model_name for planned in self.planned)
         raise ValueError(f"no model {requested!r} (available: {available})")
 
-    def _requested_series(self, planned: PlannedModel, command: dict[str, Any]) -> ForecastSeries:
-        """Any fed symbol will do; the configured ones are only what runs by itself."""
+    def _requested_series(
+        self, planned: PlannedModel, command: dict[str, Any]
+    ) -> list[ForecastSeries]:
+        """The timeframe named, or every configured one. Any fed symbol will do; the
+        configured ones are only what runs by itself."""
         requested = command.get("timeframe")
-        if not requested and len(planned.timeframes) > 1:
-            raise ValueError(f"name a timeframe: {', '.join(planned.timeframes)}")
-        timeframe = normalize_timeframe(requested) if requested else planned.timeframes[0]
-        if timeframe not in planned.model.timeframes:
+        timeframes = [normalize_timeframe(requested)] if requested else planned.timeframes
+        if not set(timeframes) <= set(planned.model.timeframes):
             supported = ", ".join(planned.model.timeframes)
             raise ValueError(f"{planned.model_name} only supports {supported}")
-        fed_symbols = [feed.symbol for feed in self.feeds if timeframe in feed.timeframes]
         symbol = str(command.get("symbol") or "").upper()
-        if symbol not in fed_symbols:
+        fed = [
+            ForecastSeries(feed.symbol, timeframe)
+            for timeframe in timeframes
+            for feed in self.feeds
+            if timeframe in feed.timeframes
+        ]
+        series = [entry for entry in fed if entry.symbol == symbol]
+        if not series:
+            available = ", ".join(dict.fromkeys(entry.symbol for entry in fed))
             raise ValueError(
-                f"no {timeframe} candles for {symbol or 'an unnamed symbol'} "
-                f"(available: {', '.join(fed_symbols) or 'none'})"
+                f"no {'/'.join(timeframes)} candles for {symbol or 'an unnamed symbol'} "
+                f"(available: {available or 'none'})"
             )
-        return ForecastSeries(symbol, timeframe)
+        return series
 
 
 def _answered_flag(run_key: RunKey) -> str:

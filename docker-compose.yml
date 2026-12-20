@@ -331,6 +331,8 @@ services:
       ALGO_BROKER__TOKEN: ""
       ALGO_BROKER__NATS_TOKEN: ""
       ALGO_BROKER__NATS_URL: ""
+      ALGO_BROKER__HTTP_URL: ""
+      ALGO_CONTAINER_BROKER_NATS_URL: ""
       QTE_BOT__TELEGRAM_TOKEN: ""
       QTE_DATA_PROVIDER_API_KEY: ""
       QTE_MT5__NATS_TOKEN: ""
@@ -342,9 +344,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # httpx, for Telegram. The models' own dependencies come from their own
-      # frozen file (`make forecast-requirements`), never from the strategies'.
-      args: {QTE_EXTRAS: "broker", PLUGIN_REQUIREMENTS: "forecast-requirements.txt"}
+      # httpx, for Telegram, and matplotlib, for the charts. The models' own
+      # dependencies come from their own frozen file (`make forecast-requirements`),
+      # never from the strategies'.
+      args: {QTE_EXTRAS: "broker charts", PLUGIN_REQUIREMENTS: "forecast-requirements.txt"}
     command: ["qte-forecast"]
     volumes:
       - ./__forecasts__:/app/__forecasts__:ro

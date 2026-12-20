@@ -13,10 +13,13 @@ it reads as what it is. A pattern with no probability simply leaves both out.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+from qte_shared.forecasts.chart import ForecastChart
 
 #: Version of the :class:`ForecastResult` record other services read.
 RESULT_SCHEMA_VERSION = 1
@@ -87,6 +90,8 @@ class ForecastReport(BaseModel):
 
     lines: tuple[ForecastLine, ...] = ()
     note: str = Field(default="", max_length=1000)
+    #: What to draw over the candles; ``None`` sends text alone.
+    chart: ForecastChart | None = None
 
 
 class ForecastResult(BaseModel):
@@ -107,8 +112,21 @@ class ForecastResult(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     lines: tuple[ForecastLine, ...] = ()
     note: str = ""
+    chart: ForecastChart | None = None
     #: Why there is no answer, when :attr:`state` is not ``READY``.
     reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolForecast:
+    """What the models say about one symbol, and the one picture of all their charts.
+
+    The picture stays out of the records: it is sent, not stored.
+    """
+
+    symbol: str
+    results: tuple[ForecastResult, ...]
+    image_png: bytes | None = None
 
 
 __all__ = [
@@ -118,4 +136,5 @@ __all__ = [
     "ForecastResult",
     "ForecastState",
     "ForecastTrigger",
+    "SymbolForecast",
 ]

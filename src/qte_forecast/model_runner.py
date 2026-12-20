@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from qte_forecast.forecast_loader import ForecastModel
 from qte_forecast.forecast_plan import ForecastSeries
@@ -26,6 +26,13 @@ from qte_shared.strategies.strategy_base import candles_to_frame
 from qte_shared.timeframes import bucket_close
 
 log = get_logger(__name__)
+
+
+class ModelAnswer(NamedTuple):
+    """A result, and the candles the model read to give it."""
+
+    result: ForecastResult
+    candles: Sequence[Candle]
 
 
 class ModelRunner:
@@ -96,7 +103,7 @@ class ModelRunner:
                 series.timeframe,
             )
             return result(ForecastState.FAILED, reason=f"{type(error).__name__}: {error}")
-        return result(ForecastState.READY, lines=report.lines, note=report.note)
+        return result(ForecastState.READY, lines=report.lines, note=report.note, chart=report.chart)
 
 
 def _compute(

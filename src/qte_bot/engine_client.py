@@ -35,6 +35,7 @@ instead of a traceback in the chat.
 from __future__ import annotations
 
 import asyncio
+import base64
 from typing import Any
 
 from qte_bot.mounts import MountedRepository, scan_mounted_repositories
@@ -42,7 +43,7 @@ from qte_shared.bar_gate import BAR_GATE_FLAG, BarGate
 from qte_shared.bus import CONTROL_ERROR_KEY, NatsBus, Subjects, is_control_failure
 from qte_shared.cache import RedisState
 from qte_shared.config import market_data_plan, provider_market_data_plan, settings
-from qte_shared.forecasts import ForecastResult
+from qte_shared.forecasts import ForecastResult, SymbolForecast
 from qte_shared.logging_setup import get_logger
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
 from qte_shared.strategies.mapping import SymbolMapping
@@ -345,9 +346,10 @@ class EngineClient:
 
     async def run_forecast(
         self, model_name: str, symbol: str, timeframe: str | None, params: dict[str, str]
-    ) -> ForecastResult | str | None:
-        """One manual run: its result, or the reason the service refused the request.
+    ) -> SymbolForecast | str | None:
+        """One manual request: its answers, or the reason the service refused it.
 
+        *model_name* may be ``all``, and no *timeframe* is every one a model runs on.
         Values travel as they were typed. The service reads them against the
         model's own declaration, so a new model needs nothing changed here.
         """
@@ -367,8 +369,10 @@ class EngineClient:
         if "error" in reply:
             return str(reply["error"])
         try:
-            return ForecastResult.model_validate(reply.get("result"))
-        except ValueError as failure:
+            results = tuple(map(ForecastResult.model_validate, reply["results"]))
+            picture = reply.get("image_png")
+            return SymbolForecast(symbol, results, base64.b64decode(picture) if picture else None)
+        except (KeyError, ValueError) as failure:
             log.warning("Unreadable forecast for %s %s: %s", model_name, symbol, failure)
             return "the service answered with a result this bot cannot read; deploy both together"
 

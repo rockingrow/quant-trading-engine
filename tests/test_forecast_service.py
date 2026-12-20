@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import threading
 from datetime import UTC, datetime, timedelta
@@ -26,9 +27,11 @@ from qte_shared.forecasts import (
     ForecastResult,
     ForecastState,
     ForecastTrigger,
+    SymbolForecast,
 )
 from qte_shared.market_data_plan import SymbolFeed
 from qte_shared.models import Candle, CandleClosedEvent
+from qte_shared.notifications import SendReceipt, SendVerdict
 from qte_shared.state_scope import MarketDataOrigin
 
 EXAMPLE_SETTINGS = ForecastSettings(
@@ -42,6 +45,7 @@ FEEDS = [
     SymbolFeed(symbol="XAUUSD", market="fx", timeframes=("H1",)),
     SymbolFeed(symbol="US500", market="fx", timeframes=("H1",)),
 ]
+PNG_HEADER = b"\x89PNG"
 LEVEL = {"label": "Gap", "direction": "UP", "price_low": 4010.2, "price_high": 4015.7}
 
 
@@ -71,13 +75,20 @@ def model_class(**members) -> type[RecordingModel]:
 
 
 class FakeNotifier(ForecastNotifier):
-    def __init__(self, *, delivers: bool = True) -> None:
+    def __init__(self, *, delivers: bool = True, active: bool = False) -> None:
         super().__init__("")
         self.delivers = delivers
+        self.is_active = active
         self.groups: list[list[ForecastResult]] = []
+        self.pictures: list[bytes | None] = []
 
-    async def send(self, results):
-        self.groups.append(list(results))
+    @property
+    def active(self) -> bool:
+        return self.is_active
+
+    async def send(self, forecasts, *, stopping=None):
+        self.groups.append([result for forecast in forecasts for result in forecast.results])
+        self.pictures += [forecast.image_png for forecast in forecasts]
         return self.delivers
 
     async def aclose(self):
@@ -136,13 +147,20 @@ async def store(state: RedisState, newest: datetime, symbol: str = "XAUUSD", cou
 class ClockedService(ForecastService):
     """A service on a clock the test moves, and no waiting for other symbols."""
 
-    def __init__(self, state, private_model, *, notifier=None, now=MONDAY, **overrides):
+    def __init__(
+        self, state, private_models, *, notifier=None, now=MONDAY, feeds=FEEDS, **overrides
+    ):
         self.now = now
         overrides = {"group_seconds": 0.0, "model_timeout": 5.0, **overrides}
-        models = {"FVG": ForecastModel.read("FVG", private_model, Path("manifest.py"))}
+        if not isinstance(private_models, dict):
+            private_models = {"FVG": private_models}
+        models = {
+            label: ForecastModel.read(label, private_model, Path("manifest.py"))
+            for label, private_model in private_models.items()
+        }
         super().__init__(
-            planned=load_forecast_plan(Path("absent.toml"), models, FEEDS),
-            feeds=FEEDS,
+            planned=load_forecast_plan(Path("absent.toml"), models, feeds),
+            feeds=feeds,
             bus=FakeBus(),
             state=state,
             notifier=notifier or FakeNotifier(),
@@ -325,8 +343,8 @@ async def test_a_model_that_hangs_is_refused_until_its_thread_ends(state):
     try:
         first = await service.ask(action="run", model="FVG", symbol="XAUUSD")
         second = await service.ask(action="run", model="FVG", symbol="XAUUSD")
-        assert "no answer within" in first["result"]["reason"]
-        assert "previous run" in second["result"]["reason"]
+        assert "no answer within" in first["results"][0]["reason"]
+        assert "previous run" in second["results"][0]["reason"]
         assert len(private_model.runs) == 1
     finally:
         released.set()
@@ -426,16 +444,44 @@ async def test_an_undelivered_forecast_is_sent_on_the_next_close(state):
     assert len(notifier.groups) == 2
 
 
+async def test_a_finding_telegram_put_off_is_sent_again_not_asked_for_again(state, chat_pauses):
+    """A pattern is reported at one close only; the next run has nothing to say."""
+    private_model = model_class(schedule={"trigger": "candle_close"})
+    sink = FakeSink(POSTPONED, POSTPONED)
+    await store(state, MONDAY - HOUR)
+    service = ClockedService(state, private_model, notifier=ForecastNotifier("7", sink))
+    await service.close_bar(bar(MONDAY))
+    assert len(private_model.runs) == 1
+    assert [kind for kind, *_ in sink.sent] == ["text"] * 3
+    # Delivered, so a restart does not send it a fourth time.
+    restarted = ClockedService(state, private_model, notifier=ForecastNotifier("7", sink))
+    await restarted.close_bar(bar(MONDAY))
+    assert len(sink.sent) == 3
+
+
+async def test_a_stopping_service_does_not_wait_to_send_again(state, monkeypatch):
+    monkeypatch.setattr("qte_forecast.telegram.RESEND_PAUSES", (600.0,) * 3)
+    sink = FakeSink(*[POSTPONED] * 9)
+    await store(state, MONDAY - HOUR)
+    service = ClockedService(state, model_class(), notifier=ForecastNotifier("7", sink))
+    await service.on_candle(bar(MONDAY))
+    while not sink.sent:
+        await asyncio.sleep(0.01)
+    service.request_stop()
+    await asyncio.wait_for(service._digest.close(), timeout=2)
+    assert len(sink.sent) == 2
+
+
 async def test_two_closes_at_once_leave_the_newer_one_marked(state):
     """A backlog closes two bars together, and the first message is the slow one."""
 
     class SlowFirstNotifier(FakeNotifier):
-        async def send(self, results):
+        async def send(self, forecasts, *, stopping=None):
             if not self.groups:
-                self.groups.append(list(results))
+                self.groups.append([result for sent in forecasts for result in sent.results])
                 await asyncio.sleep(0.05)
                 return True
-            return await super().send(results)
+            return await super().send(forecasts)
 
     private_model = model_class(schedule={"trigger": "candle_close"})
     newest = await store(state, MONDAY + HOUR)
@@ -510,6 +556,139 @@ async def test_numpy_numbers_survive_the_trip_to_redis(state):
     assert stored["lines"][0]["probability"] == 0.5
 
 
+SCENARIO = {"label": "Touched", "price": 206.0, "probability": 0.4, "baseline": 0.41}
+
+
+def with_chart(self, candles, context):
+    return {"lines": [LEVEL], "chart": {"title": "Gap above", "scenarios": [SCENARIO]}}
+
+
+async def test_a_chart_is_drawn_for_the_chat_and_left_out_of_the_record(state):
+    await store(state, MONDAY - HOUR)
+    notifier = FakeNotifier(active=True)
+    service = ClockedService(state, model_class(answer=with_chart), notifier=notifier)
+    await service.close_bar(bar(MONDAY))
+    [picture] = notifier.pictures
+    assert picture.startswith(PNG_HEADER)
+    [stored] = await state.get_forecasts("XAUUSD")
+    assert "image_png" not in stored
+    # By hand it travels in the reply, for the bot to send.
+    reply = await service.ask(action="run", model="FVG", symbol="XAUUSD")
+    assert base64.b64decode(reply["image_png"]).startswith(PNG_HEADER)
+
+
+async def test_a_chart_that_cannot_be_drawn_does_not_cost_the_forecast(state, monkeypatch):
+    def broken(*_):
+        raise ValueError("no such font")
+
+    monkeypatch.setattr("qte_forecast.service.render_forecast_board", broken)
+    await store(state, MONDAY - HOUR)
+    notifier = FakeNotifier(active=True)
+    service = ClockedService(state, model_class(answer=with_chart), notifier=notifier)
+    await service.close_bar(bar(MONDAY))
+    assert notifier.pictures == [None]
+    assert (await service.ask(action="run", model="FVG", symbol="XAUUSD"))["image_png"] is None
+
+
+# ── What one message holds ────────────────────────────────────────────────
+
+BOTH = ("M15", "H1")
+TWO_TIMEFRAMES = [
+    SymbolFeed(symbol=symbol, market="fx", timeframes=BOTH) for symbol in ("XAUUSD", "US500")
+]
+
+
+@pytest.fixture
+def boards(monkeypatch) -> list[list[tuple[str, str, str]]]:
+    """The charts of every picture drawn, as ``(model, symbol, timeframe)``."""
+    drawn_boards: list[list[tuple[str, str, str]]] = []
+
+    def draw(answers, display_zone):
+        assert all(answer.candles for answer in answers)
+        results = [answer.result for answer in answers]
+        drawn_boards.append([(entry.model, entry.symbol, entry.timeframe) for entry in results])
+        return PNG_HEADER
+
+    monkeypatch.setattr("qte_forecast.service.render_forecast_board", draw)
+    return drawn_boards
+
+
+async def monday_closes(state: RedisState) -> list[Candle]:
+    """The M15 and H1 bars of both symbols that close at Monday 00:00, after their history."""
+    quarter = timedelta(minutes=15)
+    closes = []
+    for symbol in ("XAUUSD", "US500"):
+        for back in range(8, 0, -1):
+            candle = bar(MONDAY, symbol).model_copy(
+                update={"timeframe": "M15", "open_time": MONDAY - back * quarter}
+            )
+            await state.push_candle(candle)
+        closes += [candle, await store(state, MONDAY, symbol)]
+    return closes
+
+
+async def test_a_model_that_watches_every_close_sends_each_finding_by_itself(state, boards):
+    shapes = model_class(answer=with_chart, schedule={"trigger": "candle_close"}, timeframes=BOTH)
+    notifier = FakeNotifier(active=True)
+    # Nothing waits for the other symbols: this would hold a weekly run for ten minutes.
+    service = ClockedService(
+        state, shapes, notifier=notifier, feeds=TWO_TIMEFRAMES, group_seconds=600.0
+    )
+    for candle in await monday_closes(state):
+        await service.on_candle(candle)
+    await asyncio.wait_for(service.settled(), timeout=2)
+    found = [[(result.symbol, result.timeframe) for result in group] for group in notifier.groups]
+    assert found == [[("XAUUSD", "M15")], [("XAUUSD", "H1")], [("US500", "M15")], [("US500", "H1")]]
+    assert len(notifier.pictures) == 4 and all(len(board) == 1 for board in boards)
+
+
+async def test_a_weekly_run_is_one_message_with_a_picture_for_each_symbol(state, boards):
+    gaps = model_class(answer=with_chart, timeframes=BOTH)
+    notifier = FakeNotifier(active=True)
+    service = ClockedService(
+        state, gaps, notifier=notifier, feeds=TWO_TIMEFRAMES, group_seconds=0.05
+    )
+    for candle in await monday_closes(state):
+        await service.on_candle(candle)
+    await service.settled()
+    [group] = notifier.groups
+    assert [(result.symbol, result.timeframe) for result in group] == [
+        ("US500", "H1"),
+        ("US500", "M15"),
+        ("XAUUSD", "H1"),
+        ("XAUUSD", "M15"),
+    ]
+    assert boards == [
+        [("FVG", "US500", "H1"), ("FVG", "US500", "M15")],
+        [("FVG", "XAUUSD", "H1"), ("FVG", "XAUUSD", "M15")],
+    ]
+    assert notifier.pictures == [PNG_HEADER] * 2
+
+
+async def test_every_model_can_be_asked_about_a_symbol_at_once(state, boards):
+    shapes = model_class(answer=with_chart, timeframes=BOTH)
+    silent = model_class(answer=lambda *_: None)
+    service = ClockedService(state, {"GAPS": silent, "SHAPES": shapes}, feeds=TWO_TIMEFRAMES)
+    await monday_closes(state)
+
+    async def asked(**command) -> list[tuple[str, str]]:
+        reply = await service.ask(action="run", symbol="XAUUSD", **command)
+        return [(result["model"], result["timeframe"]) for result in reply["results"]]
+
+    assert await asked(model="ALL") == [("GAPS", "H1"), ("SHAPES", "M15"), ("SHAPES", "H1")]
+    # Only what has a chart is drawn.
+    assert boards == [[("SHAPES", "XAUUSD", "M15"), ("SHAPES", "XAUUSD", "H1")]]
+    # A model that does not support the timeframe named is left out.
+    assert await asked(model="all", timeframe="M15") == [("SHAPES", "M15")]
+    assert await asked(model="shapes") == [("SHAPES", "M15"), ("SHAPES", "H1")]
+    for command, reason in (
+        ({"timeframe": "H4"}, "GAPS only supports H1; SHAPES only supports M15, H1"),
+        ({"params": {"min_gap": 1}}, "name one model to set its parameters"),
+    ):
+        reply = await service.ask(action="run", model="all", symbol="XAUUSD", **command)
+        assert reply["error"] == reason
+
+
 # ── Control plane ─────────────────────────────────────────────────────────
 
 
@@ -528,7 +707,7 @@ async def test_a_manual_run_answers_without_touching_the_schedule(state):
     await store(state, MONDAY - HOUR)
     service = ClockedService(state, private_model, now=MONDAY - HOUR)
     reply = await service.ask(action="run", model="fvg", symbol="xauusd", params={"min_gap": "0.5"})
-    result = ForecastResult.model_validate(reply["result"])
+    [result] = map(ForecastResult.model_validate, reply["results"])
     assert (result.trigger, result.params) == (ForecastTrigger.REQUEST, {"min_gap": 0.5})
     assert await state.get_forecasts("XAUUSD") == []
     # Monday's own run still happens, on the configured parameters.
@@ -656,6 +835,41 @@ def test_a_long_forecast_is_split_under_the_telegram_limit():
     assert all(len(body) <= 4096 for body in bodies)
 
 
+def test_a_note_every_symbol_shares_is_said_once_per_message():
+    line = ForecastLine(label="Gap", detail="3.5 ATR away")
+    noted = [ready(symbol, line, note="touched <within> a week") for symbol in ("US30", "XAUUSD")]
+    (body,) = format_results(noted)
+    assert body.count("touched &lt;within&gt; a week") == 1
+    assert body.endswith("a week")
+    # A note of its own stays under the symbol it is about.
+    (body,) = format_results([*noted, ready("XAGUSD", line, note="holiday")])
+    assert body.count("touched &lt;within&gt; a week") == 2
+    assert body.endswith("holiday")
+
+
+def test_several_timeframes_are_named_where_each_speaks():
+    line = ForecastLine(label="Gap")
+    found = [
+        ready(symbol, line, note=f"touched within {bars} bars").model_copy(
+            update={"timeframe": timeframe}
+        )
+        for symbol in ("US500", "XAUUSD")
+        for timeframe, bars in (("H4", 30), ("H1", 115))
+    ]
+    (body,) = format_results(found)
+    assert body.splitlines()[0].endswith("FVG · H4/H1")
+    assert "US500 H4 · 2026-12-21 00:00 UTC" in body and "XAUUSD H1 · " in body
+    assert body.endswith("\nH4: touched within 30 bars\nH1: touched within 115 bars")
+
+
+def test_a_shared_note_of_any_length_leaves_room_for_the_findings():
+    line = ForecastLine(label="Gap", detail="&" * 300)
+    results = [ready(f"SYMBOL{index}", *[line] * 4, note="&" * 1000) for index in range(6)]
+    bodies = format_results(results)
+    assert all(len(body) <= 4096 and "Gap" in body for body in bodies)
+    assert all(f"SYMBOL{index}" in "".join(bodies) for index in range(6))
+
+
 async def test_the_notifier_never_falls_back_to_the_broadcast_chat(monkeypatch):
     monkeypatch.setattr(settings.telegram, "broadcast_chat_ids", "-100")
     monkeypatch.setattr(settings.telegram, "private_chat_ids", "")
@@ -665,14 +879,144 @@ async def test_the_notifier_never_falls_back_to_the_broadcast_chat(monkeypatch):
     assert [target.chat_id for target in ForecastNotifier("7")._targets] == ["7"]
 
 
-@pytest.mark.parametrize(("message_id", "delivered"), [("1", True), (None, False)])
-async def test_a_send_telegram_refused_is_reported_as_undelivered(message_id, delivered):
-    async def send_message(target, body):
-        return message_id
+TAKEN = SendReceipt(SendVerdict.TAKEN, message_id="11")
+POSTPONED = SendReceipt(SendVerdict.POSTPONED)
+REFUSED = SendReceipt(SendVerdict.REFUSED)
+UNKNOWN = SendReceipt(SendVerdict.UNKNOWN)
 
-    sink = SimpleNamespace(configured=True, send_message=send_message)
-    notifier = ForecastNotifier("7", sink)
-    assert await notifier.send([ready("XAUUSD", note="quiet week")]) is delivered
+
+class FakeSink:
+    """A chat that answers with *receipts* in turn, and then takes everything."""
+
+    configured = True
+
+    def __init__(self, *receipts: SendReceipt) -> None:
+        self.receipts = list(receipts)
+        self.sent: list[tuple] = []
+
+    def _answer(self, *posted) -> SendReceipt:
+        self.sent.append(posted)
+        return self.receipts.pop(0) if self.receipts else TAKEN
+
+    async def post_message(self, target, body):
+        return self._answer("text", body, target.chat_id)
+
+    async def post_photo(self, target, image_png, caption):
+        return self._answer("photo", caption, target.chat_id)
+
+    async def post_album(self, target, pictures, *, reply_to_message_id):
+        return self._answer("album", [caption for caption, _ in pictures], reply_to_message_id)
+
+    @property
+    def kinds(self) -> list[str]:
+        return [posted[0] for posted in self.sent]
+
+
+@pytest.fixture
+def chat_pauses(monkeypatch) -> list[float]:
+    """The pauses a notifier made, none of which takes any time."""
+    pauses: list[float] = []
+
+    async def no_wait(awaited, timeout):
+        awaited.close()
+        pauses.append(timeout)
+        raise TimeoutError
+
+    monkeypatch.setattr(
+        "qte_forecast.telegram.asyncio",
+        SimpleNamespace(wait_for=no_wait, Event=asyncio.Event),
+    )
+    return pauses
+
+
+def drawn(symbol: str, detail: str = "near") -> SymbolForecast:
+    found = ready(symbol, ForecastLine(label="Gap", detail=detail))
+    return SymbolForecast(symbol, (found,), b"png")
+
+
+async def test_one_picture_carries_its_text_as_the_caption():
+    sink = FakeSink()
+    quiet = SymbolForecast("US500", (ready("US500"),))
+    assert await ForecastNotifier("7", sink).send([drawn("XAUUSD"), quiet])
+    [(kind, caption, _)] = sink.sent
+    assert kind == "photo"
+    assert caption.startswith("<pre>") and "XAUUSD" in caption
+
+
+@pytest.mark.parametrize(
+    ("sink", "detail", "kinds"),
+    [
+        (FakeSink(REFUSED), "near", ["photo", "text"]),
+        # Too long for a caption, so the picture follows the text.
+        (FakeSink(), "&" * 399, ["text", "album"]),
+    ],
+)
+async def test_a_picture_that_cannot_carry_the_text_does_not_cost_it(sink, detail, kinds):
+    assert await ForecastNotifier("7", sink).send([drawn("XAUUSD", detail)])
+    assert sink.kinds == kinds
+
+
+async def test_many_pictures_follow_one_text_as_albums_of_ten():
+    sink = FakeSink()
+    symbols = [f"SYMBOL{index}" for index in range(12)]
+    assert await ForecastNotifier("7", sink).send([drawn(symbol) for symbol in symbols])
+    text, first, second = sink.sent
+    assert text[0] == "text"
+    assert (len(first[1]), len(second[1])) == (10, 2)
+    assert first[2] == second[2] == "11"
+
+
+# ── Sending again ─────────────────────────────────────────────────────────
+
+
+async def test_a_picture_put_off_is_sent_again_as_a_picture(chat_pauses):
+    busy = SendReceipt(SendVerdict.POSTPONED, wait_seconds=33.0)
+    endless = SendReceipt(SendVerdict.POSTPONED, wait_seconds=900.0)
+    sink = FakeSink(busy, endless)
+    assert await ForecastNotifier("7", sink).send([drawn("XAUUSD")])
+    assert sink.kinds == ["photo"] * 3
+    # What Telegram asked for, but never longer than the others are worth holding up.
+    assert chat_pauses == [33.0, 60.0]
+
+
+async def test_a_message_whose_answer_was_lost_is_not_shown_twice(chat_pauses):
+    sink = FakeSink(UNKNOWN)
+    assert await ForecastNotifier("7", sink).send([drawn("XAUUSD")])
+    assert sink.kinds == ["photo"]
+    assert chat_pauses == []
+
+
+async def test_only_the_chat_that_lacks_it_is_sent_it_again(chat_pauses):
+    sink = FakeSink(TAKEN, POSTPONED)
+    assert await ForecastNotifier("7,8", sink).send([drawn("XAUUSD")])
+    assert [chat_id for _, _, chat_id in sink.sent] == ["7", "8", "8"]
+
+
+async def test_only_the_part_that_is_missing_is_sent_again(chat_pauses):
+    line = ForecastLine(label="Gap", detail="x" * 300)
+    forecasts = [
+        SymbolForecast(symbol, (ready(symbol, *[line] * 5),), b"png")
+        for symbol in ("US30", "US500", "XAUUSD")
+    ]
+    first, second = format_results([result for entry in forecasts for result in entry.results])
+    sink = FakeSink(TAKEN, POSTPONED, TAKEN, POSTPONED)
+    assert await ForecastNotifier("7", sink).send(forecasts)
+    assert sink.kinds == ["text", "text", "text", "album", "album"]
+    assert [posted[1] for posted in sink.sent[:3]] == [first, second, second]
+
+
+async def test_what_telegram_will_never_take_is_given_up_at_once(chat_pauses):
+    sink = FakeSink(REFUSED, REFUSED)
+    assert not await ForecastNotifier("7", sink).send([drawn("XAUUSD")])
+    assert sink.kinds == ["photo", "text"]
+    assert chat_pauses == []
+
+
+async def test_a_chat_that_keeps_putting_it_off_is_given_up_after_the_last_pause(chat_pauses):
+    sink = FakeSink(*[POSTPONED] * 9)
+    assert not await ForecastNotifier("7", sink).send([drawn("XAUUSD")])
+    assert sink.kinds == ["photo"] * 4
+    assert chat_pauses == [20.0, 40.0, 60.0]
 
 
 # ── qte-forecast --check ──────────────────────────────────────────────────

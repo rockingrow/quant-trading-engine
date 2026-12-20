@@ -75,9 +75,40 @@ class WeeklyGap(ForecastBase):
   the easy way, and a class of the same shape works without importing the engine.
 - A line that states a `probability` must state its `baseline`: the same number for
   any price level at the same distance. One without the other is refused.
+- A report may carry a `chart`, described below. The service draws it.
 - Do not name the repository's own package `qte_forecast`. That is this service.
 
 `examples/__forecasts__/inside_bar/` is a complete one-file repository.
+
+### Asking for a chart
+
+A model describes a picture and draws nothing, so its repository needs no plotting library:
+
+```python
+return {
+    "lines": [...],
+    "chart": {
+        "title": "Inverse head and shoulders",
+        "path": [{"time": opened, "price": 4480.3, "label": "Left shoulder"}, ...],
+        "lines": [{"label": "Neckline", "points": [left_neck, right_neck]}],
+        "scenarios": [
+            {"label": "Completes", "price": 4560.2, "probability": 0.82, "baseline": 0.86},
+            {"label": "Breaks", "price": 4453.4, "probability": 0.18, "baseline": 0.14},
+        ],
+    },
+}
+```
+
+| Key | Drawn as |
+| --- | --- |
+| `path` | turning points joined in order, then joined to the last close |
+| `lines` | dashed levels running on past now: one point makes a flat one, two give it a slope |
+| `zones` | shaded price ranges, from `since` on |
+| `scenarios` | two at most: an arrow from the last close to a price, with its chance and baseline |
+
+The charts of one symbol share one picture, described under [What comes out](#what-comes-out).
+Every `time` is the **open time** of a candle. The right-hand side is marked as hypothetical:
+an arrow says where price could go, not by which path or when.
 
 ## When a model runs
 
@@ -110,14 +141,29 @@ only when the ingester's `server_timezone` is right and the broker's day starts 
 candles the feed does not carry stop the service at start-up with the reason.
 
 `QTE_FORECAST__*` in `.env.example` covers the paths, the chats, the time one run may
-take and how long a close waits for the other symbols.
+take and how long a weekly run waits for its other symbols and timeframes.
 
 ## What comes out
 
-- **Telegram.** One message per model, timeframe and close, all symbols together. A
-  symbol with nothing to report is left out, and a close with nothing at all sends
-  nothing. It goes to `QTE_FORECAST__CHAT_IDS`, or to the private chats when that is
-  empty, never to the broadcast one.
+- **Telegram.** What one message holds depends on the schedule:
+
+  | `trigger` | One message is |
+  | --- | --- |
+  | `candle_close` | one finding: one symbol, one timeframe, one picture, sent as soon as it is found |
+  | `weekly` | the whole run: every symbol and timeframe, with one picture per symbol |
+
+  A run with nothing to report sends nothing, and in a weekly one the quiet symbols are left
+  out. A timeframe whose first bar of the week closes later than the others' comes in a
+  message of its own. It goes to `QTE_FORECAST__CHAT_IDS`, or to the private chats when that
+  is empty, never to the broadcast one.
+- **One picture per symbol.** Each model is a column, in the order `config/forecast.toml` lists
+  them, and each column runs from the longest timeframe down. A scheduled message is about one
+  model, so it has one column; `/forecast all` puts every model side by side. One symbol's text
+  is the caption of its picture; with more symbols the pictures follow the text as an album. A
+  picture that cannot be drawn or sent is logged, and the text still goes out. What
+  Telegram puts off is sent again, to the chat that lacks it, up to three times over two
+  to three minutes; a message whose answer was lost is not, since the chat most likely
+  has it.
 - **Redis.** The latest scheduled result of every model, symbol and timeframe, as a
   `ForecastResult` with the moment the next run replaces it (`valid_until`).
 - **The trade's own message**, with `QTE_TELEGRAM__ATTACH_FORECASTS=true`. The private
@@ -137,9 +183,13 @@ From the [operator bot](telegram.md#steering-the-engine-from-telegram):
 /forecast                                 the models, their schedules and parameters
 /forecast FVG XAUUSD                      on the configured parameters
 /forecast FVG XAUUSD min_gap_atr=0.5      one parameter changed, for this run
-/forecast CANDLE_PATTERN XAUUSD H1        on a timeframe the model supports
+/forecast FVG XAUUSD H4                   one timeframe the model supports
 /forecast FVG all                         every symbol the model is configured for
+/forecast all XAUUSD                      every model, in one picture
 ```
+
+With no timeframe, a model runs on every one it is configured for. `all` in place of a model
+takes no parameters, and with a timeframe it leaves out the models that do not support it.
 
 The bot knows no model by itself: names, parameters and refusals all come from the service,
 so a new model needs no change in it. Underneath, the service answers on the NATS subject
@@ -149,7 +199,9 @@ so a new model needs no change in it. Underneath, the service answers on the NAT
 | --- | --- |
 | `ping` | the service, its namespace and its models |
 | `models` | every running model: schedule, symbols, timeframes, parameters |
-| `run` | `{"result": …}` for `model`, `symbol`, and optional `timeframe` and `params`; `{"error": "…"}` when the request cannot be made |
+| `run` | `{"results": […], "image_png": …}` for `model` (or `all`), `symbol`, and optional `timeframe` and `params`; `{"error": "…"}` when the request cannot be made |
+
+`image_png` is the symbol's picture in base64, or `null`. The bot sends it after the text.
 
 A manual run works on any symbol fed at a timeframe the model supports. It does not
 count as the scheduled run and does not replace the stored result.

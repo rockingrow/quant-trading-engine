@@ -74,8 +74,9 @@ parquet = [
 # production dependency: candlesticks with dashed level lines and a right-hand
 # price axis are its whole job, it renders headless on matplotlib's Agg backend,
 # and the alternatives (plotly + kaleido, lightweight-charts) need a browser in
-# the image. Only the runner installs it; without it no chart is drawn and the
-# text message is unaffected. 0.12.10b0 is the project's current release line.
+# the image. The runner installs it, and the forecast service, which draws with the
+# matplotlib it brings; without it no chart is drawn and the text message is
+# unaffected. 0.12.10b0 is the project's current release line.
 charts = [
     "mplfinance>=0.12.10b0",
 ]

@@ -735,10 +735,6 @@ def forecast_models(
 def _model_lines(described: dict[str, Any]) -> list[str]:
     symbols = described.get("symbols") or []
     example = f"/forecast {described.get('name')} {symbols[0] if symbols else 'SYMBOL'}"
-    run_timeframes = described.get("timeframes") or []
-    if len(run_timeframes) > 1:
-        # The service will not guess between several, so the example names one.
-        example += f" {run_timeframes[0]}"
     lines = [
         f"Runs: {escaped(described.get('schedule'))}",
         f"On: {escaped(', '.join(symbols))}",
@@ -764,39 +760,46 @@ def _model_lines(described: dict[str, Any]) -> list[str]:
 
 
 def forecast_results(
-    model_name: str,
+    title: str,
     results: list[ForecastResult],
     problems: list[str],
     namespace: str,
 ) -> Paginator:
-    """The answers of one ``/forecast``, a section per symbol. *problems* are escaped lines."""
+    """The answers of one ``/forecast``, a section each. *problems* are escaped lines."""
+    is_one_model = len({result.model for result in results}) <= 1
     sections: list[Section] = []
     for result in results:
         if result.state is not ForecastState.READY:
             state_text = result.state.value.replace("_", " ").lower()
             problems = [
                 *problems,
-                f"· {escaped(result.symbol)} {escaped(result.timeframe)}: {state_text} — "
-                f"<code>{problem(result.reason)}</code>",
+                f"· {escaped(result.symbol)} {escaped(_asked_series(result, is_one_model))}: "
+                f"{state_text} — <code>{problem(result.reason)}</code>",
             ]
             continue
         sections.append(
             TextSection(
                 finding_rows(result) or ["Nothing to report."],
                 heading=(
-                    f"<b>{escaped(result.symbol)}</b> {escaped(result.timeframe)} · "
+                    f"<b>{escaped(result.symbol)}</b> "
+                    f"{escaped(_asked_series(result, is_one_model))} · "
                     f"{display_moment(result.as_of)}"
                 ),
             )
         )
     footer = ""
-    if results and results[0].params:
+    if is_one_model and results and results[0].params:
         footer = f"<code>{escaped(_params_text(results[0].params))}</code>"
     return Paginator(
-        header(model_name, namespace),
+        header(title, namespace),
         [TextSection(problems, heading=f"{em.WARNING} <b>No forecast</b>"), *sections],
         footer=footer,
     )
+
+
+def _asked_series(result: ForecastResult, is_one_model: bool) -> str:
+    """The timeframe, after the model's name where the title does not hold it."""
+    return result.timeframe if is_one_model else f"{result.model} {result.timeframe}"
 
 
 def usage(
