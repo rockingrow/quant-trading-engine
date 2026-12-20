@@ -10,6 +10,9 @@ on one screen:
 * **Redis**, **Postgres** and **QTE's own NATS** — the stack's own services.
 * **strategy-runner** and **data-ingestion** — a ``ping`` on each service's
   control subject, the same request/reply the Telegram bot uses.
+* **qte-forecast** — the same ``ping``, and only where the service is switched on
+  or answers anyway. It trades nothing, so its absence is a warning, never a
+  failure.
 * **The MT5 ingester** — a separate machine. It is asked nothing: a history
   request is work for it, and there is no ping in its contract. What is read
   instead is the NATS server's own connection list (``/connz`` on the
@@ -37,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -56,6 +60,10 @@ Verdict = Literal["ok", "warn", "fail"]
 
 #: How long a service gets to answer a control ``ping``.
 CONTROL_TIMEOUT_SECONDS = 3.0
+
+#: The Makefile's switch for the forecast container. Read from the environment
+#: like the Makefile reads it, since no service has it as a setting of its own.
+FORECAST_SWITCH = "QTE_FORECAST__ENABLED"
 
 #: How long the NATS monitoring endpoint and the broker's HTTP health get.
 HTTP_TIMEOUT_SECONDS = 3.0
@@ -146,6 +154,7 @@ async def probe_engine_bus() -> list[LinkReport]:
             LinkReport("NATS (QTE)", "fail", f"{endpoint} unreachable ({_describe(failure)})"),
             LinkReport("strategy-runner", "fail", unreachable),
             LinkReport("data-ingestion", "fail", unreachable),
+            *forecast_reports(None, unreachable),
             *await _ingester_reports(None),
         ]
     try:
@@ -154,12 +163,16 @@ async def probe_engine_bus() -> list[LinkReport]:
         ingestion_reply, ingestion_silence = await _control_ping(
             control_bus, subjects.ingestion_control()
         )
+        forecast_reply, forecast_silence = await _control_ping(
+            control_bus, subjects.forecast_control()
+        )
     finally:
         await control_bus.close()
     return [
         LinkReport("NATS (QTE)", "ok", endpoint),
         runner_report(runner_reply, runner_silence),
         ingestion_report(ingestion_reply, ingestion_silence),
+        *forecast_reports(forecast_reply, forecast_silence),
         *await _ingester_reports(ingestion_reply),
     ]
 
@@ -226,6 +239,17 @@ def ingestion_report(reply: dict[str, Any] | None, silence: str) -> LinkReport:
             f"{summary} — {len(awaiting_history)} series still awaiting their history window",
         )
     return LinkReport("data-ingestion", "ok", summary)
+
+
+def forecast_reports(reply: dict[str, Any] | None, silence: str) -> list[LinkReport]:
+    """The optional service's line, or none when it is off and silent."""
+    if reply is not None:
+        models = ", ".join(reply.get("models") or []) or "none"
+        return [
+            LinkReport("qte-forecast", "ok", f"models {models}, namespace {reply.get('namespace')}")
+        ]
+    switched_on = os.environ.get(FORECAST_SWITCH, "").strip().lower() in ("true", "1", "yes", "on")
+    return [LinkReport("qte-forecast", "warn", silence)] if switched_on else []
 
 
 # ── The MT5 ingester ──────────────────────────────────────────────────────
@@ -437,6 +461,7 @@ __all__ = [
     "collect_reports",
     "covers_subject_prefix",
     "exit_code",
+    "forecast_reports",
     "ingestion_report",
     "render_reports",
     "runner_report",

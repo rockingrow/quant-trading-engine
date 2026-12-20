@@ -543,3 +543,105 @@ def test_the_relay_port_is_granted_from_engine_to_broker(render_compose):
         and f"tcp:{broker_port}" in grant["ip"]
     ]
     assert granted, f"no grant lets tag:engine reach tag:broker:{broker_port}"
+
+
+# ── The forecast service ──────────────────────────────────────────────────
+
+#: Secrets of `.env` the forecast container has no use for. It runs private
+#: model code, so what it is never given it can never leak or misuse.
+FORECAST_WITHHELD = {
+    "ALGO_BROKER__TOKEN": "broker-secret",
+    "ALGO_BROKER__NATS_TOKEN": "broker-nats-secret",
+    "QTE_BOT__TELEGRAM_TOKEN": "bot-secret",
+    "QTE_DATA_PROVIDER_API_KEY": "vendor-secret",
+    "QTE_CONTAINER_POSTGRES_DSN": "postgresql+asyncpg://u:database-secret@db/audit",
+    "POSTGRES_PASSWORD": "postgres-secret",
+    "QTE_MT5__NATS_TOKEN": "ingester-secret",
+    "TAILSCALE_AUTHKEY": "tailnet-secret",
+}
+
+
+def test_the_forecast_service_is_off_until_its_profile_is_asked_for(render_compose):
+    assert "qte-forecast" not in render_compose(services_only=True)
+    assert "qte-forecast" in render_compose(profiles=("forecast",), services_only=True)
+
+
+def test_the_forecast_container_is_given_no_credential_it_does_not_use(render_compose):
+    document = render_compose(
+        {**FORECAST_WITHHELD, "QTE_TELEGRAM__BOT_TOKEN": "telegram"}, profiles=("forecast",)
+    )
+    environment = document["services"]["qte-forecast"]["environment"]
+    rendered = json.dumps(environment)
+    for variable, secret in FORECAST_WITHHELD.items():
+        assert environment[variable] == "", variable
+        assert secret not in rendered
+    # What it does use is still there.
+    assert environment["QTE_NATS__TOKEN"] == TAILNET_TOKEN
+    assert environment["QTE_TELEGRAM__BOT_TOKEN"] == "telegram"
+
+
+def test_the_forecast_service_is_fenced_off_from_the_trading_stack(render_compose):
+    services = render_compose(profiles=("forecast",))["services"]
+    forecast = services["qte-forecast"]
+    for service_name, definition in services.items():
+        assert "qte-forecast" not in definition.get("depends_on", {}), service_name
+    assert set(forecast["depends_on"]) == {"redis-cache", "nats"}
+    assert int(forecast["mem_limit"]) <= 512 * 1024 * 1024
+    assert float(forecast["cpus"]) <= 1
+    mounts = {volume["target"]: volume for volume in forecast["volumes"]}
+    assert mounts["/app/__forecasts__"]["read_only"]
+    assert "/app/__strategies__" not in mounts
+    assert forecast["build"]["args"]["PLUGIN_REQUIREMENTS"] == "forecast-requirements.txt"
+
+
+@pytest.mark.parametrize(
+    ("overlay", "environment"),
+    [("docker-compose.prod.yml", "prod"), ("docker-compose.dev.yml", "dev")],
+)
+def test_the_forecast_service_reads_the_namespace_the_overlay_trades(
+    render_compose, overlay, environment
+):
+    """A different QTE_ENV is a different Redis prefix: it would find no candles."""
+    services = render_compose({"QTE_ENV": "dev"}, overlay=overlay, profiles=("forecast",))[
+        "services"
+    ]
+    expected = services["data-ingestion"]["environment"]
+    for variable in ("QTE_ENV", "QTE_STATE__MODE"):
+        assert services["qte-forecast"]["environment"][variable] == expected[variable]
+    assert services["qte-forecast"]["environment"]["QTE_ENV"] == environment
+
+
+def test_a_broken_model_repository_stops_only_a_stack_that_runs_forecasts():
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "FORECAST_PREREQUISITES := $(if $(FORECAST_ACTIVE),forecast-requirements,)" in makefile
+    for target in ("up", "start", "start-prod", "dev", "build", "build-prod"):
+        requirements = makefile.split(f"\n{target}:", 1)[1].split("##", 1)[0].split()
+        assert "$(FORECAST_PREREQUISITES)" in requirements, target
+        assert "forecast-requirements" not in requirements, target
+    # `restart` recreates the trading services and leaves this one alone.
+    restart = makefile.split("\nrestart:", 1)[1].split("\n\n", 1)[0]
+    assert "forecast" not in restart.lower()
+
+
+def test_a_new_secret_in_env_example_must_be_withheld_or_claimed_by_the_forecast_service(
+    render_compose,
+):
+    """env_file hands the container the whole `.env`, so blanking is opt-out."""
+    template = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+    secrets = set(
+        re.findall(
+            r"^#?((?:QTE|ALGO|POSTGRES|TAILSCALE)\w*(?:TOKEN|KEY|PASSWORD|DSN))=", template, re.M
+        )
+    )
+    used = {"QTE_NATS__TOKEN", "QTE_TELEGRAM__BOT_TOKEN", "QTE_TELEGRAM__LOG_BOT_TOKEN"}
+    # Not a credential: the provider list, joined.
+    used.add("QTE_STATE__PROVIDER_KEY")
+    environment = render_compose(profiles=("forecast",))["services"]["qte-forecast"]["environment"]
+    assert secrets - used
+    for variable in secrets - used:
+        assert environment.get(variable) == "", f"{variable} reaches the forecast container"
+
+
+def test_private_models_stay_out_of_the_build_context():
+    ignored = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert {"__strategies__", "__forecasts__"} <= set(ignored)

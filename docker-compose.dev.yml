@@ -31,6 +31,13 @@ services:
     volumes:
       - ./src:/app/src
 
+  qte-forecast:
+    environment:
+      QTE_ENV: dev
+      QTE_STATE__MODE: dev
+    volumes:
+      - ./src:/app/src
+
   market-simulator:
     environment:
       QTE_ENV: dev

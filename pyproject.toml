@@ -89,6 +89,7 @@ qte-strategy-audit = "qte_strategy_audit.main:run"
 qte-strategy-mount = "qte_strategy_audit.mount:run"
 qte-simulator = "qte_simulator.cli:main"
 qte-bot = "qte_bot.main:run"
+qte-forecast = "qte_forecast.main:run"
 
 [dependency-groups]
 dev = [
@@ -115,6 +116,7 @@ packages = [
     "src/qte_strategy_audit",
     "src/qte_simulator",
     "src/qte_bot",
+    "src/qte_forecast",
 ]
 
 # Marks this file as the repository root for `qte_shared.config._find_repo_root()`,

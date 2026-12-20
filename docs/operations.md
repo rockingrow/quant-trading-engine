@@ -36,7 +36,9 @@ State namespace: prod:live:mt5
   [ OK ] Broker           broker-nats-relay:4222: SIGNALS stream holds 0 undelivered signal(s); broker_signal_handler is pulling
 ```
 
-The runner and ingestion answer a `ping` on their control subjects. The MT5
+The runner and ingestion answer a `ping` on their control subjects. So does the
+optional [`qte-forecast`](forecasts.md), listed only while it is switched on and never
+as more than a `[WARN]`: nothing that trades needs it. The MT5
 ingester and the broker are other machines with no ping in their contracts, so
 neither is sent anything: the ingester is read off the NATS server's client
 list (`/connz` — is anyone subscribed to the history request subject), and the

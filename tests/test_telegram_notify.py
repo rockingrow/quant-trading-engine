@@ -11,12 +11,15 @@ and :class:`FakeCycles` for Postgres.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
+from fakeredis.aioredis import FakeRedis
 
 from qte_shared import emoji_constants
+from qte_shared.cache import RedisState
 from qte_shared.config import settings
+from qte_shared.forecasts import ForecastResult, ForecastState, ForecastTrigger
 from qte_shared.models import BrokerSignal, PositionBlock, SignalAction
 from qte_shared.notifications.telegram_sink import (
     ChatTarget,
@@ -26,6 +29,7 @@ from qte_shared.notifications.telegram_sink import (
     parse_chat_targets,
 )
 from qte_strategy_engine.db.repository import TelegramCycleRecord
+from qte_strategy_engine.entry_forecasts import EntryForecasts
 from qte_strategy_engine.telegram_notify import (
     BROADCAST_AUDIENCE,
     PRIVATE_AUDIENCE,
@@ -645,3 +649,160 @@ def test_clipping_a_single_long_line_keeps_the_line_not_just_the_header():
     assert (
         clipped("first line\nsecond line\nthird line", 25) == "first line\nsecond line\n… truncated"
     )
+
+
+# ── The forecasts of the entry ────────────────────────────────────────────
+
+ENTRY_MOMENT = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
+
+
+def stored_forecast(
+    model_name: str = "FVG",
+    *,
+    as_of: datetime = ENTRY_MOMENT - timedelta(days=3),
+    valid_until: datetime | None = ENTRY_MOMENT + timedelta(days=4),
+    label: str = "Gap <1>",
+) -> dict:
+    return ForecastResult(
+        model=model_name,
+        symbol="XAUUSD",
+        timeframe="H1",
+        trigger=ForecastTrigger.SCHEDULE,
+        state=ForecastState.READY,
+        as_of=as_of,
+        valid_until=valid_until,
+        lines=[{"label": label, "price_low": 4010.2}] if label else [],
+    ).model_dump(mode="json")
+
+
+@pytest.fixture
+async def forecast_state() -> RedisState:
+    state = RedisState()
+    state._client = FakeRedis(decode_responses=True)
+    return state
+
+
+async def keep(state: RedisState, *records: dict) -> None:
+    for record in records:
+        await state.set_forecast(record["symbol"], record["model"], record["timeframe"], record)
+
+
+async def test_the_private_message_alone_shows_the_forecasts_of_the_entry(
+    configured_chats, forecast_state
+):
+    await keep(forecast_state, stored_forecast())
+    sink, cycles = FakeSink(), FakeCycles()
+    notifier = TelegramLifecycleNotifier(
+        sink=sink, cycles=cycles, forecasts=EntryForecasts(forecast_state)
+    )
+    record = await notifier.deliver(queued_event(build_signal(SignalAction.LONG)))
+    # What is known later must not be shown as known at the entry.
+    await keep(forecast_state, stored_forecast(label="Replaced"))
+    record = await notifier.deliver(
+        queued_event(build_signal(SignalAction.TP1), delivery_id="delivery-2")
+    )
+    private_body = format_cycle(record, audience=PRIVATE_AUDIENCE)
+    assert "Forecasts at entry:" in private_body
+    assert "FVG H1 · 2026-10-05 12:00 UTC" in private_body
+    assert "Gap &lt;1&gt;  4010.2" in private_body and "Replaced" not in private_body
+    assert "Delivery: sent via nats" in private_body
+    assert "Forecasts" not in format_cycle(record, audience=BROADCAST_AUDIENCE)
+    rendered = boxed(private_body)
+    assert rendered.count("<pre>") == rendered.count("</pre>") == 4
+
+
+async def test_a_retried_entry_keeps_the_forecasts_it_was_made_with(
+    configured_chats, forecast_state
+):
+    await keep(forecast_state, stored_forecast())
+    notifier = TelegramLifecycleNotifier(
+        sink=FakeSink(), cycles=FakeCycles(), forecasts=EntryForecasts(forecast_state)
+    )
+    await notifier.deliver(queued_event(build_signal(SignalAction.LONG), delivery_status="unknown"))
+    await keep(forecast_state, stored_forecast(label="Replaced"))
+    record = await notifier.deliver(queued_event(build_signal(SignalAction.LONG)))
+    [entry_event] = record.events
+    assert entry_event["delivery_status"] == "sent"
+    assert entry_event["forecasts"][0]["lines"][0]["label"] == "Gap <1>"
+
+
+async def test_only_what_was_in_force_at_the_entry_counts(forecast_state):
+    minute = timedelta(minutes=1)
+    await keep(
+        forecast_state,
+        stored_forecast("CURRENT", as_of=ENTRY_MOMENT),
+        # Its successor is being computed in the second the entry is decided.
+        stored_forecast("JUST_REPLACED", valid_until=ENTRY_MOMENT),
+        stored_forecast("EXPIRED", valid_until=ENTRY_MOMENT - 3 * minute),
+        stored_forecast("FROM_THE_FUTURE", as_of=ENTRY_MOMENT + minute),
+        stored_forecast("UNDATED", valid_until=None),
+        stored_forecast("NOTHING_TO_SAY", label=""),
+    )
+    known = await EntryForecasts(forecast_state).known_at("XAUUSD", ENTRY_MOMENT)
+    assert [result["model"] for result in known] == ["CURRENT", "JUST_REPLACED"]
+
+
+async def test_the_trade_message_goes_out_when_the_forecasts_cannot_be_read(configured_chats):
+    class Unreachable(RedisState):
+        async def connect(self):
+            raise ConnectionError("redis is down")
+
+    sink = FakeSink()
+    notifier = TelegramLifecycleNotifier(
+        sink=sink, cycles=FakeCycles(), forecasts=EntryForecasts(Unreachable())
+    )
+    await notifier.deliver(queued_event(build_signal(SignalAction.LONG)))
+    assert len(sink.sent) == 2
+
+
+def test_a_long_forecast_cannot_push_the_message_over_the_limit():
+    event = queued_event(build_signal(SignalAction.LONG))
+    event["forecasts"] = [
+        stored_forecast(f"MODEL_{number}", label="x" * 120) for number in range(40)
+    ]
+    event["forecasts"].append({"schema": "unreadable"})
+    event["inputs"] = {f"input_{number}": number for number in range(400)}
+    record = TelegramCycleRecord(
+        strategy="QTE_EXAMPLE_EMA_ATR", symbol="XAUUSD", signal_uxid=CYCLE_UXID, events=[event]
+    )
+    body = boxed(format_cycle(record, audience=PRIVATE_AUDIENCE, include_raw=True))
+    assert "truncated" in body and len(body) < 4096
+
+
+@pytest.mark.parametrize("undelivered", range(13))
+@pytest.mark.parametrize("label", ["x" * 120, "\N{LARGE GREEN CIRCLE}" * 120])
+def test_the_forecasts_take_only_the_room_a_long_trade_leaves(undelivered, label):
+    """An edit over the limit is refused, and the chat would keep a stale message."""
+    entry = queued_event(build_signal(SignalAction.LONG))
+    entry["inputs"] = {f"input_{number}": number for number in range(400)}
+    actions = [
+        {
+            **queued_event(build_signal(SignalAction.TP1), delivery_id=f"action-{number}"),
+            "delivery_status": "failed" if number < undelivered else "sent",
+            "detail": "x" * 300,
+        }
+        for number in range(12)
+    ]
+
+    def rendered(**forecasts) -> str:
+        record = TelegramCycleRecord(
+            strategy="QTE_EXAMPLE_EMA_ATR",
+            symbol="XAUUSD",
+            signal_uxid=CYCLE_UXID,
+            events=[{**entry, **forecasts}, *actions],
+        )
+        return boxed(format_cycle(record, audience=PRIVATE_AUDIENCE, include_raw=True))
+
+    alone = rendered()
+    stored = [stored_forecast(f"MODEL_{number}", label=label) for number in range(40)]
+    together = rendered(forecasts=stored)
+    if together != alone:
+        assert "Forecasts at entry:" in together
+        assert len(together.encode("utf-16-le")) // 2 <= 4096
+    assert undelivered or "Forecasts at entry:" in together
+
+
+def test_forecasts_are_attached_only_when_asked_for(configured_chats, monkeypatch):
+    assert TelegramLifecycleNotifier(sink=FakeSink(), cycles=FakeCycles())._forecasts is None
+    monkeypatch.setattr(settings.telegram, "attach_forecasts", True)
+    assert TelegramLifecycleNotifier(sink=FakeSink(), cycles=FakeCycles())._forecasts is not None

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A forecast service, `qte-forecast`, that runs private models the way the
+  runner runs strategies.** Repositories are mounted in the git-ignored
+  `__forecasts__/` and publish models through `manifest.py`'s `load_all()`. A
+  model runs on every close of its timeframe or once a week, on the first
+  close at or after a configured weekday and time; `config/forecast.toml`
+  overrides its symbols, timeframes, schedule and parameters. Results go to
+  the private Telegram chats, one message per close for all symbols, and the
+  latest of each series is kept in Redis. A stated probability must carry its
+  baseline. The service sends no orders and has no tables. See
+  `docs/forecasts.md`.
+- **Its container, off until `QTE_FORECAST__ENABLED=true`.** It has its own
+  memory and CPU limits, a read-only mount, its models' dependencies in its own
+  image, and none of the broker, bot, vendor or database credentials. Nothing
+  depends on it. `make forecast-config`, `forecast-mount`, `forecast-check` and
+  `forecast-restart` manage it, and `make status` reports it as a warning at
+  worst.
+- **`/forecast MODEL SYMBOL` in the operator bot** runs a model on request, with
+  its parameters written as `name=value`; bare, it lists the models and what
+  each one takes.
+- **`QTE_TELEGRAM__ATTACH_FORECASTS`** (off by default) adds to a position's
+  private message the forecasts in force on its symbol when it was opened.
+
 ### Fixed
 
 - **The test suite runs again with `redis` 8.2.** `fakeredis` 2.38 could not

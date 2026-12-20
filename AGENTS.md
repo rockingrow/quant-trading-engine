@@ -93,6 +93,7 @@ make db-upgrade     # Alembic; there is no init script
 make costs          # write config/costs.toml — what a replay charges a fill, per symbol
 make backtest STRATEGY=QTE_EXAMPLE_EMA_ATR SYMBOL=XAUUSD TF=M15 FILE=data/parquet/tiingo/XAUUSD_M15.parquet
 make chart REPORT=data/reports/<file>.json
+make forecast-check # load __forecasts__/ and config/forecast.toml, print what would run
 make demo-signal   # fire a demo open cycle at the broker, Telegram only [STRATEGY=] [SYMBOL=]
 make help           # every target, one line each
 ```
@@ -137,9 +138,9 @@ package; never scan from the repository root.
 | The runner's collaborators: the signal outbox, restore/stale/orphan, warm-up and catch-up, the control plane; what they share | `src/qte_strategy_engine/{delivery,recovery,history_sync,control_plane,runner_context,slot}.py`, `tests/test_runner_collaborators.py` |
 | The broker's resting stop/target fills, inferred from closed bars and booked without sending (`bracket_filled`, `QTE_RUNNER__BRACKET_WATCH`) | `src/qte_shared/strategies/brackets.py`, `src/qte_strategy_engine/bracket_watch.py`, `tests/test_{brackets,bracket_watch}.py` |
 | Outbox statuses and the transitions `mark_delivery` allows | `src/qte_strategy_engine/delivery_status.py`, `tests/test_delivery_status.py` |
-| `make status` / `qte-control status`: read-only probes of Redis, Postgres, NATS, runner, ingestion, MT5 ingester, broker | `src/qte_strategy_engine/connectivity.py`, `tests/test_connectivity.py` |
+| `make status` / `qte-control status`: read-only probes of Redis, Postgres, NATS, runner, ingestion, forecast service, MT5 ingester, broker | `src/qte_strategy_engine/connectivity.py`, `tests/test_connectivity.py` |
 | `make demo-signal` / `qte-control demo-signal`: one open cycle per mounted strategy on the broker's demo subject (Telegram only, never a worker) | `src/qte_strategy_engine/demo_signal.py`, `tests/test_demo_signal.py` |
-| Operator's Telegram bot: the thirteen commands, tables | `src/qte_bot/`, `QTE_BOT__*` |
+| Operator's Telegram bot: the fourteen commands, tables | `src/qte_bot/`, `QTE_BOT__*` |
 | The bot's one pagination pattern: screen-sized pages, Prev/Next, for every listing | `src/qte_bot/pagination.py`, `tests/test_bot_pagination.py` |
 | `/demo`, `/mapping`, `/provider`: the drill run from the chat, and the two configuration files read back | `fire_demo`/`show_mapping`/`show_providers` in `src/qte_bot/handlers.py`, `tests/test_bot_demo.py`, `tests/test_bot_config.py` |
 | `/strategies`: the mount scanned on disk, each folder's `BUNDLE_VERSION.json` and published strategies, one box per folder | `src/qte_bot/mounts.py`, `presenters.strategy_bundles`, `tests/test_bot_strategies.py` |
@@ -148,6 +149,12 @@ package; never scan from the repository root.
 | Telegram position-lifecycle message: one per cycle, edited in place | `src/qte_strategy_engine/telegram_notify.py` |
 | Telegram Bot API calls, chat/topic ids, ERROR forwarding, service UP/DOWN | `src/qte_shared/notifications/`, `TelegramSettings` in `src/qte_shared/config.py`, `QTE_TELEGRAM__*` in `.env.example` |
 | Every glyph shown to a reader, named once (the same table `algo-trading-broker` keeps) | `src/qte_shared/emoji_constants.py` |
+| Forecast models: the contract, the result other services read | `src/qte_shared/forecasts/`, `examples/__forecasts__/`, `docs/forecasts.md` |
+| The forecast service: discovery in `__forecasts__/`, schedules, parameters, `config/forecast.toml`, the live loop and its control plane | `src/qte_forecast/`, `config/forecast.example.toml`, `tests/test_forecast_{contract,service}.py` |
+| The `qte-forecast` container: the `forecast` profile, its blanked credentials, `QTE_FORECAST__ENABLED`, `make forecast-*`, `deploy/forecast-requirements.txt` | `docker-compose.yml`, `Dockerfile` (`PLUGIN_REQUIREMENTS`), `Makefile`, `tests/test_compose_configuration.py` |
+| `/forecast`, and the forecasts shown in a trade's private message (`QTE_TELEGRAM__ATTACH_FORECASTS`) | `run_forecast` in `src/qte_bot/handlers.py`, `src/qte_strategy_engine/entry_forecasts.py`, `tests/test_bot_forecast.py` |
+| A forecast as chat rows, for all three posters | `src/qte_shared/forecasts/rendering.py` |
+| Importing a plugin file by path, for strategies and forecasts alike | `src/qte_shared/plugin_import.py` |
 | Backtest replay, fills, metrics, reports | `src/qte_backtest/{replay,execution,metrics,report,diagnostics}.py` |
 | What a replay charges a fill, per symbol and per account type (`--cost-profile`) | `src/qte_backtest/costs.py`, `config/costs.example.toml` |
 | Parquet history: download to `data/parquet/<source>/`, read one file | `src/qte_backtest/{downloader,data_store}.py` |
@@ -163,14 +170,15 @@ package; never scan from the repository root.
 
 CLI entry points: `qte-backtest`, `qte-ingestion`, `qte-strategy-runner`,
 `qte-control`, `qte-strategy-audit`, `qte-strategy-mount`, `qte-simulator`,
-`qte-bot`.
+`qte-bot`, `qte-forecast`.
 
 `README.md` is the landing page only — quick start, architecture, an index of
 `docs/`. The operator guides live in `docs/`; run `rg -n '^#{1,3} ' docs/<file>.md`
 for a guide's section index, then read only that range.
 
 Do not scan `.venv/`, `uv.lock`, caches, or generated data under `data/csv/`,
-`data/parquet/`, `data/reports/`. Treat `__strategies__/` as private and out of
+`data/parquet/`, `data/reports/`. Treat `__strategies__/` and
+`__forecasts__/` as private and out of
 scope unless the task targets it explicitly; read
 `__strategies__/_boilerplate/` or `examples/__strategies__/` when you only need
 the plugin shape.
@@ -178,7 +186,7 @@ the plugin shape.
 ## Architecture invariants
 
 - `qte_shared` must not import another service, and no service may import a
-  sibling except through it. One package now ships all six, so nothing in the
+  sibling except through it. One package now ships them all, so nothing in the
   resolver enforces this any more — `tests/test_packaging.py` reads the
   imports themselves instead. The one allowed exception is listed there.
   Anything two services both need belongs in `qte_shared`; anything only one of

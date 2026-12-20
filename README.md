@@ -188,6 +188,7 @@ Everything beyond the quick start lives under [`docs/`](docs/).
 | Document | What is inside |
 | --- | --- |
 | [Writing and deploying strategies](docs/strategies.md) | The one-method-per-action interface, manifests and discovery, `make strategy-mount`, skipping a bundle, `DISABLED`, `BUNDLE_VERSION.json`, and the strategy audit |
+| [Writing and running forecast models](docs/forecasts.md) | The `qte-forecast` service: the model contract, schedules, `config/forecast.toml`, what it sends |
 | [Mapping and sizing](docs/mapping-and-sizing.md) | `config/strategies_mapping.toml`, risk-based sizing, trade cycles and the account-wide position ceiling |
 | [Backtesting](docs/backtesting.md) | Downloading history, running a replay, cost profiles, the report and its dashboard |
 | [Simulator walkthrough](docs/simulator.md) | Rehearsing the whole live path on one machine with no vendor key |

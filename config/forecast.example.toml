@@ -1,0 +1,30 @@
+# Which forecast model runs, on what, and when. Copy to config/forecast.toml,
+# which is git-ignored; QTE_FORECAST__CONFIG_FILE points somewhere else.
+#
+# With no file, every model mounted in __forecasts__/ runs on its own defaults.
+# With one, only the models listed here run. Every key below is optional and
+# overrides what the model declares. Anything that cannot run — an unknown
+# model, a timeframe it does not support, candles the feed does not carry —
+# stops the service at start-up with the reason.
+
+[models.QTE_EXAMPLE_INSIDE_BAR]
+enabled = true
+# Default: every symbol the feed carries at the timeframe. The timeframe has to
+# be listed for the symbol in config/data_providers/<provider>.toml.
+symbols = ["XAUUSD"]
+timeframes = ["M15"]
+trigger = "candle_close"
+
+[models.QTE_EXAMPLE_INSIDE_BAR.params]
+minimum_range = 0.0
+
+# A weekly model runs on the first candle that closes at or after the moment,
+# once a week, and up to grace_hours late (default 30): a holiday Monday opens
+# late, and a service that was down catches up.
+#
+# [models.MY_WEEKLY_MODEL]
+# trigger = "weekly"
+# weekday = "MON"
+# time = "00:00"
+# timezone = "UTC"
+# grace_hours = 30

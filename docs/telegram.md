@@ -41,6 +41,7 @@ to the chats, and fill in `.env`:
 | `QTE_TELEGRAM__BOT_TOKEN` | The bot. Empty switches the whole feature off. |
 | `QTE_TELEGRAM__BROADCAST_CHAT_IDS` | The position: side, symbol, price, levels, action timeline. |
 | `QTE_TELEGRAM__PRIVATE_CHAT_IDS` | The above plus the strategy name, the cycle id and how delivery went. |
+| `QTE_TELEGRAM__ATTACH_FORECASTS` | Adds to the private message what the [forecast models](forecasts.md) said about the symbol at the entry. Off by default. |
 | `QTE_TELEGRAM__TIMEZONE` | Display zone for the timestamps. Moves nothing about trading. |
 
 **An empty chat list sends nothing to that audience** — which is how you run
@@ -165,7 +166,7 @@ never stops a service from stopping.
 
 ## Steering the engine from Telegram
 
-The notifications above are one-way. The bot is the other half: thirteen commands
+The notifications above are one-way. The bot is the other half: fourteen commands
 for looking at a running engine and steering it, shaped after
 `algo-trading-broker`'s own bot so the two read alike — the same monospace
 tables, the same Prev/Next paging, the same confirmation in front of anything
@@ -191,6 +192,7 @@ because only one process may poll `getUpdates` for a token at a time.
 | `/provider` | Each data provider's plan: the symbols it feeds, their market and timeframes, and the vendor's own knobs |
 | `/positions` | What is open: symbol, timeframe, strategy, `signal_uxid`, opened |
 | `/closed` | Positions that are over, newest first, paged |
+| `/forecast MODEL SYMBOL` | Runs a [forecast model](forecasts.md#asking-by-hand) now; bare, it lists the models and their parameters |
 | `/flat all \| SYMBOL \| STRATEGY` | Closes positions, after a confirmation |
 | `/prevent all \| SYMBOL \| STRATEGY` | Stops deciding — on closed bars and on ticks |
 | `/allow all \| SYMBOL \| STRATEGY` | Resumes deciding |

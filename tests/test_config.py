@@ -68,6 +68,7 @@ def test_src_holds_the_services_and_nothing_else():
     assert members == [
         "qte_backtest",
         "qte_bot",
+        "qte_forecast",
         "qte_ingestion",
         "qte_shared",
         "qte_simulator",

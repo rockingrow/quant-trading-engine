@@ -307,6 +307,55 @@ services:
       args: {QTE_EXTRAS: "bot"}
     command: ["qte-bot"]
 
+  # The forecast service (src/qte_forecast): runs the private models mounted in
+  # __forecasts__/ on closed candles and posts what they say. docs/forecasts.md.
+  #
+  # Opt in with QTE_FORECAST__ENABLED=true in .env, which puts the `forecast`
+  # profile on the compose calls the Makefile builds. Nothing depends on this
+  # service, and it waits for neither Postgres nor the migrations: it reads
+  # candles from Redis and NATS and owns no table.
+  #
+  # It runs somebody's model beside a live book, so it is fenced in twice. The
+  # credentials it has no use for are blanked here, because env_file would
+  # otherwise hand it the whole .env -- the broker's first of all. And it has a
+  # memory and CPU ceiling, so a model that runs away is killed on its own
+  # instead of starving the runner.
+  #
+  # Docker's default ten-second stop is enough: there is no ownership claim to
+  # release, and a kill in the middle of a send costs one repeated message.
+  qte-forecast:
+    <<: *app
+    profiles: ["forecast"]
+    environment:
+      <<: *container-envs
+      ALGO_BROKER__TOKEN: ""
+      ALGO_BROKER__NATS_TOKEN: ""
+      ALGO_BROKER__NATS_URL: ""
+      QTE_BOT__TELEGRAM_TOKEN: ""
+      QTE_DATA_PROVIDER_API_KEY: ""
+      QTE_MT5__NATS_TOKEN: ""
+      QTE_POSTGRES__DSN: ""
+      QTE_POSTGRES__PASSWORD: ""
+      POSTGRES_PASSWORD: ""
+      QTE_CONTAINER_POSTGRES_DSN: ""
+      TAILSCALE_AUTHKEY: ""
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # httpx, for Telegram. The models' own dependencies come from their own
+      # frozen file (`make forecast-requirements`), never from the strategies'.
+      args: {QTE_EXTRAS: "broker", PLUGIN_REQUIREMENTS: "forecast-requirements.txt"}
+    command: ["qte-forecast"]
+    volumes:
+      - ./__forecasts__:/app/__forecasts__:ro
+      - ./config:/app/config:ro
+      - ./logs:/app/logs
+    depends_on:
+      redis-cache: {condition: service_healthy}
+      nats: {condition: service_started}
+    mem_limit: 512m
+    cpus: 1.0
+
   # The dev-only market data simulator.
   #
   # Opt in with the dev profile (`make dev`). The in-process environment

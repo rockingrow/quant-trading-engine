@@ -50,11 +50,20 @@ TAILSCALE_ACTIVE := $(if $(filter true 1 yes on,$(TAILSCALE_ENABLED)),1,)
 TELEGRAM_BOT_ENABLED := $(shell sed -n 's/^QTE_BOT__ENABLED=//p' .env 2>/dev/null | tail -n1 | sed 's/[[:space:]]*\#.*//' | tr -d '\r"' | tr -d "' " | tr '[:upper:]' '[:lower:]')
 TELEGRAM_BOT_ACTIVE := $(if $(filter true 1 yes on,$(TELEGRAM_BOT_ENABLED)),1,)
 
-COMPOSE_PROFILE := $(if $(TAILSCALE_ACTIVE),--profile tailscale,)$(if $(TELEGRAM_BOT_ACTIVE), --profile bot,)
+# The forecast service is opt-in the same way: QTE_FORECAST__ENABLED=true in
+# .env (default false) puts the `forecast` profile on the compose calls below.
+FORECAST_ENABLED := $(shell sed -n 's/^QTE_FORECAST__ENABLED=//p' .env 2>/dev/null | tail -n1 | sed 's/[[:space:]]*\#.*//' | tr -d '\r"' | tr -d "' " | tr '[:upper:]' '[:lower:]')
+FORECAST_ACTIVE := $(if $(filter true 1 yes on,$(FORECAST_ENABLED)),1,)
+
+COMPOSE_PROFILE := $(if $(TAILSCALE_ACTIVE),--profile tailscale,)$(if $(TELEGRAM_BOT_ACTIVE), --profile bot,)$(if $(FORECAST_ACTIVE), --profile forecast,)
 # Named explicitly where a target lists its services (`start-prod`): naming a
 # service is what enables its profile there.
 TAILSCALE_SERVICES := $(if $(TAILSCALE_ACTIVE),tailscale broker-nats-relay,)
 TELEGRAM_BOT_SERVICES := $(if $(TELEGRAM_BOT_ACTIVE),telegram-bot,)
+FORECAST_SERVICES := $(if $(FORECAST_ACTIVE),qte-forecast,)
+# A prerequisite of the start targets only while the service is on, so a model
+# repository that does not resolve can never stop a stack that does not run it.
+FORECAST_PREREQUISITES := $(if $(FORECAST_ACTIVE),forecast-requirements,)
 
 # Passed explicitly so the switch is authoritative over whatever the shell
 # happens to export.
@@ -237,6 +246,80 @@ strategies: ## List what the mounted strategy repo publishes
 		from qte_shared.strategies.plugin_loader import load_strategies; \
 		[print(e.name, 'from', e.source) for e in load_strategies(settings.engine.strategies_dir)]"
 
+##@ Forecasts
+
+# ── Forecast models ─────────────────────────────────────────────────────
+#
+# __forecasts__/ holds model repositories the way __strategies__/ holds strategy
+# repositories, and their dependencies follow the same route: declared in each
+# repository's pyproject.toml, resolved together against the engine's own
+# uv.lock, installed into the one image that imports them. There is no mount
+# record and no audit verdict to keep: a model that does not load is left out
+# and named by `make forecast-check`.
+
+FORECASTS_DIR := __forecasts__
+# `_`-prefixed folders are templates, which the loader skips as well.
+FORECAST_MANIFESTS := $(filter-out $(FORECASTS_DIR)/_%,$(wildcard $(FORECASTS_DIR)/*/pyproject.toml))
+# The versions the engine is locked to. Both targets below constrain the models'
+# dependencies with them, so a host check and the image run the same resolution,
+# and a model repository's own lockfile never moves a package the engine ships.
+engine_pins = uv export --frozen --no-dev --all-extras --no-emit-project --no-hashes --format requirements-txt
+
+forecast-config: ## Copy the forecast configuration template into place (never overwrites)
+	@if [ -f config/forecast.toml ]; then \
+		echo "config/forecast.toml exists - leaving it alone"; \
+	else \
+		sed -e '/^[ \t]*#/d' config/forecast.example.toml | cat -s | sed -e '/./,$$!d' > config/forecast.toml; \
+		echo "Wrote config/forecast.toml (git-ignored, comments stripped) - list the models you want to run in it"; \
+	fi
+
+forecast-mount: ## Install every mounted model repo's deps into this venv, then check the models
+	@set -e; \
+	set --; \
+	for manifest in $(FORECAST_MANIFESTS); do set -- "$$@" -r "$$manifest"; done; \
+	if [ "$$#" -gt 0 ]; then \
+		mkdir -p deploy; \
+		$(engine_pins) > deploy/.engine-pins.txt; \
+		uv pip install "$$@" -c deploy/.engine-pins.txt; \
+	fi; \
+	uv run --no-sync qte-forecast --check
+
+forecast-check: ## Load the mounted models and config/forecast.toml, and print what would run
+	uv run --no-sync qte-forecast --check
+
+forecast-requirements: ## Freeze every mounted model repo's deps into deploy/
+	@set -e; \
+	mkdir -p deploy; \
+	if [ -z "$(FORECAST_MANIFESTS)" ]; then \
+		: > deploy/forecast-requirements.txt; \
+		echo "No model repo with a pyproject.toml under $(FORECASTS_DIR)/ - nothing to freeze"; \
+		exit 0; \
+	fi; \
+	$(engine_pins) > deploy/.engine-pins.txt; \
+	if ! uv pip compile $(FORECAST_MANIFESTS) -c deploy/.engine-pins.txt \
+		--python-platform linux --python-version 3.13 \
+		--no-header --no-annotate --quiet -o deploy/.forecast-requirements.txt; then \
+		echo "The forecast models' dependencies do not resolve. The rest of the stack does" >&2; \
+		echo "not need them: set QTE_FORECAST__ENABLED=false in .env to start without it." >&2; \
+		exit 1; \
+	fi; \
+	mv deploy/.forecast-requirements.txt deploy/forecast-requirements.txt; \
+	echo "Wrote deploy/forecast-requirements.txt from: $(FORECAST_MANIFESTS)"
+
+# The models are a mounted volume read at start, so a pulled repository or an
+# edited config/forecast.toml needs the process again and nothing else. Its own
+# target, so that updating a forecast never touches the runner.
+forecast-restart: ## Recreate only the forecast service on the running stack
+ifeq ($(FORECAST_ACTIVE),1)
+	@$(MAKE) --no-print-directory restart-preflight forecast-requirements
+	@$(resolve_qte_project) \
+	$(require_running_project) \
+	$(resolve_compose_files) \
+	docker compose -p "$$project" "$$@" up -d --build --no-deps --force-recreate qte-forecast
+else
+	@echo "The forecast service is off (QTE_FORECAST__ENABLED is not true in .env)" >&2; exit 1
+endif
+
 ##@ Market data
 
 # What a provider is asked to feed — symbols, their markets and timeframes, and
@@ -314,11 +397,11 @@ market-plan: ## Fail unless every configured provider has its plan file
 # compose has no "all but one" flag — the list is every buildable service a
 # production stack runs, which is everything except the dev-only simulator and
 # the one-shot audit tool.
-build: strategy-requirements ## Rebuild every service image, in every profile
+build: strategy-requirements $(FORECAST_PREREQUISITES) ## Rebuild every service image, in every profile
 	docker compose --profile "*" build
 
-build-prod: strategy-requirements ## Rebuild every production service image (no dev simulator)
-	docker compose build db-migrate data-ingestion strategy-runner telegram-bot
+build-prod: strategy-requirements $(FORECAST_PREREQUISITES) ## Rebuild every production service image (no dev simulator)
+	docker compose build db-migrate data-ingestion strategy-runner telegram-bot qte-forecast
 
 # Every image runs as uid 10001 (`USER qte`), and the Dockerfile chowns /app to
 # it at build time — but a bind mount replaces that directory with the host's,
@@ -362,10 +445,10 @@ chart-directory: ## Let the runner write its position charts on the host
 		echo "Could not prepare data/chart_png/ - local chart copies may fail" >&2; \
 	fi
 
-up: market-plan strategy-requirements log-directory chart-directory ## Start the application stack without the dev simulator
+up: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory ## Start the application stack without the dev simulator
 	docker compose $(COMPOSE_PROFILE) up -d --build
 
-start: market-plan strategy-requirements log-directory chart-directory ## Start app images; migration completes before apps boot
+start: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory ## Start app images; migration completes before apps boot
 	docker compose $(COMPOSE_PROFILE) up -d --build
 	@echo "Stack is up. Data-ingestion / strategy-runner block until db-migrate exits 0."
 	@echo "For the simulator and source mounts, use make dev."
@@ -376,8 +459,8 @@ start: market-plan strategy-requirements log-directory chart-directory ## Start 
 # environment and falls back to dev, which is a different namespace.
 PROD_COMPOSE_FILES := -f docker-compose.yml -f docker-compose.prod.yml
 
-start-prod: owner-preflight market-plan strategy-requirements log-directory chart-directory ## Build and start production services with QTE_ENV=prod
-	docker compose $(PROD_COMPOSE_FILES) up -d --build db-migrate data-ingestion strategy-runner $(TAILSCALE_SERVICES) $(TELEGRAM_BOT_SERVICES)
+start-prod: owner-preflight market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory ## Build and start production services with QTE_ENV=prod
+	docker compose $(PROD_COMPOSE_FILES) up -d --build db-migrate data-ingestion strategy-runner $(TAILSCALE_SERVICES) $(TELEGRAM_BOT_SERVICES) $(FORECAST_SERVICES)
 
 # ── Acting on the stack that is actually running ────────────────────────
 #
@@ -578,11 +661,11 @@ restart: restart-preflight market-plan strategy-requirements log-directory chart
 
 DEV_COMPOSE := -f docker-compose.yml -f docker-compose.dev.yml --profile dev $(COMPOSE_PROFILE)
 
-dev: market-plan strategy-requirements log-directory chart-directory ## `start` with src/ bind-mounted for live editing
+dev: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory ## `start` with src/ bind-mounted for live editing
 	docker compose $(DEV_COMPOSE) up -d --build
 
 dev-restart: ## Reload ingestion and runner code, preserving the simulator clock
-	docker compose $(DEV_COMPOSE) restart data-ingestion strategy-runner
+	docker compose $(DEV_COMPOSE) restart data-ingestion strategy-runner $(FORECAST_SERVICES)
 
 # Streams until interrupted. SERVICE narrows it to one container — the way to
 # watch a single process now that the services only run in compose:
@@ -594,7 +677,7 @@ logging: ## Stream the whole stack's logs live, newest lines only (SERVICE= narr
 	docker compose logs -f --tail=0 --timestamps $(SERVICE)
 
 nuke: ## Stop the stack and DELETE its volumes (audit trail included)
-	docker compose --profile tailscale down -v
+	docker compose --profile "*" down -v
 
 # The image's containerboot puts tailscaled's socket at /tmp/tailscaled.sock,
 # not where the CLI looks by default. A node that has not logged in yet fails
@@ -752,7 +835,7 @@ sim-watch: ## Tail closed candles and emitted signals on NATS
 # Either app container will do: both get the same environment, and the probe
 # opens its own connections. `--profile "*"` so the table lists the tailnet
 # and bot containers whatever the switches say today.
-status: ## Containers, then every link: Redis, Postgres, NATS, runner, ingestion, MT5 ingester, broker
+status: ## Containers, then every link: Redis, Postgres, NATS, runner, ingestion, forecasts, MT5 ingester, broker
 	@docker compose --profile "*" ps --all
 ifeq ($(TAILSCALE_ACTIVE),1)
 	@echo
@@ -852,6 +935,7 @@ owner-preflight:
 .PHONY: help install install-dev lock test lint format check tiingo mt5 binance simulator market-plan \
 	build build-prod log-directory chart-directory up start stop down restart restart-preflight dev dev-restart logs logging logging-broker nuke tailscale-status \
 	strategy-mount strategy-audit strategy-requirements strategy-test strategies audit audit-strict strategy-mapping \
+	forecast-config forecast-mount forecast-check forecast-requirements forecast-restart \
 	db-upgrade db-downgrade db-revision db-current db-history db-check \
 	download backtest chart doc-reference reports csv-import costs \
 	sim sim-status sim-replay warmup warmup-cache sim-bar bar signal sim-walk sim-stop sim-reset sim-watch \

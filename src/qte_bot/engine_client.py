@@ -42,6 +42,7 @@ from qte_shared.bar_gate import BAR_GATE_FLAG, BarGate
 from qte_shared.bus import CONTROL_ERROR_KEY, NatsBus, Subjects, is_control_failure
 from qte_shared.cache import RedisState
 from qte_shared.config import market_data_plan, provider_market_data_plan, settings
+from qte_shared.forecasts import ForecastResult
 from qte_shared.logging_setup import get_logger
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
 from qte_shared.strategies.mapping import SymbolMapping
@@ -74,6 +75,7 @@ class EngineClient:
         positions: OpenPositionRepository | None = None,
         request_timeout: float = 5.0,
         flat_timeout: float = 30.0,
+        forecast_timeout: float = 45.0,
     ) -> None:
         self._bus = bus or NatsBus(name="qte-bot")
         self._state = state or RedisState()
@@ -82,6 +84,7 @@ class EngineClient:
         self._subjects = Subjects()
         self._request_timeout = request_timeout
         self._flat_timeout = flat_timeout
+        self._forecast_timeout = forecast_timeout
         # One drill at a time per bot process. Two concurrent runs would drive
         # the same strategies over the same synthetic bars for no extra
         # coverage and put every card into the channel twice.
@@ -332,6 +335,42 @@ class EngineClient:
             {"action": "flush", "symbols": symbols},
             timeout=self._flat_timeout,
         )
+
+    # ── Forecasts ─────────────────────────────────────────────────────
+
+    async def forecast_models(self) -> list[dict[str, Any]] | None:
+        """Every running model, as the forecast service describes it."""
+        reply = await self._request(self._subjects.forecast_control(), {"action": "models"})
+        return None if reply is None else list(reply.get("models") or [])
+
+    async def run_forecast(
+        self, model_name: str, symbol: str, timeframe: str | None, params: dict[str, str]
+    ) -> ForecastResult | str | None:
+        """One manual run: its result, or the reason the service refused the request.
+
+        Values travel as they were typed. The service reads them against the
+        model's own declaration, so a new model needs nothing changed here.
+        """
+        reply = await self._request(
+            self._subjects.forecast_control(),
+            {
+                "action": "run",
+                "model": model_name,
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "params": params,
+            },
+            timeout=self._forecast_timeout,
+        )
+        if reply is None:
+            return None
+        if "error" in reply:
+            return str(reply["error"])
+        try:
+            return ForecastResult.model_validate(reply.get("result"))
+        except ValueError as failure:
+            log.warning("Unreadable forecast for %s %s: %s", model_name, symbol, failure)
+            return "the service answered with a result this bot cannot read; deploy both together"
 
     # ── Internals ─────────────────────────────────────────────────────
 

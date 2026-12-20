@@ -30,6 +30,8 @@ from qte_bot.pagination import (
 from qte_bot.tables import marked
 from qte_shared import emoji_constants as em
 from qte_shared.config import settings
+from qte_shared.forecasts import ForecastResult, ForecastState
+from qte_shared.forecasts.rendering import display_moment, finding_rows
 from qte_shared.market_data_plan import MarketDataPlan
 from qte_shared.notifications.telegram_sink import clipped
 from qte_shared.strategies.mapping import SymbolMapping
@@ -43,6 +45,11 @@ NO_RUNNER = (
 NO_INGESTION = (
     f"{em.WARNING} Ingestion did not answer. It may be down, or wired to another book — "
     "this bot is on <code>{namespace}</code>."
+)
+
+NO_FORECAST = (
+    f"{em.WARNING} No forecast service answered. It is optional: QTE_FORECAST__ENABLED=true in "
+    ".env starts it with the stack. This bot is on <code>{namespace}</code>."
 )
 
 
@@ -704,6 +711,90 @@ def demo_result(
     return Paginator(
         title,
         [TextSection(problems), TextSection(fired_entries), TextSection(closing_notes)],
+        footer=footer,
+    )
+
+
+# ── Forecasts ─────────────────────────────────────────────────────────────
+
+
+def forecast_models(
+    models: list[dict[str, Any]], namespace: str, *, refusal: str = ""
+) -> Paginator:
+    """What can be run and how to ask for it, straight from what each model declares."""
+    headline = header("Forecast models", namespace)
+    return Paginator(
+        f"{headline}\n\n{refusal}" if refusal else headline,
+        [
+            TextSection(_model_lines(described), heading=f"<b>{escaped(described.get('name'))}</b>")
+            for described in models
+        ],
+    )
+
+
+def _model_lines(described: dict[str, Any]) -> list[str]:
+    symbols = described.get("symbols") or []
+    example = f"/forecast {described.get('name')} {symbols[0] if symbols else 'SYMBOL'}"
+    run_timeframes = described.get("timeframes") or []
+    if len(run_timeframes) > 1:
+        # The service will not guess between several, so the example names one.
+        example += f" {run_timeframes[0]}"
+    lines = [
+        f"Runs: {escaped(described.get('schedule'))}",
+        f"On: {escaped(', '.join(symbols))}",
+        f"Timeframes: {escaped(', '.join(described.get('supported_timeframes') or []))}",
+        f"<code>{escaped(example)}</code>",
+    ]
+    configured = described.get("params") or {}
+    for parameter in described.get("parameters") or []:
+        label = parameter.get("name")
+        notes = [str(parameter.get("type"))]
+        if parameter.get("choices"):
+            notes.append("one of " + ", ".join(str(choice) for choice in parameter["choices"]))
+        for bound, word in (("minimum", "from"), ("maximum", "to")):
+            if parameter.get(bound) is not None:
+                notes.append(f"{word} {parameter[bound]}")
+        if parameter.get("description"):
+            notes.append(str(parameter["description"]))
+        lines.append(
+            f"· <code>{escaped(label)}={escaped(configured.get(label))}</code> "
+            f"{escaped(', '.join(notes))}"
+        )
+    return lines
+
+
+def forecast_results(
+    model_name: str,
+    results: list[ForecastResult],
+    problems: list[str],
+    namespace: str,
+) -> Paginator:
+    """The answers of one ``/forecast``, a section per symbol. *problems* are escaped lines."""
+    sections: list[Section] = []
+    for result in results:
+        if result.state is not ForecastState.READY:
+            state_text = result.state.value.replace("_", " ").lower()
+            problems = [
+                *problems,
+                f"· {escaped(result.symbol)} {escaped(result.timeframe)}: {state_text} — "
+                f"<code>{problem(result.reason)}</code>",
+            ]
+            continue
+        sections.append(
+            TextSection(
+                finding_rows(result) or ["Nothing to report."],
+                heading=(
+                    f"<b>{escaped(result.symbol)}</b> {escaped(result.timeframe)} · "
+                    f"{display_moment(result.as_of)}"
+                ),
+            )
+        )
+    footer = ""
+    if results and results[0].params:
+        footer = f"<code>{escaped(_params_text(results[0].params))}</code>"
+    return Paginator(
+        header(model_name, namespace),
+        [TextSection(problems, heading=f"{em.WARNING} <b>No forecast</b>"), *sections],
         footer=footer,
     )
 
