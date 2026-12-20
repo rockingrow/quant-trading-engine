@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **The test suite runs again with `redis` 8.2.** `fakeredis` 2.38 could not
+  build its fake client on top of `redis` 8.2.0 and raised an `AttributeError`,
+  so every test that uses a fake Redis failed. The development dependency is
+  now `fakeredis` 2.41 or newer. Nothing a service installs has changed.
+
 ## [1.0.1] - 2026-12-18
 
 ### Added
