@@ -47,7 +47,7 @@ one line per model:
 ```toml
 [forecasts.my-forecasts]
 FVG = true
-CHART_PATTERN = false
+HEAD_AND_SHOULDERS = false
 ```
 
 A model passes when its manifest imports, it meets the contract (an alias that fits a chat

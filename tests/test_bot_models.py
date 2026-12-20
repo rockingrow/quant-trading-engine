@@ -56,7 +56,7 @@ def make_repository(
 def mounted(repository_name: str = "real-forecasts", **overrides) -> MountedForecastRepository:
     fields = {
         "name": repository_name,
-        "models": {"FVG": True, "CHART_PATTERN": True},
+        "models": {"FVG": True, "HEAD_AND_SHOULDERS": True},
         "recorded": True,
         "bundle": BUILD_STAMP,
     }
@@ -173,7 +173,7 @@ def test_a_box_shows_the_build_and_what_the_repository_publishes():
     assert "Branch: dev | Commit: a37cc17" in box_text
     assert "Mode: bytecode | Dirty: no" in box_text
     assert "Models (2):" in box_text
-    assert "FVG" in box_text and "CHART_PATTERN" in box_text
+    assert "FVG" in box_text and "HEAD_AND_SHOULDERS" in box_text
 
 
 def test_each_repository_is_its_own_box():

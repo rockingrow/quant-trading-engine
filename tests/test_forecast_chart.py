@@ -154,6 +154,51 @@ def test_a_model_is_a_column_and_its_longest_timeframe_is_on_top():
     ]
 
 
+def drawn_texts(monkeypatch, answers: list[ModelAnswer]) -> list[str]:
+    """Every string the picture writes on its figure, in the order it is written."""
+    texts: list[str] = []
+    original = Figure.text
+
+    def record(figure, x, y, text, *arguments, **keywords):
+        texts.append(text)
+        return original(figure, x, y, text, *arguments, **keywords)
+
+    monkeypatch.setattr(Figure, "text", record)
+    render_forecast_board(answers)
+    return texts
+
+
+def test_a_picture_of_one_chart_names_its_model_under_the_title(monkeypatch):
+    texts = drawn_texts(monkeypatch, cells_of(("HEAD_AND_SHOULDERS", "H1")))
+    assert sum("HEAD_AND_SHOULDERS" in text for text in texts) == 1
+
+
+def test_a_model_on_several_timeframes_is_named_under_each_title(monkeypatch):
+    series = [("DOUBLE_TOP_BOTTOM", timeframe) for timeframe in ("H4", "H1", "M15")]
+    texts = drawn_texts(monkeypatch, cells_of(*series))
+    assert sum("DOUBLE_TOP_BOTTOM" in text for text in texts) == 3
+
+
+def test_models_side_by_side_are_named_by_their_column_alone(monkeypatch):
+    series = [
+        ("HEAD_AND_SHOULDERS", "H1"),
+        ("DOUBLE_TOP_BOTTOM", "H1"),
+        ("DOUBLE_TOP_BOTTOM", "M15"),
+    ]
+    texts = drawn_texts(monkeypatch, cells_of(*series))
+    # The heading says it, so the lines under the titles do not repeat it.
+    for model in ("HEAD_AND_SHOULDERS", "DOUBLE_TOP_BOTTOM"):
+        assert [text for text in texts if model in text] == [model]
+
+
+def test_a_long_note_is_shortened_before_the_model_name_is(monkeypatch):
+    bars = candles()
+    forecast = result(full_chart(bars), bars, "word " * 200, model="HEAD_AND_SHOULDERS")
+    texts = drawn_texts(monkeypatch, [ModelAnswer(forecast, bars)])
+    [caption] = [text for text in texts if "HEAD_AND_SHOULDERS" in text]
+    assert caption.endswith("…")
+
+
 @pytest.mark.parametrize(
     "series",
     [
