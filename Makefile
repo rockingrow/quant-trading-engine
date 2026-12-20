@@ -271,6 +271,9 @@ FORECASTS_DIR := __forecasts__
 FORECASTS_MANIFEST := $(FORECASTS_DIR)/forecasts.toml
 FORECAST ?=
 forecast_mount = uv run --no-sync python -m qte_forecast.mount --dir $(FORECASTS_DIR)
+# As a module, like the line above: the `qte-forecast` script is missing from an
+# environment that was installed before it existed, until the next sync.
+forecast_check = uv run --no-sync python -m qte_forecast.main --check
 # The versions the engine is locked to. Both targets below constrain the models'
 # dependencies with them, so a host check and the image run the same resolution,
 # and a model repository's own lockfile never moves a package the engine ships.
@@ -319,10 +322,10 @@ forecast-mount: ## Install one (FORECAST=<name>) or every mounted model repo's d
 	done; \
 	$(forecast_mount) --ensure >/dev/null; \
 	$(forecast_mount) --show; \
-	uv run --no-sync qte-forecast --check
+	$(forecast_check)
 
 forecast-check: ## Load the mounted models and config/forecast.toml, and print what would run
-	uv run --no-sync qte-forecast --check
+	$(forecast_check)
 
 forecast-requirements: ## Freeze the deps of every mounted model repo that still has a passing model into deploy/
 	@set -e; \

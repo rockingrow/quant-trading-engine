@@ -648,6 +648,15 @@ def test_restart_recreates_the_forecast_service_with_the_trading_ones():
     assert "\nforecast-restart:" in makefile
 
 
+def test_the_forecast_targets_need_no_console_script():
+    """A pulled checkout has the module at once, and the script only after a sync."""
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "--no-sync qte-" not in makefile
+    for target in ("forecast-mount", "forecast-check"):
+        recipe = makefile.split(f"\n{target}:", 1)[1].split("\n\n", 1)[0]
+        assert "$(forecast_check)" in recipe, target
+
+
 def test_a_new_secret_in_env_example_must_be_withheld_or_claimed_by_the_forecast_service(
     render_compose,
 ):
