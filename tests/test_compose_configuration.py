@@ -202,6 +202,19 @@ def test_runner_startup_prepares_only_the_chart_directory_for_png_exports():
     assert "chown -R" not in recipe and "chmod -R" not in recipe
 
 
+def test_startup_creates_the_models_directory_before_the_bot_mounts_it():
+    # The bot mounts __forecasts__/ whether or not the forecast service runs, and
+    # Docker would create a missing source as root: a later clone into it, or a
+    # `make forecast-mount`, would be refused.
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    for target in ("up", "start", "start-prod", "restart", "dev"):
+        requirements = makefile.split(f"\n{target}:", 1)[1].split("##", 1)[0].split()
+        assert "forecast-directory" in requirements, target
+    recipe = makefile.split("\nforecast-directory:", 1)[1].split("\n\n", 1)[0]
+    assert "mkdir -p $(FORECASTS_DIR)" in recipe
+    assert "docker" not in recipe
+
+
 def test_the_ownership_pre_flight_starts_what_it_reads_the_claim_through():
     # The check reads the claim from Redis and pings NATS for a process that
     # answers for it. On the `make stop` -> `make start-prod` redeploy both are
@@ -618,13 +631,21 @@ def test_the_forecast_service_reads_the_namespace_the_overlay_trades(
 def test_a_broken_model_repository_stops_only_a_stack_that_runs_forecasts():
     makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
     assert "FORECAST_PREREQUISITES := $(if $(FORECAST_ACTIVE),forecast-requirements,)" in makefile
-    for target in ("up", "start", "start-prod", "dev", "build", "build-prod"):
+    for target in ("up", "start", "start-prod", "dev", "build", "build-prod", "restart"):
         requirements = makefile.split(f"\n{target}:", 1)[1].split("##", 1)[0].split()
         assert "$(FORECAST_PREREQUISITES)" in requirements, target
         assert "forecast-requirements" not in requirements, target
-    # `restart` recreates the trading services and leaves this one alone.
+
+
+def test_restart_recreates_the_forecast_service_with_the_trading_ones():
+    """A model deploy is `forecast-mount` then `restart`, as a strategy deploy is."""
+    makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "data-ingestion strategy-runner $(FORECAST_SERVICES))" in makefile
     restart = makefile.split("\nrestart:", 1)[1].split("\n\n", 1)[0]
-    assert "forecast" not in restart.lower()
+    assert "up -d --build --no-deps --force-recreate" in restart
+    assert "$(RESTART_SERVICES)" in restart
+    # `forecast-restart` stays for a change that must not touch the runner.
+    assert "\nforecast-restart:" in makefile
 
 
 def test_a_new_secret_in_env_example_must_be_withheld_or_claimed_by_the_forecast_service(
@@ -646,6 +667,22 @@ def test_a_new_secret_in_env_example_must_be_withheld_or_claimed_by_the_forecast
     assert secrets - used
     for variable in secrets - used:
         assert environment.get(variable) == "", f"{variable} reaches the forecast container"
+
+
+def test_only_the_bot_and_the_forecast_service_see_the_models_mount(render_compose):
+    """`/models` reads build stamps off disk, so the bot mounts them, as files."""
+    services = render_compose(profiles=("bot", "forecast"))["services"]
+
+    def mounts(service_name):
+        return {volume["target"]: volume for volume in services[service_name]["volumes"]}
+
+    assert mounts("telegram-bot")["/app/__forecasts__"]["read_only"]
+    assert mounts("qte-forecast")["/app/__forecasts__"]["read_only"]
+    # What the bot already had is still there.
+    for target in ("/app/__strategies__", "/app/config", "/app/logs"):
+        assert target in mounts("telegram-bot"), target
+    for service_name in ("strategy-runner", "data-ingestion"):
+        assert "/app/__forecasts__" not in mounts(service_name), service_name
 
 
 def test_private_models_stay_out_of_the_build_context():

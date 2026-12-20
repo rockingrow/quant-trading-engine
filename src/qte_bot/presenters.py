@@ -18,7 +18,7 @@ import html
 from datetime import UTC, datetime
 from typing import Any
 
-from qte_bot.mounts import MountedRepository
+from qte_bot.mounts import MountedForecastRepository, MountedRepository
 from qte_bot.pagination import (
     BoxSection,
     Paginator,
@@ -218,7 +218,7 @@ def _why_not_ready(row: dict[str, Any], status: dict[str, Any]) -> str:
 BOX_DIVIDER = "-----------"
 
 
-def _bundle_lines(repository: MountedRepository) -> list[str]:
+def _bundle_lines(repository: MountedRepository | MountedForecastRepository) -> list[str]:
     """The build a repository's ``BUNDLE_VERSION.json`` describes, one fact a line.
 
     A folder with no stamp keeps one honest line rather than a column of
@@ -280,6 +280,67 @@ def strategy_box(repository: MountedRepository) -> BoxSection:
             *_strategy_lines(repository),
             BOX_DIVIDER,
         ],
+    )
+
+
+def _published_model_lines(repository: MountedForecastRepository) -> list[str]:
+    """What the repository publishes, from the mount record."""
+    if not repository.recorded:
+        return ["Models: not in forecasts.toml", "Run: make forecast-mount"]
+    if repository.manifest_failed:
+        # Not "none published": the repository is broken, and an operator who read
+        # it as empty would look for a model that was never going to load.
+        return [
+            f"{em.FLAG_OFF} manifest.py would not import",
+            "Fix it, then run: make forecast-mount",
+        ]
+    published = repository.published
+    if not published:
+        return ["Models: none published"]
+    model_names = sorted(published)
+    model_lines = [f"Models ({len(model_names)}):"]
+    for model_name in model_names:
+        if published[model_name]:
+            model_lines.append(f"{em.FLAG_ON} {escaped(model_name)}")
+        else:
+            model_lines.append(f"{em.FLAG_OFF} {escaped(model_name)} (failed audit)")
+    return model_lines
+
+
+def forecast_box(repository: MountedForecastRepository) -> BoxSection:
+    """One mounted model repository as one box: its build, then what it publishes."""
+    return BoxSection(
+        f"[{em.PACKAGE} {escaped(repository.name)}]",
+        [
+            BOX_DIVIDER,
+            *_bundle_lines(repository),
+            BOX_DIVIDER,
+            *_published_model_lines(repository),
+            BOX_DIVIDER,
+        ],
+    )
+
+
+def forecast_bundles(repositories: list[MountedForecastRepository], namespace: str) -> Paginator:
+    """``/models``: one box per mounted forecast model repository.
+
+    The disk again, for the reason ``/strategies`` reads it: the service holds
+    the build it imported before a deploy until it restarts, and ``/forecast``
+    bare is its own account of what it loaded.
+    """
+    heading = header("Forecast models", namespace)
+    if not repositories:
+        return Paginator(
+            f"{heading}\n\nNo model repository is mounted in <code>__forecasts__/</code>. "
+            "Clone one in and run <code>make forecast-mount</code>."
+        )
+    repository_count = len(repositories)
+    footer = (
+        f"{repository_count} {'repository' if repository_count == 1 else 'repositories'} · "
+        "read from disk — <code>/forecast</code> shows what runs"
+    )
+    return Paginator(
+        heading, [forecast_box(repository) for repository in repositories], footer=footer
     )
 
 

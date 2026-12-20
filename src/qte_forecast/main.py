@@ -31,10 +31,12 @@ def check() -> int:
     """Print what would run, opening no connection. Non-zero when something would not.
 
     A repository that does not load is a failure here even when the rest would
-    run: the service carries on without it, and this is where that shows.
+    run: the service carries on without it, and this is where that shows. What
+    the mount record left out because it failed its audit is listed too, but it
+    is not a failure: the mount already said so, and the rest runs as intended.
     """
     try:
-        planned, failures = load_planned_models(forecast_settings, configured_feeds())
+        planned, failures, skipped = load_planned_models(forecast_settings, configured_feeds())
     except ValueError as error:
         print(f"The forecast service would not start: {error}")
         return 1
@@ -45,6 +47,8 @@ def check() -> int:
         )
     for failure in failures:
         print(f"Not loaded: {failure}")
+    for entry in skipped:
+        print(f"Left out: {entry}")
     if not planned:
         print(f"No forecast model to run in {forecast_settings.forecasts_dir}")
     return 1 if failures or not planned else 0

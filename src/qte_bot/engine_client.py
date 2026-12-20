@@ -16,7 +16,8 @@ Four sources, picked by what the question actually is:
 * **The ``__strategies__/`` mount** for which build of each strategy
   repository is deployed — its ``BUNDLE_VERSION.json`` — and what it
   publishes. Read from disk, so it answers without a runner and without
-  importing a line of private code.
+  importing a line of private code. ``__forecasts__/`` is read the same way,
+  for ``/models``.
 * **The configuration files** for the symbol → strategy table and the
   data-provider plans, which are what an operator edits and so what they
   expect a command to read back.
@@ -38,12 +39,18 @@ import asyncio
 import base64
 from typing import Any
 
-from qte_bot.mounts import MountedRepository, scan_mounted_repositories
+from qte_bot.mounts import (
+    MountedForecastRepository,
+    MountedRepository,
+    scan_mounted_forecasts,
+    scan_mounted_repositories,
+)
 from qte_shared.bar_gate import BAR_GATE_FLAG, BarGate
 from qte_shared.bus import CONTROL_ERROR_KEY, NatsBus, Subjects, is_control_failure
 from qte_shared.cache import RedisState
 from qte_shared.config import market_data_plan, provider_market_data_plan, settings
 from qte_shared.forecasts import ForecastResult, SymbolForecast
+from qte_shared.forecasts.mount_manifest import forecast_mount_settings
 from qte_shared.logging_setup import get_logger
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
 from qte_shared.strategies.mapping import SymbolMapping
@@ -188,6 +195,18 @@ class EngineClient:
         imported before the deploy — would answer a different one.
         """
         return await asyncio.to_thread(scan_mounted_repositories, settings.engine.strategies_dir)
+
+    async def mounted_forecasts(self) -> list[MountedForecastRepository]:
+        """The forecast model repositories on disk, with the build each one carries.
+
+        Read from the ``__forecasts__/`` mount for the reason
+        :meth:`mounted_repositories` reads the strategies' one: the question is
+        which build was deployed, and a service that is down — or still holding
+        the build it imported before the deploy — would answer a different one.
+        """
+        return await asyncio.to_thread(
+            scan_mounted_forecasts, forecast_mount_settings.forecasts_dir
+        )
 
     async def mounted_strategy_names(self) -> list[str]:
         """Every strategy the mount record publishes — what a drill can fire.

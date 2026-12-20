@@ -103,6 +103,13 @@ async def show_strategies(message: Message, engine: EngineClient, page_store: Pa
     await message.answer(**page_store.publish(listing))
 
 
+@router.message(Command("models"))
+async def show_models(message: Message, engine: EngineClient, page_store: PageStore) -> None:
+    repositories = await engine.mounted_forecasts()
+    listing = presenters.forecast_bundles(repositories, engine.namespace)
+    await message.answer(**page_store.publish(listing))
+
+
 @router.message(Command("positions"))
 async def show_positions(message: Message, engine: EngineClient, page_store: PageStore) -> None:
     positions = await engine.open_positions()

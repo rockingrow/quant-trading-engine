@@ -1,4 +1,4 @@
-"""What ``__strategies__/`` holds on disk, for ``/strategies``.
+"""What ``__strategies__/`` and ``__forecasts__/`` hold on disk: ``/strategies``, ``/models``.
 
 The runner knows which strategies it *loaded*; ``/runner`` answers that. This
 module answers the other question an operator asks after a deploy: which
@@ -21,6 +21,10 @@ The template repositories the loader never trades
 (:data:`~qte_shared.strategies.plugin_loader.SKIPPED_REPOSITORIES`) are left
 out here by the same set, so the two never disagree about what "the strategies"
 are.
+
+``__forecasts__/`` is read the same way, from ``forecasts.toml`` and each
+repository's own ``BUNDLE_VERSION.json``, and left out by the forecast loader's
+own rule: a folder whose name starts with ``.`` or ``_``.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from qte_shared.forecasts.mount_manifest import FORECAST_MANIFEST_FILENAME, ForecastMountManifest
 from qte_shared.logging_setup import get_logger
 from qte_shared.strategies.plugin_loader import (
     EXCLUDED_DIRECTORIES,
@@ -62,6 +67,37 @@ class MountedRepository:
     #: Why a ``BUNDLE_VERSION.json`` that exists could not be used. ``None``
     #: when the file is absent, which is allowed and not a problem.
     bundle_problem: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MountedForecastRepository:
+    """One forecast model repository as it sits in the mount."""
+
+    name: str
+    #: Model alias to whether it passed the audit when the repository was last
+    #: mounted. Empty when the mount record has nothing for this folder.
+    models: dict[str, bool] = field(default_factory=dict)
+    #: Whether ``forecasts.toml`` has a table for this folder at all, which is
+    #: what tells "publishes nothing" from "never mounted".
+    recorded: bool = False
+    #: The parsed ``BUNDLE_VERSION.json``, or ``None`` when there is none or it
+    #: could not be read — :attr:`bundle_problem` says which.
+    bundle: dict[str, Any] | None = None
+    bundle_problem: str | None = None
+
+    @property
+    def manifest_failed(self) -> bool:
+        """The repository's ``manifest.py`` would not import when it was mounted."""
+        return self.models.get(FORECAST_MANIFEST_FILENAME) is False
+
+    @property
+    def published(self) -> dict[str, bool]:
+        """The models, without the mark a manifest that would not import leaves."""
+        return {
+            model_alias: passed
+            for model_alias, passed in self.models.items()
+            if model_alias != FORECAST_MANIFEST_FILENAME
+        }
 
 
 def read_bundle_version(repository: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -120,6 +156,48 @@ def scan_mounted_repositories(directory: Path | str) -> list[MountedRepository]:
             MountedRepository(
                 name=child.name,
                 strategies=dict(record.repositories.get(child.name, {})),
+                recorded=recorded,
+                bundle=bundle,
+                bundle_problem=problem,
+            )
+        )
+    return repositories
+
+
+def scan_mounted_forecasts(directory: Path | str) -> list[MountedForecastRepository]:
+    """Every forecast model repository mounted in *directory*, templates excluded.
+
+    A repository is a direct child folder that carries a ``manifest.py`` or that
+    the mount record lists. Folders starting with ``.`` or ``_`` are never
+    reported, which is the rule the forecast loader reads them by. Sorted by
+    name, so the order does not change between two runs.
+    """
+    mount_root = Path(directory)
+    try:
+        children = sorted(mount_root.iterdir(), key=lambda folder: folder.name.lower())
+    except OSError as failure:
+        log.warning("Could not list %s: %s", mount_root, failure)
+        return []
+
+    try:
+        record = ForecastMountManifest.load(mount_root)
+    except (OSError, ValueError) as failure:
+        # The listing is what an operator reads to find out what is wrong, so a
+        # record that will not parse must not stop it.
+        log.warning("Could not read the forecast mount record: %s", failure)
+        record = ForecastMountManifest()
+    repositories: list[MountedForecastRepository] = []
+    for folder in children:
+        if not folder.is_dir() or folder.name.startswith((".", "_")):
+            continue
+        recorded = folder.name in record.repositories
+        if not recorded and not (folder / FORECAST_MANIFEST_FILENAME).is_file():
+            continue
+        bundle, problem = read_bundle_version(folder)
+        repositories.append(
+            MountedForecastRepository(
+                name=folder.name,
+                models=dict(record.repositories.get(folder.name, {})),
                 recorded=recorded,
                 bundle=bundle,
                 bundle_problem=problem,

@@ -23,7 +23,7 @@ import asyncio
 import base64
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from nats.aio.msg import Msg
 
@@ -78,16 +78,30 @@ def configured_feeds() -> list[SymbolFeed]:
     )
 
 
+class LoadedModels(NamedTuple):
+    """What loading the mount gave: the plan, and what is missing from it."""
+
+    planned: tuple[PlannedModel, ...]
+    #: ``<where>: <why>`` for what would not load: a fault to fix.
+    failures: list[str]
+    #: ``<where>: <why>`` for what the mount record left out after it failed its
+    #: audit: already reported when it was mounted, so not a fault here.
+    skipped: list[str]
+
+
 def load_planned_models(
     service_settings: ForecastSettings, feeds: Sequence[SymbolFeed]
-) -> tuple[tuple[PlannedModel, ...], list[str]]:
+) -> LoadedModels:
     """The models this deployment runs, and what its mount could not load."""
     loader = ForecastLoader(service_settings.forecasts_dir)
     models = loader.discover()
     planned = load_forecast_plan(
-        service_settings.config_file, models, feeds, load_failures=loader.failures
+        service_settings.config_file,
+        models,
+        feeds,
+        load_failures=[*loader.failures, *loader.skipped],
     )
-    return planned, loader.failures
+    return LoadedModels(planned, loader.failures, loader.skipped)
 
 
 class ForecastService:
@@ -214,7 +228,7 @@ class ForecastService:
                 log.exception("Resource cleanup failed during forecast shutdown")
 
     def _load_models(self) -> tuple[PlannedModel, ...]:
-        planned, _ = load_planned_models(self._settings, self.feeds)
+        planned = load_planned_models(self._settings, self.feeds).planned
         return planned
 
     def _warn_on_short_history(self) -> None:
@@ -545,4 +559,10 @@ def _has_closed(candle: Candle, timeframe: str, horizon: datetime) -> bool:
     return bucket_close(candle.open_time, timeframe) <= horizon
 
 
-__all__ = ["SERVICE_NAME", "ForecastService", "configured_feeds", "load_planned_models"]
+__all__ = [
+    "SERVICE_NAME",
+    "ForecastService",
+    "LoadedModels",
+    "configured_feeds",
+    "load_planned_models",
+]

@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from qte_bot import presenters
-from qte_bot.mounts import MountedRepository
+from qte_bot.mounts import MountedForecastRepository, MountedRepository
 from qte_bot.pagination import (
     IPHONE_14_PRO,
     BoxSection,
@@ -134,6 +134,16 @@ def every_long_listing() -> dict[str, Paginator]:
         "mapping": presenters.strategy_mapping(mapping, NAMESPACE),
         "provider": presenters.data_providers({"mt5": provider_plan}, NAMESPACE),
         "strategies": presenters.strategy_bundles([repository], NAMESPACE),
+        "models": presenters.forecast_bundles(
+            [
+                MountedForecastRepository(
+                    name="real-forecasts",
+                    models=dict.fromkeys(STRATEGIES, True),
+                    recorded=True,
+                )
+            ],
+            NAMESPACE,
+        ),
         "forecast models": presenters.forecast_models(
             [
                 {

@@ -306,6 +306,17 @@ services:
       # socket, no pyarrow, no pandas needed to answer a command.
       args: {QTE_EXTRAS: "bot"}
     command: ["qte-bot"]
+    # What every app service mounts, plus __forecasts__ for `/models`. Read-only
+    # and only read as files: the bot never imports a model, it lists which
+    # build of each repository is deployed and what the mount recorded about it.
+    # Listed in full because a service's own `volumes` replaces the anchor's.
+    volumes:
+      - ./__strategies__:/app/__strategies__:ro
+      - ./__forecasts__:/app/__forecasts__:ro
+      - ./config:/app/config:ro
+      - ./data/parquet:/app/data/parquet
+      - ./data/reports:/app/data/reports
+      - ./logs:/app/logs
 
   # The forecast service (src/qte_forecast): runs the private models mounted in
   # __forecasts__/ on closed candles and posts what they say. docs/forecasts.md.

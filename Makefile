@@ -251,15 +251,26 @@ strategies: ## List what the mounted strategy repo publishes
 # ── Forecast models ─────────────────────────────────────────────────────
 #
 # __forecasts__/ holds model repositories the way __strategies__/ holds strategy
-# repositories, and their dependencies follow the same route: declared in each
+# repositories, and they travel the same road: declared dependencies in each
 # repository's pyproject.toml, resolved together against the engine's own
-# uv.lock, installed into the one image that imports them. There is no mount
-# record and no audit verdict to keep: a model that does not load is left out
-# and named by `make forecast-check`.
+# uv.lock, installed into the one image that imports them. FORECAST names the
+# subfolder to act on (__forecasts__/<name>); leave it unset to sweep every
+# checkout under __forecasts__/ that has a pyproject.toml.
+#
+# forecast-mount installs each repo's deps, then audits it and records one verdict
+# per model it publishes in FORECASTS_MANIFEST, an auto-generated file that
+# forecast-requirements will not run without, even if it lists nothing.
+# `python -m qte_forecast.mount --show` prints what it holds. A model that failed
+# its audit is frozen into no image and loaded by no service, and a repository
+# with nothing left that passed is not imported at all.
+#
+# The audit runs *after* the install, as it does for strategies: the commonest
+# failure is a missing third-party import, which is exactly what installing fixes.
 
 FORECASTS_DIR := __forecasts__
-# `_`-prefixed folders are templates, which the loader skips as well.
-FORECAST_MANIFESTS := $(filter-out $(FORECASTS_DIR)/_%,$(wildcard $(FORECASTS_DIR)/*/pyproject.toml))
+FORECASTS_MANIFEST := $(FORECASTS_DIR)/forecasts.toml
+FORECAST ?=
+forecast_mount = uv run --no-sync python -m qte_forecast.mount --dir $(FORECASTS_DIR)
 # The versions the engine is locked to. Both targets below constrain the models'
 # dependencies with them, so a host check and the image run the same resolution,
 # and a model repository's own lockfile never moves a package the engine ships.
@@ -273,30 +284,70 @@ forecast-config: ## Copy the forecast configuration template into place (never o
 		echo "Wrote config/forecast.toml (git-ignored, comments stripped) - list the models you want to run in it"; \
 	fi
 
-forecast-mount: ## Install every mounted model repo's deps into this venv, then check the models
+forecast-audit: ## Audit one mounted model repo; prints true or false to stdout (FORECAST=<name> required)
+	@if [ -z "$(FORECAST)" ]; then \
+		echo "FORECAST is required, e.g. make forecast-audit FORECAST=my-forecasts" >&2; \
+		exit 1; \
+	fi; \
+	$(forecast_mount) --audit "$(FORECAST)"
+
+forecast-mount: ## Install one (FORECAST=<name>) or every mounted model repo's deps into this venv, audit it, then check the models
 	@set -e; \
+	mkdir -p $(FORECASTS_DIR); \
+	if [ -n "$(FORECAST)" ]; then \
+		names="$(FORECAST)"; \
+	else \
+		names=$$(cd $(FORECASTS_DIR) && for dir in */; do name=$${dir%/}; case "$$name" in _*) continue;; esac; if [ -f "$$name/pyproject.toml" ]; then echo "$$name"; fi; done; true); \
+	fi; \
+	if [ -z "$$names" ]; then \
+		echo "No model repos with a pyproject.toml under $(FORECASTS_DIR)/"; \
+	fi; \
 	set --; \
-	for manifest in $(FORECAST_MANIFESTS); do set -- "$$@" -r "$$manifest"; done; \
+	for name in $$names; do \
+		manifest="$(FORECASTS_DIR)/$$name/pyproject.toml"; \
+		[ -f "$$manifest" ] || { echo "No pyproject.toml at $$manifest" >&2; exit 1; }; \
+		set -- "$$@" -r "$$manifest"; \
+	done; \
 	if [ "$$#" -gt 0 ]; then \
 		mkdir -p deploy; \
 		$(engine_pins) > deploy/.engine-pins.txt; \
 		uv pip install "$$@" -c deploy/.engine-pins.txt; \
 	fi; \
+	for name in $$names; do \
+		echo "Mounting $$name"; \
+		$(forecast_mount) --record "$$name"; \
+	done; \
+	$(forecast_mount) --ensure >/dev/null; \
+	$(forecast_mount) --show; \
 	uv run --no-sync qte-forecast --check
 
 forecast-check: ## Load the mounted models and config/forecast.toml, and print what would run
 	uv run --no-sync qte-forecast --check
 
-forecast-requirements: ## Freeze every mounted model repo's deps into deploy/
+forecast-requirements: ## Freeze the deps of every mounted model repo that still has a passing model into deploy/
 	@set -e; \
 	mkdir -p deploy; \
-	if [ -z "$(FORECAST_MANIFESTS)" ]; then \
+	if [ ! -f $(FORECASTS_MANIFEST) ]; then \
+		echo "$(FORECASTS_MANIFEST) is missing - run 'make forecast-mount' first (even with no repos to mount, it must exist)" >&2; \
+		exit 1; \
+	fi; \
+	names=$$($(forecast_mount) --passing); \
+	manifests=""; \
+	for name in $$names; do \
+		repo="$(FORECASTS_DIR)/$$name"; \
+		if [ -f "$$repo/pyproject.toml" ]; then \
+			manifests="$$manifests $$repo/pyproject.toml"; \
+		else \
+			echo "No model repo at $$repo - skipping"; \
+		fi; \
+	done; \
+	if [ -z "$$manifests" ]; then \
 		: > deploy/forecast-requirements.txt; \
-		echo "No model repo with a pyproject.toml under $(FORECASTS_DIR)/ - nothing to freeze"; \
+		echo "No model in $(FORECASTS_MANIFEST) passed its audit - nothing to freeze"; \
 		exit 0; \
 	fi; \
 	$(engine_pins) > deploy/.engine-pins.txt; \
-	if ! uv pip compile $(FORECAST_MANIFESTS) -c deploy/.engine-pins.txt \
+	if ! uv pip compile $$manifests -c deploy/.engine-pins.txt \
 		--python-platform linux --python-version 3.13 \
 		--no-header --no-annotate --quiet -o deploy/.forecast-requirements.txt; then \
 		echo "The forecast models' dependencies do not resolve. The rest of the stack does" >&2; \
@@ -304,11 +355,12 @@ forecast-requirements: ## Freeze every mounted model repo's deps into deploy/
 		exit 1; \
 	fi; \
 	mv deploy/.forecast-requirements.txt deploy/forecast-requirements.txt; \
-	echo "Wrote deploy/forecast-requirements.txt from: $(FORECAST_MANIFESTS)"
+	echo "Wrote deploy/forecast-requirements.txt from: $$names"
 
 # The models are a mounted volume read at start, so a pulled repository or an
-# edited config/forecast.toml needs the process again and nothing else. Its own
-# target, so that updating a forecast never touches the runner.
+# edited config/forecast.toml needs the process again and nothing else. `restart`
+# recreates this service along with the trading ones; this is the target for
+# when only a model changed and the runner must not be touched.
 forecast-restart: ## Recreate only the forecast service on the running stack
 ifeq ($(FORECAST_ACTIVE),1)
 	@$(MAKE) --no-print-directory restart-preflight forecast-requirements
@@ -445,10 +497,17 @@ chart-directory: ## Let the runner write its position charts on the host
 		echo "Could not prepare data/chart_png/ - local chart copies may fail" >&2; \
 	fi
 
-up: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory ## Start the application stack without the dev simulator
+# The bot mounts __forecasts__/ read-only for `/models` whether or not the forecast
+# service runs, and Docker creates a missing bind-mount source as root on Linux:
+# a later `git clone` or `make forecast-mount` into it would be refused. Creating
+# it here, as the invoking user, keeps it theirs. An existing folder is untouched.
+forecast-directory: ## Create __forecasts__/ as the host user so a bind mount never makes it root's
+	@mkdir -p $(FORECASTS_DIR)
+
+up: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory forecast-directory ## Start the application stack without the dev simulator
 	docker compose $(COMPOSE_PROFILE) up -d --build
 
-start: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory ## Start app images; migration completes before apps boot
+start: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory forecast-directory ## Start app images; migration completes before apps boot
 	docker compose $(COMPOSE_PROFILE) up -d --build
 	@echo "Stack is up. Data-ingestion / strategy-runner block until db-migrate exits 0."
 	@echo "For the simulator and source mounts, use make dev."
@@ -459,7 +518,7 @@ start: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory
 # environment and falls back to dev, which is a different namespace.
 PROD_COMPOSE_FILES := -f docker-compose.yml -f docker-compose.prod.yml
 
-start-prod: owner-preflight market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory ## Build and start production services with QTE_ENV=prod
+start-prod: owner-preflight market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory forecast-directory ## Build and start production services with QTE_ENV=prod
 	docker compose $(PROD_COMPOSE_FILES) up -d --build db-migrate data-ingestion strategy-runner $(TAILSCALE_SERVICES) $(TELEGRAM_BOT_SERVICES) $(FORECAST_SERVICES)
 
 # ── Acting on the stack that is actually running ────────────────────────
@@ -644,13 +703,20 @@ restart-preflight:
 	$(require_running_project) \
 	$(resolve_compose_files)
 
-restart: restart-preflight market-plan strategy-requirements log-directory chart-directory ## Recreate ingestion and runner on the running stack's own overlay
+# The forecast service rides along while it is switched on, the way a strategy
+# does: a deploy of a model repository is `make forecast-mount FORECAST=<name>`
+# and then this, exactly as for a strategy repository. Its requirements are a
+# prerequisite only while it is on, so a model repository that does not resolve
+# never stops a restart of a stack that does not run it.
+RESTART_SERVICES := $(strip data-ingestion strategy-runner $(FORECAST_SERVICES))
+
+restart: restart-preflight market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory forecast-directory ## Recreate ingestion, runner and, while it is on, the forecast service on the running stack's own overlay
 	@$(resolve_qte_project) \
 	$(require_running_project) \
 	$(resolve_compose_files) \
-	echo "Recreating data-ingestion and strategy-runner in $$project ($$*)"; \
+	echo "Recreating $(RESTART_SERVICES) in $$project ($$*)"; \
 	docker compose -p "$$project" "$$@" up -d --build --no-deps --force-recreate \
-		data-ingestion strategy-runner
+		$(RESTART_SERVICES)
 
 # ── Live-editing dev loop ──────────────────────────────────────────────
 #
@@ -661,7 +727,7 @@ restart: restart-preflight market-plan strategy-requirements log-directory chart
 
 DEV_COMPOSE := -f docker-compose.yml -f docker-compose.dev.yml --profile dev $(COMPOSE_PROFILE)
 
-dev: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory ## `start` with src/ bind-mounted for live editing
+dev: market-plan strategy-requirements $(FORECAST_PREREQUISITES) log-directory chart-directory forecast-directory ## `start` with src/ bind-mounted for live editing
 	docker compose $(DEV_COMPOSE) up -d --build
 
 dev-restart: ## Reload ingestion and runner code, preserving the simulator clock
@@ -933,9 +999,9 @@ owner-preflight:
 	uv run qte-control owner check
 
 .PHONY: help install install-dev lock test lint format check tiingo mt5 binance simulator market-plan \
-	build build-prod log-directory chart-directory up start stop down restart restart-preflight dev dev-restart logs logging logging-broker nuke tailscale-status \
+	build build-prod log-directory chart-directory forecast-directory up start stop down restart restart-preflight dev dev-restart logs logging logging-broker nuke tailscale-status \
 	strategy-mount strategy-audit strategy-requirements strategy-test strategies audit audit-strict strategy-mapping \
-	forecast-config forecast-mount forecast-check forecast-requirements forecast-restart \
+	forecast-config forecast-audit forecast-mount forecast-check forecast-requirements forecast-restart \
 	db-upgrade db-downgrade db-revision db-current db-history db-check \
 	download backtest chart doc-reference reports csv-import costs \
 	sim sim-status sim-replay warmup warmup-cache sim-bar bar signal sim-walk sim-stop sim-reset sim-watch \

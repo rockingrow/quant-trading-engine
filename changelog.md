@@ -25,7 +25,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image, and none of the broker, bot, vendor or database credentials. Nothing
   depends on it. `make forecast-config`, `forecast-mount`, `forecast-check` and
   `forecast-restart` manage it, and `make status` reports it as a warning at
-  worst.
+  worst. A model repository deploys like a strategy repository:
+  `make forecast-mount FORECAST=<name>` installs one repository's dependencies
+  (every one when `FORECAST` is unset), and `make restart` rebuilds and recreates
+  the forecast container along with ingestion and the runner while the service
+  is on. `make forecast-mount` also audits what it mounts, as `make strategy-mount`
+  does: it records one verdict per model in `__forecasts__/forecasts.toml`,
+  `make forecast-requirements` freezes only repositories with a passing model, and
+  the service leaves out a model that failed. `make forecast-audit FORECAST=<name>`
+  prints the verdict alone. A repository whose `manifest.py` will not import is
+  recorded as `"manifest.py" = false` rather than as an empty table, so it is
+  not mistaken for one that publishes nothing and is not imported on every
+  start; `make forecast-check` lists what the record left out as `Left out:`.
+- **`/models` in the operator bot** lists each mounted forecast model repository
+  as a box: the build its `BUNDLE_VERSION.json` records and the models it
+  publishes, each marked as passing or failing its audit. It reads the disk, as
+  `/strategies` does, so the bot container mounts `__forecasts__/` read-only.
 - **`/forecast MODEL SYMBOL` in the operator bot** runs a model on request, with
   its parameters written as `name=value`; `all` stands for every model or every
   symbol, and bare, it lists the models and what each one takes.

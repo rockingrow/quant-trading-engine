@@ -5,16 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import SettingsConfigDict
 
 from qte_shared.config import REPO_ROOT
+from qte_shared.forecasts.mount_manifest import ForecastMountSettings
 
 
-class ForecastSettings(BaseSettings):
+class ForecastSettings(ForecastMountSettings):
+    """Everything the service reads. ``forecasts_dir``, where the private model
+    repositories are mounted, comes from the base: the operator bot reads it too."""
+
     model_config = SettingsConfigDict(env_prefix="QTE_FORECAST__", extra="ignore")
 
-    #: Where the private model repositories are mounted.
-    forecasts_dir: Path = REPO_ROOT / "__forecasts__"
     #: Which model runs on what. Git-ignored, with a tracked template beside it.
     #: Absent means every mounted model runs on its own defaults.
     config_file: Path = REPO_ROOT / "config" / "forecast.toml"

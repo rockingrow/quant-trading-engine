@@ -19,14 +19,66 @@ whose forecasts have died, trades exactly the same.
 | Command | What it does |
 | --- | --- |
 | `make forecast-config` | writes `config/forecast.toml` from the template |
-| `make forecast-mount` | installs the mounted models' dependencies into this checkout, then runs the check |
-| `make forecast-check` | loads the models and the configuration and prints what would run, connecting to nothing |
-| `make forecast-restart` | recreates only this container, after a pull of the models or an edit of the configuration |
+| `make forecast-mount [FORECAST=<name>]` | installs the dependencies of one model repository (`__forecasts__/<name>`), or of every mounted one when `FORECAST` is unset, into this checkout, audits each and records its verdicts, then runs the check |
+| `make forecast-audit FORECAST=<name>` | audits one repository and prints `true` or `false`; the record is left alone |
+| `make forecast-check` | loads the models and the configuration and prints what would run, connecting to nothing; a model the mount record left out is listed as `Left out:` and does not fail it |
+| `make restart` | recreates ingestion, the runner and, while `QTE_FORECAST__ENABLED=true`, this container, rebuilding its image from the models' frozen requirements |
+| `make forecast-restart` | recreates only this container, when a model changed and the runner must not be touched |
+
+Deploying a model repository is the same two steps as deploying a strategy repository:
+
+```bash
+make forecast-mount FORECAST=my-forecasts   # its dependencies, then the check
+make restart                                # the new image and container
+```
 
 The models' dependencies come from their repositories' `pyproject.toml`, resolved against
 the versions the engine is locked to and installed into this image alone. A package that
 needs a system library the slim image lacks — LightGBM wants `libgomp1` — fails when the
 model is imported, so run `make forecast-check` and watch the first start.
+
+### The mount record
+
+`make forecast-mount` audits each repository *after* installing its dependencies, the way
+`make strategy-mount` does, and writes one verdict per published model to
+`__forecasts__/forecasts.toml` — generated, never hand-edited, one table per repository and
+one line per model:
+
+```toml
+[forecasts.my-forecasts]
+FVG = true
+CHART_PATTERN = false
+```
+
+A model passes when its manifest imports, it meets the contract (an alias that fits a chat
+command, a concrete `forecast()`, supported timeframes, a schedule and parameters that
+parse) and it can be built with its default parameters. What a deployment *configures* —
+`config/forecast.toml`, the feed — is not judged there; `make forecast-check` answers that.
+
+- `make forecast-requirements`, which `make start`, `make restart` and the rest run while
+  the service is on, refuses to run without the file and freezes only the repositories that
+  still have a passing model.
+- The service leaves out a model recorded as failing, and does not import a repository with
+  nothing left that passed. A configuration that names one is refused with the reason.
+- A `manifest.py` that will not import (or whose `load_all()` raises) publishes no name to
+  record a verdict under, so the table holds `"manifest.py" = false` instead of staying
+  empty, which would read as a repository that publishes nothing. The service does not
+  import it again on every start, `make forecast-requirements` freezes nothing for it, and
+  `/models` says the manifest would not import.
+- A repository the record has never seen loads as it always did, and so does every model
+  when the file is missing or will not parse. Fix what the audit reported and mount again.
+
+`python -m qte_forecast.mount --show` prints the record.
+
+### Which build is deployed: `BUNDLE_VERSION.json`
+
+Each model repository carries the stamp of its own build at its root, beside `manifest.py`,
+in the shape [strategy repositories](strategies.md#which-build-is-deployed-bundle_versionjson)
+use. The repository's build writes it and a deploy carries it along; the engine only reads
+it, to answer [`/models`](telegram.md#steering-the-engine-from-telegram). The file is
+optional, a broken one is flagged rather than skipped, and nothing is loaded or refused
+because of it. [`examples/__forecasts__/inside_bar`](../examples/__forecasts__/inside_bar/BUNDLE_VERSION.json)
+carries an example.
 
 The container runs somebody's model beside a live book, so it gets 512 MB, one CPU, a
 read-only mount and no credential it does not use: the broker, the bot, the vendor and

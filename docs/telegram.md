@@ -166,7 +166,7 @@ never stops a service from stopping.
 
 ## Steering the engine from Telegram
 
-The notifications above are one-way. The bot is the other half: fourteen commands
+The notifications above are one-way. The bot is the other half: fifteen commands
 for looking at a running engine and steering it, shaped after
 `algo-trading-broker`'s own bot so the two read alike — the same monospace
 tables, the same Prev/Next paging, the same confirmation in front of anything
@@ -188,6 +188,7 @@ because only one process may poll `getUpdates` for a token at a time.
 | `/redis` | Bars held per symbol and timeframe, and the newest one |
 | `/runner` | Every strategy, its window, and whether it can decide on the next bar |
 | `/strategies` | Each mounted strategy repository as a box: the build its `BUNDLE_VERSION.json` records and the strategies it publishes |
+| `/models` | Each mounted forecast model repository as a box: the build its `BUNDLE_VERSION.json` records and the models it publishes |
 | `/mapping` | The symbol → strategy table as the file states it, with each pair's parameters and the per-strategy defaults |
 | `/provider` | Each data provider's plan: the symbols it feeds, their market and timeframes, and the vendor's own knobs |
 | `/positions` | What is open: symbol, timeframe, strategy, `signal_uxid`, opened |
@@ -221,6 +222,13 @@ what is **on disk**, which is not always what is running: a deploy replaces file
 under a runner that keeps executing the code it already imported until it
 restarts, so after a deploy restart the runner, then check `/runner` for what it
 actually loaded.
+
+`/models` is `/strategies` for `__forecasts__/`: one box per model repository, with the
+build from its [`BUNDLE_VERSION.json`](forecasts.md#which-build-is-deployed-bundle_versionjson)
+and the models the last `make forecast-mount` recorded for it, each marked as passing or
+failing its audit; a repository whose `manifest.py` would not import says that instead of
+"none published". It reads the disk too, so after a deploy it shows the build that is
+there, and `/forecast` bare shows what the service has loaded.
 
 `/mapping` and `/provider` read the two configuration files back —
 [`config/strategies_mapping.toml`](mapping-and-sizing.md#pairing-symbols-with-strategies) and
