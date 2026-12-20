@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A close in a Telegram message says why the strategy made it.** An action
+  whose strategy gave a reason (`SignalIntent.reason`, for example
+  `H6_RED_CANDLE`) now shows a `Reason:` line under its price and quantity in
+  the private chat, so an `R_SL` booked on a wide H6 candle no longer reads the
+  same as one that moved the stop to break-even. The broadcast chat does not
+  get it. The `FLAT` that closes a cycle whose strategy is no longer mapped carries
+  `ORPHAN_CLOSE`. The reason is stored with the action, kept when
+  the outbox retries that delivery, escaped and clipped to 120 characters. The
+  broker's payload is unchanged: it has no field for a reason, and none is added.
+
 ### Fixed
 
 - **The test suite runs again with `redis` 8.2.** `fakeredis` 2.38 could not

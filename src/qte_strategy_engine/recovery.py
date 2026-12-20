@@ -37,6 +37,10 @@ from qte_strategy_engine.slot import StrategySlot
 
 log = get_logger(__name__)
 
+#: Why the chat is told an orphan cycle was closed. There is no intent here, so no
+#: strategy gave a reason; the runner is the one that decided.
+ORPHAN_CLOSE_REASON = "ORPHAN_CLOSE"
+
 
 class PositionRecovery:
     """Restores, flushes and settles the stored book around a start."""
@@ -487,6 +491,7 @@ class PositionRecovery:
             delivery_status=outcome.status,
             transport=outcome.transport,
             detail=outcome.detail or None,
+            reason=ORPHAN_CLOSE_REASON,
         )
         # Checkpointed before the local writes and only then finalised, the
         # same order `DeliveryPipeline.finish_delivery` keeps. A checkpoint that cannot be

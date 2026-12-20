@@ -400,9 +400,13 @@ class RecordingTelegram:
 
     def __init__(self) -> None:
         self.noted = []
+        self.reasons = []
 
-    def note_signal(self, signal, *, delivery_id, delivery_status, transport, detail=None):
+    def note_signal(
+        self, signal, *, delivery_id, delivery_status, transport, detail=None, reason=None
+    ):
         self.noted.append((signal.position.action, delivery_status, delivery_id, detail))
+        self.reasons.append(reason)
 
 
 async def test_every_delivered_action_is_handed_to_the_telegram_notifier():
@@ -419,6 +423,19 @@ async def test_every_delivered_action_is_handed_to_the_telegram_notifier():
     ]
     delivery_ids = [delivery_id for _, _, delivery_id, _ in runner.telegram.noted]
     assert len(set(delivery_ids)) == 2, "each action carries its own outbox id"
+
+
+async def test_the_strategys_reason_for_a_close_reaches_the_chat_but_not_the_broker():
+    """``reason`` has no field in the broker payload; the chat is the one place it shows."""
+    runner, slot = _runner(), _slot()
+    runner.telegram = RecordingTelegram()
+
+    await _enter(runner, slot)
+    await _close(runner, slot, SignalAction.R_SL, 2331.0, reason="H6_RED_CANDLE")
+
+    assert runner.telegram.reasons == ["", "H6_RED_CANDLE"]
+    staged_close, _ = runner.signals.rows[-1]
+    assert "H6_RED_CANDLE" not in str(signal_record(staged_close))
 
 
 async def test_a_failed_delivery_is_reported_to_the_chat_with_its_reason():

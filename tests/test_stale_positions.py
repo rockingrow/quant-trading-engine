@@ -333,6 +333,31 @@ async def test_a_retired_cycle_is_closed_with_one_flat(monkeypatch):
     assert (RETIRED_STRATEGY, SYMBOL) in runner.state.cleared
 
 
+class NotedReasons:
+    """Stands in for the lifecycle notifier and keeps what it was told."""
+
+    def __init__(self) -> None:
+        self.noted = []
+
+    def note_signal(
+        self, signal, *, delivery_id, delivery_status, transport, detail=None, reason=None
+    ):
+        self.noted.append((signal.position.action, reason))
+
+
+async def test_an_orphan_close_tells_the_chat_why_it_was_sent(monkeypatch):
+    """A bare FLAT would read like any other close; this one is the runner's own doing."""
+    orphan_mode(monkeypatch, "close")
+    runner, _ = build_runner(positions={(RETIRED_STRATEGY, SYMBOL): retired_position()})
+    runner.telegram = NotedReasons()
+    declare(runner, (STRATEGY_NAME, SYMBOL))
+    record_entry_timeframe(runner, RETIRED_UXID)
+
+    await runner.recovery.settle_orphan_positions()
+
+    assert runner.telegram.noted == [(SignalAction.FLAT, "ORPHAN_CLOSE")]
+
+
 async def test_a_pair_the_table_still_claims_is_reported_not_closed(monkeypatch, caplog):
     """A missing mount is not a retirement.
 

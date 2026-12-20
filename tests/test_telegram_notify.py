@@ -137,6 +137,7 @@ def queued_event(
     delivery_status: str = "sent",
     transport: str = "nats",
     detail: str | None = None,
+    reason: str | None = None,
 ) -> dict:
     """What the runner hands the notifier for one emitted signal."""
     event = lifecycle_event(
@@ -145,6 +146,7 @@ def queued_event(
         delivery_status=delivery_status,
         transport=transport,
         detail=detail,
+        reason=reason,
     )
     event["strategy"] = signal.strategy
     event["symbol"] = signal.symbol
@@ -462,6 +464,126 @@ async def test_a_transient_edit_failure_keeps_the_message_id(configured_chats):
 
     assert len(sink.sent) == 2, "nothing was re-sent"
     assert record.messages == before
+
+
+def close_record(*, reason: str | None) -> TelegramCycleRecord:
+    """A long cycle closed by an R_SL that carries *reason*."""
+    return TelegramCycleRecord(
+        strategy="QTE_EXAMPLE_EMA_ATR",
+        symbol="XAUUSD",
+        signal_uxid=CYCLE_UXID,
+        timeframe="M15",
+        events=[
+            queued_event(build_signal(SignalAction.LONG, sl=2330.0, tp=2360.0)),
+            queued_event(
+                build_signal(SignalAction.R_SL, price=2338.0),
+                delivery_id="delivery-2",
+                reason=reason,
+            ),
+        ],
+    )
+
+
+def test_a_close_shows_the_reason_its_strategy_gave(monkeypatch):
+    monkeypatch.setattr(settings.telegram, "timezone", "UTC")
+    record = close_record(reason="H6_RED_CANDLE")
+
+    message_body = format_cycle(record, audience=PRIVATE_AUDIENCE)
+    actions_block = message_body.split("Actions:", 1)[1]
+    assert f"{emoji_constants.R_SL} R_SL" in actions_block
+    assert "Reason: H6_RED_CANDLE" in actions_block
+
+
+def test_the_broadcast_audience_never_sees_the_reason(monkeypatch):
+    """The tag names the rule that decided; only the private chat reads it."""
+    monkeypatch.setattr(settings.telegram, "timezone", "UTC")
+    message_body = format_cycle(close_record(reason="H6_RED_CANDLE"), audience=BROADCAST_AUDIENCE)
+
+    assert "H6_RED_CANDLE" not in message_body
+    assert "Reason:" not in message_body
+    assert f"{emoji_constants.R_SL} R_SL" in message_body
+
+
+def test_a_close_without_a_reason_shows_no_reason_line():
+    for empty_value in (None, "", "   "):
+        record = close_record(reason=empty_value)
+        assert record.events[-1]["reason"] is None
+        assert "Reason:" not in format_cycle(record, audience=PRIVATE_AUDIENCE)
+
+
+def test_a_reason_that_is_not_text_cannot_break_the_event():
+    """A structural plugin may hand over anything; this runs inside the delivery path."""
+    event = lifecycle_event(
+        build_signal(SignalAction.R_SL),
+        delivery_id="delivery-2",
+        delivery_status="sent",
+        transport="nats",
+        reason=3,  # type: ignore[arg-type]
+    )
+
+    assert event["reason"] == "3"
+
+
+def test_a_record_written_before_reasons_existed_still_renders():
+    record = close_record(reason=None)
+    del record.events[-1]["reason"]
+
+    assert "Reason:" not in format_cycle(record, audience=BROADCAST_AUDIENCE)
+
+
+def test_the_entry_block_never_shows_a_reason():
+    """Only an action line carries one; the entry already says what it is."""
+    record = close_record(reason=None)
+    record.events[0]["reason"] = "SETUP_TAG"
+
+    assert "Reason:" not in format_cycle(record, audience=PRIVATE_AUDIENCE)
+
+
+def test_a_reason_is_escaped_and_clipped(monkeypatch):
+    monkeypatch.setattr(settings.telegram, "timezone", "UTC")
+    record = close_record(reason="<b>flip</b> & " + "x" * 500)
+
+    message_body = format_cycle(record, audience=PRIVATE_AUDIENCE)
+    reason_line = next(line for line in message_body.splitlines() if line.startswith("Reason:"))
+
+    assert "<b>flip</b>" not in reason_line
+    assert "&lt;b&gt;flip&lt;/b&gt; &amp;" in reason_line
+    assert len(reason_line) < 200
+    assert len(message_body) < 4096
+
+
+async def test_a_retried_delivery_keeps_the_reason_it_first_showed(configured_chats):
+    """The outbox retry rebuilds the signal without the strategy's reason."""
+    fake_sink, cycles = FakeSink(), FakeCycles()
+    notifier = TelegramLifecycleNotifier(sink=fake_sink, cycles=cycles)
+
+    await notifier.deliver(queued_event(build_signal(SignalAction.LONG)))
+    await notifier.deliver(
+        queued_event(
+            build_signal(SignalAction.R_SL),
+            delivery_id="delivery-2",
+            delivery_status="unknown",
+            reason="H6_RED_CANDLE",
+        )
+    )
+    record = await notifier.deliver(
+        queued_event(
+            build_signal(SignalAction.R_SL), delivery_id="delivery-2", delivery_status="sent"
+        )
+    )
+
+    assert [event["action"] for event in record.events] == ["LONG", "R_SL"]
+    assert record.events[-1]["delivery_status"] == "sent"
+    assert record.events[-1]["reason"] == "H6_RED_CANDLE"
+    private_edit = next(
+        text for target, _, text in reversed(fake_sink.edited) if target.chat_id == "-1002173777783"
+    )
+    assert "Reason: H6_RED_CANDLE" in private_edit
+    assert all(
+        "H6_RED_CANDLE" not in text
+        for target, _, text in fake_sink.edited
+        if target.chat_id == "-1001111111111"
+    )
 
 
 async def test_a_retried_delivery_updates_its_own_action(configured_chats):

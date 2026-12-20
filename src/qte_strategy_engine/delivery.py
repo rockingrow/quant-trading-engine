@@ -128,7 +128,7 @@ class DeliveryPipeline:
         result = await self.send_staged_signal(signal, delivery_id, shadow=original_shadow)
         if result is None:
             return
-        if await self.finish_delivery(slot, signal, delivery_id, result):
+        if await self.finish_delivery(slot, signal, delivery_id, result, reason=intent.reason):
             self.uncertain_pairs.discard(slot.key)
 
         try:
@@ -195,6 +195,8 @@ class DeliveryPipeline:
         signal: BrokerSignal,
         delivery_id: str,
         outcome: DeliveryResult,
+        *,
+        reason: str | None = None,
     ) -> bool:
         """Checkpoint broker acceptance separately from local state persistence.
 
@@ -207,6 +209,12 @@ class DeliveryPipeline:
         delivery id, so a send that was first reported as ambiguous and later
         confirmed updates its own line in the message instead of appending a
         second one. Queuing only, so Telegram is never in front of the next bar.
+
+        ``reason`` is the strategy's own tag for the decision, known only to the
+        emit path: the outbox row holds the broker payload, which has no field
+        for it. A recovery pass passes none, and the chat keeps the reason it
+        already showed for this delivery. It reaches the chat and the ``signal_emitted``
+        mirror below, and never the broker.
         """
         self._context.telegram.note_signal(
             signal,
@@ -214,6 +222,7 @@ class DeliveryPipeline:
             delivery_status=outcome.status,
             transport=outcome.transport,
             detail=outcome.detail or None,
+            reason=reason,
         )
         if outcome.status is not DeliveryStatus.UNKNOWN:
             self.pending_results[delivery_id] = outcome

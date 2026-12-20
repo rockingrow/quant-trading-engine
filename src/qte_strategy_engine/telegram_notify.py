@@ -96,6 +96,9 @@ MAX_ACTION_BLOCKS = 12
 MAX_RAW_CHARS = 800
 #: A delivery detail is exception text, which nothing bounds either.
 MAX_DETAIL_CHARS = 200
+#: A strategy's reason is a short tag (``H6_RED_CANDLE``); the cap only keeps a
+#: strategy that writes a sentence from crowding the message past the Bot API limit.
+MAX_REASON_CHARS = 120
 
 #: Delivery outcomes that mean the broker has the signal (or was never meant to
 #: get it). Anything else is reported in the message as not delivered.
@@ -127,6 +130,7 @@ def lifecycle_event(
     delivery_status: str,
     transport: str,
     detail: str | None = None,
+    reason: str | None = None,
 ) -> dict[str, Any]:
     """The JSON record of one action, as it is stored and re-rendered from.
 
@@ -139,6 +143,10 @@ def lifecycle_event(
     instead of appending a second one — the runner's outbox retries the *same*
     row, and a cycle must not grow an extra TP1 because its acknowledgement was
     lost once.
+
+    ``reason`` is the strategy's own tag for why it decided (``SignalIntent.reason``).
+    It never reaches the broker — the payload has no field for it — so it is
+    carried here only, and an empty one is stored as absent.
     """
     position = signal.position
     return {
@@ -160,6 +168,7 @@ def lifecycle_event(
         "delivery_status": delivery_status,
         "transport": transport,
         "detail": detail,
+        "reason": str(reason or "").strip() or None,
         "indicators": signal.indicators,
         "inputs": signal.inputs,
     }
@@ -298,7 +307,13 @@ def _entry_block(event: dict) -> str:
     return "\n".join(lines)
 
 
-def _action_block(event: dict) -> str:
+def _action_block(event: dict, *, audience: str = BROADCAST_AUDIENCE) -> str:
+    """One action of the timeline.
+
+    The strategy's reason is a private audience's line: the tag names the rule
+    that decided (``H6_RED_CANDLE``), which a broadcast chat has no business
+    reading, so only ``PRIVATE_AUDIENCE`` gets it.
+    """
     action = _event_action(event)
     icon = ACTION_ICONS.get(action, DEFAULT_ICON) if action is not None else DEFAULT_ICON
     lines = [f"{icon} {escaped(event.get('action'))}"]
@@ -307,6 +322,9 @@ def _action_block(event: dict) -> str:
         lines.append(numbers)
     if _is_bracket_event(event):
         lines.append(escaped(BRACKET_NOTE))
+    reason = str(event.get("reason") or "").strip()
+    if reason and audience == PRIVATE_AUDIENCE:
+        lines.append(f"Reason: {clipped(escaped(reason), MAX_REASON_CHARS)}")
     moment = _format_moment(event.get("timestamp"))
     if moment:
         lines.append(moment)
@@ -405,7 +423,7 @@ def format_cycle(record: TelegramCycleRecord, *, audience: str, include_raw: boo
         action_lines = ["Actions:", DIVIDER]
         if len(shown) < len(actions):
             action_lines.append(f"… {len(actions) - len(shown)} earlier action(s) not shown")
-        action_lines.append("\n\n".join(_action_block(event) for event in shown))
+        action_lines.append("\n\n".join(_action_block(event, audience=audience) for event in shown))
         action_lines.append(DIVIDER)
         body += "\n</pre>\n<pre>" + "\n".join(action_lines)
 
@@ -560,6 +578,7 @@ class TelegramLifecycleNotifier:
         delivery_status: str,
         transport: str,
         detail: str | None = None,
+        reason: str | None = None,
     ) -> None:
         """Queue the message update for one emitted signal.
 
@@ -575,6 +594,7 @@ class TelegramLifecycleNotifier:
             delivery_status=delivery_status,
             transport=transport,
             detail=detail,
+            reason=reason,
         )
         event["strategy"] = signal.strategy
         event["symbol"] = signal.symbol
@@ -723,11 +743,18 @@ def _merge_event(record: TelegramCycleRecord, event: dict[str, Any]) -> None:
     same ``delivery_id`` can reach this twice — once as ``unknown``, then as
     ``sent``. Replacing updates the chat from "not delivered" to delivered
     instead of showing the action twice.
+
+    The reason survives that replacement. The outbox retry rebuilds the signal
+    from its stored payload, which has no field for the strategy's reason, so the
+    retried event arrives without one; dropping the stored reason there would
+    erase the line the first, ambiguous send already showed.
     """
     delivery_id = event.get("delivery_id")
     if delivery_id:
         for index, stored in enumerate(record.events):
             if isinstance(stored, dict) and stored.get("delivery_id") == delivery_id:
+                if not event.get("reason") and stored.get("reason"):
+                    event["reason"] = stored["reason"]
                 record.events[index] = event
                 return
     record.events.append(event)

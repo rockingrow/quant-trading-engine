@@ -33,6 +33,15 @@ Price: 2350 | Quantity: 0.025
 A single-target entry (`tp`) shows `SL: 2330 | TP: 2360` instead, and its
 close is a `🚀 TP` action that flips the header to `CLOSED`.
 
+An action line that the strategy explained carries a `Reason:` line under its
+price and quantity — `Reason: H6_RED_CANDLE` on a close the strategy decided on
+the bar rather than one the broker's resting stop or target filled. The reason
+is the strategy's own tag (`SignalIntent.reason`); the broker's payload has no
+field for it, so it appears in these messages and on the runner's
+`signal_emitted` mirror only. Only the private audience sees it — the tag names
+the rule that decided, which a broadcast chat does not need. It is clipped to
+120 characters, and a close with no reason shows no line.
+
 Create a send-only bot with @BotFather (the broker's own bot works too), add it
 to the chats, and fill in `.env`:
 
