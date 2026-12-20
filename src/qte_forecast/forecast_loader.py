@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from qte_forecast.parameters import ForecastParameter, parse_parameters
-from qte_forecast.schedule import ForecastSchedule
+from qte_forecast.schedule import ScheduleSet, schedule_tables
 from qte_shared.forecasts import ForecastLike, implements_forecast_contract
 from qte_shared.forecasts.mount_manifest import (
     FORECAST_MANIFEST_FILENAME,
@@ -55,7 +55,7 @@ class ForecastModel:
     timeframes: tuple[str, ...]
     default_timeframes: tuple[str, ...]
     #: As declared; the configuration is merged over it before it is parsed.
-    schedule: Mapping[str, Any]
+    schedules: tuple[Mapping[str, Any], ...]
     parameters: tuple[ForecastParameter, ...]
     history_bars: int
     minimum_bars: int
@@ -72,8 +72,12 @@ class ForecastModel:
         unsupported = [label for label in defaults if label not in timeframes]
         if unsupported:
             raise ValueError(f"default timeframe(s) {', '.join(unsupported)} are not supported")
-        schedule = dict(getattr(model_class, "schedule", None) or {})
-        ForecastSchedule.parse(schedule)
+        schedules = schedule_tables(getattr(model_class, "schedule", None))
+        schedule_set = ScheduleSet.parse(schedules)
+        stray = [label for label in schedule_set.by_timeframe if label not in timeframes]
+        if stray:
+            raise ValueError(f"scheduled timeframe(s) {', '.join(stray)} are not supported")
+        schedule_set.over(defaults)
         history_bars = int(getattr(model_class, "history_bars", 1000))
         minimum_bars = int(getattr(model_class, "minimum_bars", 1))
         if not 1 <= minimum_bars <= history_bars:
@@ -84,7 +88,7 @@ class ForecastModel:
             source=source,
             timeframes=timeframes,
             default_timeframes=defaults,
-            schedule=schedule,
+            schedules=schedules,
             parameters=parse_parameters(getattr(model_class, "parameters", ())),
             history_bars=history_bars,
             minimum_bars=minimum_bars,

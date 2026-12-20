@@ -176,7 +176,7 @@ class ForecastService:
                 planned.model_name,
                 "/".join(planned.timeframes),
                 ",".join(planned.symbols),
-                planned.schedule.describe(),
+                planned.describe_schedule(),
             )
         log.info(
             "Forecast service started telegram=%s charts=%s",
@@ -296,8 +296,9 @@ class ForecastService:
     async def _run_if_due(
         self, planned: PlannedModel, series: ForecastSeries, candle: Candle
     ) -> None:
-        occurrence = planned.schedule.occurrence(bucket_close(candle.open_time, series.timeframe))
-        if not planned.schedule.is_due(occurrence, series.timeframe, now=self._clock()):
+        schedule = planned.schedules[series.timeframe]
+        occurrence = schedule.occurrence(bucket_close(candle.open_time, series.timeframe))
+        if not schedule.is_due(occurrence, series.timeframe, now=self._clock()):
             return
         run_key = (planned.model_name, series.symbol, series.timeframe)
         async with self._turn:
@@ -323,7 +324,7 @@ class ForecastService:
                 log.error("%s %s %s gave no forecast: %s", *run_key, result.reason)
                 return
             result = result.model_copy(
-                update={"valid_until": planned.schedule.valid_until(occurrence, series.timeframe)}
+                update={"valid_until": schedule.valid_until(occurrence, series.timeframe)}
             )
             try:
                 await self.state.set_forecast(
@@ -336,7 +337,7 @@ class ForecastService:
                 # The stored copy is for other readers; the message goes out without it.
                 log.exception("Could not store the %s %s %s forecast", *run_key)
             self._answered[run_key] = occurrence
-            speaks_alone = planned.schedule.trigger == CANDLE_CLOSE
+            speaks_alone = schedule.trigger == CANDLE_CLOSE
             self._digest.add(
                 DigestKey(planned.model_name, occurrence, series if speaks_alone else None),
                 ModelAnswer(result, candles),
@@ -452,7 +453,7 @@ class ForecastService:
             "models": [
                 {
                     "name": planned.model_name,
-                    "schedule": planned.schedule.describe(),
+                    "schedule": planned.describe_schedule(),
                     "symbols": planned.symbols,
                     "timeframes": planned.timeframes,
                     "supported_timeframes": list(planned.model.timeframes),

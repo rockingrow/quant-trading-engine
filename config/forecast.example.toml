@@ -28,3 +28,26 @@ minimum_range = 0.0
 # time = "00:00"
 # timezone = "UTC"
 # grace_hours = 30
+#
+# A daily model does the same every day. It is at most 12 hours late by default, so
+# that the first close after a weekend sends nothing for the Sunday.
+#
+# [models.MY_DAILY_MODEL]
+# trigger = "daily"
+# time = "00:00"
+# timezone = "UTC"
+# grace_hours = 12
+#
+# Several schedules for one model, each for timeframes of its own. They replace the
+# model's, and a timeframe has one schedule at most.
+#
+# [[models.MY_MODEL.schedules]]
+# timeframes = ["H1"]
+# trigger = "daily"
+# time = "00:00"
+#
+# [[models.MY_MODEL.schedules]]
+# timeframes = ["H4"]
+# trigger = "weekly"
+# weekday = "MON"
+# time = "00:00"

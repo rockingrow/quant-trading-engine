@@ -1,7 +1,7 @@
 """What one Telegram message holds.
 
 A model that watches every close speaks when it finds something, on one symbol and one
-timeframe: that is a message of its own, sent at once. A weekly model speaks about all
+timeframe: that is a message of its own, sent at once. A daily or weekly model speaks about all
 of its symbols and timeframes at the same moment. Their bars close within a second of
 each other, so the results are held for a short window and handed over together.
 

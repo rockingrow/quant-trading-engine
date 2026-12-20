@@ -54,8 +54,9 @@ class ForecastBase(ABC):
     timeframes: Sequence[str] = ()
     #: The ones it runs on when the configuration names none; empty means all.
     default_timeframes: Sequence[str] = ()
-    #: When it runs by itself — the schedule keys of ``config/forecast.toml``.
-    schedule: Mapping[str, Any] = {"trigger": "candle_close"}
+    #: When it runs by itself — the schedule keys of ``config/forecast.toml``. Several
+    #: schedules are a list of such tables, each naming its ``timeframes``.
+    schedule: Mapping[str, Any] | Sequence[Mapping[str, Any]] = {"trigger": "candle_close"}
     #: What ``[models.<name>.params]`` and ``/forecast`` may set, in the order
     #: the command lists them. See :class:`qte_forecast.parameters.ForecastParameter`.
     parameters: Sequence[Mapping[str, Any]] = ()

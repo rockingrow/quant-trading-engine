@@ -43,7 +43,7 @@ def check() -> int:
     for entry in planned:
         print(
             f"{entry.model_name}: {', '.join(entry.timeframes)} on {', '.join(entry.symbols)}; "
-            f"{entry.schedule.describe()}; params {entry.params}"
+            f"{entry.describe_schedule()}; params {entry.params}"
         )
     for failure in failures:
         print(f"Not loaded: {failure}")

@@ -12,11 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A forecast service, `qte-forecast`, that runs private models the way the
   runner runs strategies.** Repositories are mounted in the git-ignored
   `__forecasts__/` and publish models through `manifest.py`'s `load_all()`. A
-  model runs on every close of its timeframe or once a week, on the first
-  close at or after a configured weekday and time; `config/forecast.toml`
-  overrides its symbols, timeframes, schedule and parameters. Results go to
+  model runs on every close of its timeframe, or once a day or once a week, on
+  the first close at or after a configured time. It may have several schedules,
+  each for timeframes of its own, such as H1 every day and H4 every week.
+  `config/forecast.toml` overrides its symbols, timeframes, schedule and parameters. Results go to
   the private Telegram chats: what a model finds on a close is one message, and a
-  weekly run is one message for all its symbols and timeframes. The latest of
+  daily or weekly run is one message for all its symbols and timeframes. The latest of
   each series is kept in Redis. A stated probability must carry its
   baseline. The service sends no orders and has no tables. See
   `docs/forecasts.md`.

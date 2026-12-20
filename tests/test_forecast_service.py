@@ -216,6 +216,21 @@ async def test_a_bar_before_monday_does_not_answer_for_the_week(state):
     assert private_model.runs == []
 
 
+async def test_a_daily_model_runs_once_a_day_and_skips_the_weekend(state):
+    private_model = model_class()
+    private_model.schedule = {"trigger": "daily", "time": "00:00"}
+    friday = MONDAY - timedelta(days=3)
+    await store(state, friday - HOUR)
+    service = ClockedService(state, private_model)
+    # Friday 00:00 to 22:00, Sunday from 22:00 on, then Monday's first hours.
+    closes = [friday + hours * HOUR for hours in range(23)]
+    closes += [MONDAY + hours * HOUR for hours in range(-2, 4)]
+    for closed_at in closes:
+        service.now = closed_at
+        await service.close_bar(bar(closed_at))
+    assert [run.context.as_of for run in private_model.runs] == [friday, MONDAY]
+
+
 async def test_a_restart_neither_repeats_nor_misses_the_weekly_run(state):
     private_model = model_class()
     await store(state, MONDAY + 2 * HOUR)
@@ -663,6 +678,31 @@ async def test_a_weekly_run_is_one_message_with_a_picture_for_each_symbol(state,
         [("FVG", "XAUUSD", "H1"), ("FVG", "XAUUSD", "M15")],
     ]
     assert notifier.pictures == [PNG_HEADER] * 2
+
+
+async def test_schedules_of_one_model_share_a_message_when_they_meet(state):
+    schedules = [
+        {"timeframes": ["M15"], "trigger": "daily"},
+        {"timeframes": ["H1"], "trigger": "weekly"},
+    ]
+    gaps = model_class(schedule=schedules, timeframes=BOTH)
+    service = ClockedService(state, gaps, feeds=TWO_TIMEFRAMES, group_seconds=0.05)
+    for candle in await monday_closes(state):
+        await service.on_candle(candle)
+    await service.settled()
+    [monday] = service.notifier.groups
+    assert {result.timeframe for result in monday} == {"M15", "H1"}
+    # On Tuesday only the daily one is due.
+    service.now = MONDAY + timedelta(days=1)
+    quarter = bar(service.now).model_copy(
+        update={"timeframe": "M15", "open_time": service.now - timedelta(minutes=15)}
+    )
+    await state.push_candle(quarter)
+    await service.on_candle(quarter)
+    await service.on_candle(bar(service.now))
+    await service.settled()
+    assert [result.timeframe for result in service.notifier.groups[-1]] == ["M15"]
+    assert len(service.notifier.groups) == 2
 
 
 async def test_every_model_can_be_asked_about_a_symbol_at_once(state, boards):

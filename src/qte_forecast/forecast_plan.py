@@ -10,6 +10,18 @@
     [models.FVG.params]
     min_gap_atr = 0.25
 
+A model with several schedules lists them, each with its own timeframes:
+
+.. code-block:: toml
+
+    [[models.FVG.schedules]]
+    timeframes = ["H1"]
+    trigger = "daily"
+
+    [[models.FVG.schedules]]
+    timeframes = ["H4"]
+    trigger = "weekly"
+
 Every key is optional and overrides what the model declares. The file decides
 *which* models run the way ``strategies_mapping.toml`` does: with no file, every
 mounted model runs on its defaults; once there is one, only what it lists runs.
@@ -30,7 +42,14 @@ from typing import Any
 
 from qte_forecast.forecast_loader import ForecastModel
 from qte_forecast.parameters import resolve_parameters
-from qte_forecast.schedule import SCHEDULE_KEYS, ForecastSchedule, merge_schedule
+from qte_forecast.schedule import (
+    SCHEDULE_KEYS,
+    TRIGGER_KEY,
+    ForecastSchedule,
+    ScheduleSet,
+    describe_schedules,
+    merge_schedule,
+)
 from qte_shared.logging_setup import get_logger
 from qte_shared.market_data_plan import SymbolFeed
 from qte_shared.timeframes import normalize_timeframe
@@ -38,7 +57,10 @@ from qte_shared.timeframes import normalize_timeframe
 log = get_logger(__name__)
 
 MODELS_TABLE = "models"
-_MODEL_KEYS = frozenset({"enabled", "symbols", "timeframes", "params"}) | SCHEDULE_KEYS
+SCHEDULES_KEY = "schedules"
+_MODEL_KEYS = (
+    frozenset({"enabled", "symbols", "timeframes", "params", SCHEDULES_KEY}) | SCHEDULE_KEYS
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +76,8 @@ class PlannedModel:
     """One model as this deployment runs it."""
 
     model: ForecastModel
-    schedule: ForecastSchedule
+    #: By timeframe, one for each in :attr:`series`.
+    schedules: Mapping[str, ForecastSchedule]
     params: dict[str, Any] = field(default_factory=dict)
     series: tuple[ForecastSeries, ...] = ()
 
@@ -69,6 +92,9 @@ class PlannedModel:
     @property
     def timeframes(self) -> list[str]:
         return list(dict.fromkeys(entry.timeframe for entry in self.series))
+
+    def describe_schedule(self) -> str:
+        return describe_schedules(self.schedules)
 
 
 def load_forecast_plan(
@@ -125,46 +151,94 @@ def _plan_model(
     configured_params = entry.get("params", {})
     if not isinstance(configured_params, dict):
         raise ValueError("params must be a table")
-    schedule = ForecastSchedule.parse(
-        merge_schedule(
-            model.schedule, {key: chosen for key, chosen in entry.items() if key in SCHEDULE_KEYS}
-        )
-    )
+    schedule_set = ScheduleSet.parse(_declared_schedules(model, entry))
+    timeframes = _planned_timeframes(model, entry, schedule_set)
+    series = _series(model, entry, feeds, timeframes)
     return PlannedModel(
         model=model,
-        schedule=schedule,
+        schedules=schedule_set.over(dict.fromkeys(planned.timeframe for planned in series)),
         params=resolve_parameters(model.parameters, configured_params),
-        series=_series(model, entry, feeds),
+        series=series,
     )
 
 
-def _series(
-    model: ForecastModel, entry: Mapping[str, Any], feeds: Sequence[SymbolFeed]
-) -> tuple[ForecastSeries, ...]:
-    timeframes = [
-        normalize_timeframe(label) for label in _labels(entry, "timeframes")
-    ] or model.default_timeframes
-    unsupported = [label for label in timeframes if label not in model.timeframes]
+def _declared_schedules(model: ForecastModel, entry: Mapping[str, Any]) -> Any:
+    """The model's own schedules with what the configuration says of them on top."""
+    configured = {key: chosen for key, chosen in entry.items() if key in SCHEDULE_KEYS}
+    if SCHEDULES_KEY in entry:
+        if configured:
+            raise ValueError(
+                f"{', '.join(sorted(configured))} belongs in one of the "
+                f"{SCHEDULES_KEY}, not beside them"
+            )
+        listed = entry[SCHEDULES_KEY]
+        if not isinstance(listed, list) or not listed:
+            raise ValueError(f"{SCHEDULES_KEY} must be a list of tables, got {listed!r}")
+        return listed
+    if not configured:
+        return model.schedules
+    if len(model.schedules) > 1:
+        if TRIGGER_KEY not in configured:
+            raise ValueError(
+                f"{model.model_name} has {len(model.schedules)} schedules, so "
+                f"{', '.join(sorted(configured))} could mean either; "
+                f"list them all as {SCHEDULES_KEY}"
+            )
+        return configured
+    return merge_schedule(model.schedules[0], configured)
+
+
+def _planned_timeframes(
+    model: ForecastModel, entry: Mapping[str, Any], schedule_set: ScheduleSet
+) -> list[str]:
+    """What the file names, in ``timeframes`` or in its schedules, or the model's default."""
+    named = [normalize_timeframe(label) for label in _labels(entry, "timeframes")]
+    scheduled = list(schedule_set.by_timeframe) if SCHEDULES_KEY in entry else []
+    stray = [label for label in scheduled if named and label not in named]
+    if stray:
+        raise ValueError(f"{', '.join(stray)} has a schedule but is not in timeframes")
+    if not named:
+        others = model.default_timeframes if schedule_set.remaining or not scheduled else ()
+        named = [*others, *scheduled]
+    unsupported = [label for label in dict.fromkeys(named) if label not in model.timeframes]
     if unsupported:
         raise ValueError(
             f"{model.model_name} does not support {', '.join(unsupported)} "
             f"(supported: {', '.join(model.timeframes)})"
         )
+    return list(dict.fromkeys(named))
+
+
+def _series(
+    model: ForecastModel,
+    entry: Mapping[str, Any],
+    feeds: Sequence[SymbolFeed],
+    timeframes: Sequence[str],
+) -> tuple[ForecastSeries, ...]:
     fed = {feed.symbol: feed.timeframes for feed in feeds}
     symbols = [label.upper() for label in _labels(entry, "symbols")]
     # A symbol left out is a choice; a symbol named and not fed is a mistake.
     wanted = [
         ForecastSeries(symbol, timeframe)
-        for timeframe in dict.fromkeys(timeframes)
+        for timeframe in timeframes
         for symbol in dict.fromkeys(symbols or fed)
         if symbols or timeframe in fed[symbol]
     ]
-    missing = [series for series in wanted if series.timeframe not in fed.get(series.symbol, ())]
-    if missing or not wanted:
-        names = ", ".join(f"{series.symbol} {series.timeframe}" for series in missing)
+    missing = [
+        f"{series.symbol} {series.timeframe}"
+        for series in wanted
+        if series.timeframe not in fed.get(series.symbol, ())
+    ]
+    unfed = [label for label in timeframes if label not in {series.timeframe for series in wanted}]
+    # A timeframe the file names and no symbol is fed would otherwise never be heard of.
+    if entry.get("timeframes") or entry.get(SCHEDULES_KEY) or not wanted:
+        missing += unfed
+    elif unfed:
+        log.warning("%s does not run on %s: no symbol is fed it", model.model_name, unfed)
+    if missing:
         raise ValueError(
             f"{model.model_name} needs candles the feed does not carry: "
-            f"{names or ', '.join(timeframes)}. Add the timeframe to the symbol in "
+            f"{', '.join(missing)}. Add the timeframe to the symbol in "
             "config/data_providers/<provider>.toml"
         )
     return tuple(wanted)

@@ -164,17 +164,40 @@ an arrow says where price could go, not by which path or when.
 
 ## When a model runs
 
-Both schedules are driven by a closing candle, never by a timer.
+Every schedule is driven by a closing candle, never by a timer.
 
 | `trigger` | Runs |
 | --- | --- |
 | `candle_close` | on every close of its timeframe |
+| `daily` | on the first close **at or after** `time` in `timezone`, once a day |
 | `weekly` | on the first close **at or after** `weekday` + `time` in `timezone`, once a week |
 
 A weekly run accepts being up to `grace_hours` late, 30 by default. That covers a
 holiday Monday, whose first bar may close a day late, and a service that was down
 at the moment: it catches up from Redis when it starts. Later than that, the week is
-skipped. A `candle_close` run is dropped once the next bar has closed.
+skipped. A daily run accepts 12 hours by default: the first close after a weekend comes 22
+to 23 hours after Sunday's midnight, and would otherwise send Sunday's forecast just before
+Monday's. A `candle_close` run is dropped once the next bar has closed.
+
+A model may have several schedules, each for timeframes of its own. The model declares a
+list, and the configuration replaces it whole:
+
+```toml
+[[models.FVG.schedules]]
+timeframes = ["H1"]
+trigger = "daily"
+time = "00:00"
+
+[[models.FVG.schedules]]
+timeframes = ["H4"]
+trigger = "weekly"
+weekday = "MON"
+time = "00:00"
+```
+
+A timeframe has one schedule at most. One schedule may leave `timeframes` out, and is then for
+every timeframe the others do not name. Runs of one model that fall on the same moment share a
+message, so on Monday the two above arrive as one.
 
 ## Configuring
 
@@ -193,7 +216,7 @@ only when the ingester's `server_timezone` is right and the broker's day starts 
 candles the feed does not carry stop the service at start-up with the reason.
 
 `QTE_FORECAST__*` in `.env.example` covers the paths, the chats, the time one run may
-take and how long a weekly run waits for its other symbols and timeframes.
+take and how long a daily or weekly run waits for its other symbols and timeframes.
 
 ## What comes out
 
@@ -202,10 +225,10 @@ take and how long a weekly run waits for its other symbols and timeframes.
   | `trigger` | One message is |
   | --- | --- |
   | `candle_close` | one finding: one symbol, one timeframe, one picture, sent as soon as it is found |
-  | `weekly` | the whole run: every symbol and timeframe, with one picture per symbol |
+  | `daily`, `weekly` | the whole run: every symbol and timeframe, with one picture per symbol |
 
-  A run with nothing to report sends nothing, and in a weekly one the quiet symbols are left
-  out. A timeframe whose first bar of the week closes later than the others' comes in a
+  A run with nothing to report sends nothing, and in a daily or weekly one the quiet symbols are left
+  out. A timeframe whose first bar of the day or week closes later than the others' comes in a
   message of its own. It goes to `QTE_FORECAST__CHAT_IDS`, or to the private chats when that
   is empty, never to the broadcast one.
 - **One picture per symbol.** Each model is a column, in the order `config/forecast.toml` lists
@@ -225,7 +248,7 @@ take and how long a weekly run waits for its other symbols and timeframes.
   reaches a decision: this is for reading.
 
 A model that raises, returns something unreadable or overruns its time logs an error and
-costs the others nothing. A weekly model that failed is tried again after a restart.
+costs the others nothing. A daily or weekly model that failed is tried again after a restart.
 
 ## Asking by hand
 

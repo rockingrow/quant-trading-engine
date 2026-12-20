@@ -102,6 +102,34 @@ def test_a_weekly_run_is_due_until_its_grace_ends():
     assert not schedule.is_due(MONDAY, "H1", now=MONDAY + timedelta(hours=31))
 
 
+DAILY_UTC = {"trigger": "daily", "time": "00:00"}
+
+
+@pytest.mark.parametrize("hours", [0, 1, 23])
+def test_a_daily_close_belongs_to_the_last_midnight(hours):
+    schedule = ForecastSchedule.parse(DAILY_UTC)
+    tuesday = MONDAY + timedelta(days=1)
+    assert schedule.occurrence(tuesday + timedelta(hours=hours)) == tuesday
+    assert schedule.valid_until(tuesday, "H1") == tuesday + timedelta(days=1)
+
+
+def test_a_daily_moment_later_in_the_day_belongs_to_yesterday_until_then():
+    schedule = ForecastSchedule.parse({**DAILY_UTC, "time": "06:00"})
+    assert schedule.occurrence(MONDAY + timedelta(hours=5)) == MONDAY - timedelta(hours=18)
+    assert schedule.occurrence(MONDAY + timedelta(hours=6)) == MONDAY + timedelta(hours=6)
+    assert schedule.describe().startswith("daily, 06:00 UTC")
+
+
+def test_the_first_close_after_a_weekend_sends_nothing_for_the_sunday():
+    schedule = ForecastSchedule.parse(DAILY_UTC)
+    for hours_before_monday in (1, 2):
+        closed_at = MONDAY - timedelta(hours=hours_before_monday)
+        sunday = schedule.occurrence(closed_at)
+        assert sunday == MONDAY - timedelta(days=1)
+        assert not schedule.is_due(sunday, "H1", now=closed_at)
+    assert schedule.is_due(MONDAY, "H1", now=MONDAY + timedelta(hours=12))
+
+
 def test_a_candle_close_run_is_stale_once_the_next_bar_has_closed():
     schedule = ForecastSchedule.parse({"trigger": "candle_close"})
     assert schedule.is_due(MONDAY, "M15", now=MONDAY + timedelta(minutes=15))
@@ -114,6 +142,8 @@ def test_a_candle_close_run_is_stale_once_the_next_bar_has_closed():
     [
         {"trigger": "hourly"},
         {"trigger": "candle_close", "weekday": "MON"},
+        {"trigger": "daily", "weekday": "MON"},
+        {"trigger": "daily", "grace_hours": 24},
         {"trigger": "weekly", "weekday": "MOONDAY"},
         {"trigger": "weekly", "time": "25:00"},
         {"trigger": "weekly", "timezone": "Mars/Olympus"},
@@ -310,7 +340,91 @@ def test_a_file_runs_only_what_it_lists_with_its_overrides(tmp_path):
     (planned,) = load_forecast_plan(config_file, published(FVG=WeeklyGap, CLOSES=EveryClose), FEEDS)
     assert planned.model_name == "FVG"
     assert planned.params == {"min_gap_atr": 0.5}
-    assert planned.schedule.describe().startswith("weekly, MON 06:00 UTC")
+    assert planned.describe_schedule().startswith("weekly, MON 06:00 UTC")
+
+
+H1_DAILY_H4_WEEKLY = (
+    {"timeframes": ["H1"], "trigger": "daily", "time": "00:00"},
+    {"timeframes": ["H4"], "trigger": "weekly", "weekday": "MON", "time": "00:00"},
+)
+H4_FEEDS = [SymbolFeed(symbol="XAUUSD", market="fx", timeframes=("M15", "H1", "H4"))]
+
+
+class TwoSchedules(WeeklyGap):
+    timeframes = ("H1", "H4")
+    schedule = H1_DAILY_H4_WEEKLY
+
+
+SCHEDULES_IN_THE_FILE = """
+[[models.FVG.schedules]]
+timeframes = ["H1"]
+trigger = "daily"
+[[models.FVG.schedules]]
+timeframes = ["H4"]
+trigger = "weekly"
+"""
+
+
+@pytest.mark.parametrize("content", ["[models.FVG]", SCHEDULES_IN_THE_FILE])
+def test_each_timeframe_may_have_its_own_schedule(tmp_path, content):
+    declared = TwoSchedules if content == "[models.FVG]" else type("Plain", (TwoSchedules,), {})
+    if declared is not TwoSchedules:
+        declared.schedule = {"trigger": "candle_close"}
+    (planned,) = load_forecast_plan(
+        write_plan(tmp_path, content), published(FVG=declared), H4_FEEDS
+    )
+    assert planned.timeframes == ["H1", "H4"]
+    assert {label: entry.trigger for label, entry in planned.schedules.items()} == {
+        "H1": "daily",
+        "H4": "weekly",
+    }
+    assert planned.describe_schedule() == (
+        "H1: daily, 00:00 UTC, first close from then; "
+        "H4: weekly, MON 00:00 UTC, first close from then"
+    )
+
+
+def test_one_schedule_may_be_for_every_timeframe_the_others_leave(tmp_path):
+    content = """
+    [[models.FVG.schedules]]
+    trigger = "candle_close"
+    [[models.FVG.schedules]]
+    timeframes = ["H4"]
+    trigger = "weekly"
+    """
+    (planned,) = load_forecast_plan(
+        write_plan(tmp_path, content), published(FVG=TwoSchedules), H4_FEEDS
+    )
+    assert [planned.schedules[label].trigger for label in ("H1", "H4")] == [
+        "candle_close",
+        "weekly",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        ('[models.FVG]\ntime = "06:00"', "has 2 schedules"),
+        ('[models.FVG]\ntime = "06:00"\n' + SCHEDULES_IN_THE_FILE[1:], "not beside them"),
+        ('[models.FVG]\ntimeframes = ["H1"]\n' + SCHEDULES_IN_THE_FILE[1:], "not in timeframes"),
+        (SCHEDULES_IN_THE_FILE.replace("H4", "H1"), "more than one schedule"),
+        (SCHEDULES_IN_THE_FILE.replace("H4", "M15"), "does not support M15"),
+        (SCHEDULES_IN_THE_FILE.replace('timeframes = ["H4"]', "timeframes = []"), "list of names"),
+        ("[models.FVG]\nschedules = []", "list of tables"),
+    ],
+)
+def test_schedules_that_contradict_each_other_are_refused(tmp_path, content, reason):
+    with pytest.raises(ValueError, match=reason):
+        load_forecast_plan(write_plan(tmp_path, content), published(FVG=TwoSchedules), H4_FEEDS)
+
+
+def test_a_timeframe_the_file_names_and_nothing_feeds_is_refused(tmp_path):
+    config_file = write_plan(tmp_path, SCHEDULES_IN_THE_FILE)
+    with pytest.raises(ValueError, match="does not carry: H4"):
+        load_forecast_plan(config_file, published(FVG=TwoSchedules), FEEDS)
+    # By its own defaults the model runs where it can.
+    (planned,) = load_forecast_plan(tmp_path / "absent.toml", published(FVG=TwoSchedules), FEEDS)
+    assert planned.timeframes == ["H1"] and set(planned.schedules) == {"H1"}
 
 
 def test_a_disabled_model_is_left_out_even_when_it_is_not_mounted(tmp_path):
