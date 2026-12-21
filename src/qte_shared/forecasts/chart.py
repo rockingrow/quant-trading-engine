@@ -79,7 +79,9 @@ class ForecastChart(BaseModel):
     #: Turning points joined in order, and then joined to the last close.
     path: tuple[ChartPoint, ...] = Field(default=(), max_length=12)
     lines: tuple[ChartLine, ...] = Field(default=(), max_length=6)
-    zones: tuple[ChartZone, ...] = Field(default=(), max_length=10)
+    #: Room for every zone a model still holds open across the window it read, not
+    #: only the handful it scores: a reader judges a level by the ones around it.
+    zones: tuple[ChartZone, ...] = Field(default=(), max_length=40)
     #: Two at most: the second colour is the last one that is easy to tell apart.
     scenarios: tuple[ChartScenario, ...] = Field(default=(), max_length=2)
 

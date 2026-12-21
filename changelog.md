@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Position and forecast charts reach back over far more of the cached
+  history.** A position chart now shows the six hundred bars before the entry on
+  every timeframe, counted in bars rather than in wall-clock hours, so a weekend
+  costs it nothing; it used to show between one and thirty days depending on the
+  timeframe. A forecast chart reaches up to six hundred candles instead of three
+  hundred, and an old zone now pulls the window back just as far as an old
+  pattern does. Past three hundred candles both pictures are drawn wider rather
+  than with thinner candles, until they reach the size Telegram scales a photo
+  down to, so the extra history costs pixels and not legibility. A forecast
+  chart also takes forty zones instead of ten, which is what lets a model draw
+  the whole book of levels it is holding open. See `docs/telegram.md` and
+  `docs/forecasts.md`.
+
 ### Added
 
 - **Post chosen forecasts to public Telegram channels, steered from the operator bot.**

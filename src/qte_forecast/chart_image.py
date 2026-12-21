@@ -34,11 +34,20 @@ from qte_shared.timeframes import timeframe_seconds
 
 #: Candles shown: enough to see a move in, few enough to tell them apart.
 FEWEST_CANDLES = 90
-MOST_CANDLES = 300
-#: A zone may be far older than anything worth showing; it starts at the edge then.
-MOST_CANDLES_FOR_A_ZONE = 160
-#: Candles kept before the oldest point of a pattern.
+MOST_CANDLES = 600
+#: Candles kept before the oldest point of a pattern, or the oldest open zone.
 LEAD_CANDLES = 14
+#: Candles a cell of the stated size holds at the legibility the sizes were chosen
+#: for. Past it the cell grows wider instead of squeezing them, up to the point
+#: where :data:`LONGEST_SIDE` caps the picture.
+CANDLES_PER_CELL = 300
+#: Widest the hypothetical margin gets, in candles. It is a share of the window,
+#: so without a cap a long window would spend a quarter of itself on empty space.
+MOST_MARGIN_CANDLES = round(CANDLES_PER_CELL * 0.28)
+#: How far past the candles and the levels a zone may open the price axis, as a
+#: share of what they already span. Everything else on the chart sets the frame
+#: first; this is only what a shaded band is allowed to add to it.
+MOST_ZONE_REACH = 0.15
 
 INK = "#191919"
 SECONDARY_INK = "#666666"
@@ -90,6 +99,14 @@ def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo =
 
     columns = board_columns(answers)
     cell_width, cell_height = LONE_CELL if len(answers) == 1 else BOARD_CELL
+    # Worked out once, here, because the widest window decides the cell every column
+    # is drawn in, and each cell then draws the window it asked for.
+    shown_counts = [
+        [_candles_to_show(answer.result.chart, answer.candles) for answer in column]
+        for column in columns
+    ]
+    widest = max(max(column) for column in shown_counts)
+    cell_width *= min(max(widest / CANDLES_PER_CELL, 1.0), MOST_CANDLES / CANDLES_PER_CELL)
     heading = HEADING_HEIGHT if len(columns) > 1 else 0.0
     width = cell_width * len(columns)
     height = cell_height * max(map(len, columns)) + heading
@@ -114,6 +131,7 @@ def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo =
                 (left / width, bottom / height, cell_width / width, cell_height / height),
                 answer,
                 display_zone,
+                shown_count=shown_counts[across][down],
                 # The heading has said it already.
                 model_name="" if heading else answer.result.model,
                 caption_length=round(14.4 * cell_width),
@@ -129,6 +147,7 @@ def _draw_cell(
     answer: ModelAnswer,
     display_zone: tzinfo,
     *,
+    shown_count: int,
     model_name: str,
     caption_length: int,
 ) -> None:
@@ -136,7 +155,6 @@ def _draw_cell(
     left, bottom, width, height = place
     result, chart = answer.result, answer.result.chart
     assert chart is not None
-    shown_count = _candles_to_show(chart, answer.candles)
     shown = answer.candles[-shown_count:]
     axes = figure.add_axes(
         (left + 0.075 * width, bottom + 0.075 * height, 0.905 * width, 0.775 * height)
@@ -174,9 +192,11 @@ def _candles_to_show(chart: ForecastChart, candles: Window) -> int:
     def age(moment: datetime) -> int:
         return len(candles) - 1 - _position(candles, moment)
 
+    # A zone reaches as far back as a pattern does: a model's oldest open level is
+    # the reason to go this far at all. Older than the window, it starts at the edge.
     wanted = [FEWEST_CANDLES]
     wanted += [age(point.time) + LEAD_CANDLES for point in chart.path]
-    wanted += [min(age(zone.since) + LEAD_CANDLES, MOST_CANDLES_FOR_A_ZONE) for zone in chart.zones]
+    wanted += [age(zone.since) + LEAD_CANDLES for zone in chart.zones]
     return min(max(wanted), MOST_CANDLES)
 
 
@@ -216,7 +236,7 @@ class _Drawing:
         self._close = shown[-1].close
         asked = max((scenario.bars_ahead or 0 for scenario in chart.scenarios), default=0)
         #: Room on the right for the arrows, and for a label beyond them.
-        room = max(round(len(shown) * 0.28), round(asked * 2.6), 4)
+        room = max(min(round(len(shown) * 0.28), MOST_MARGIN_CANDLES), round(asked * 2.6), 4)
         self._edge = self._last + room
         #: Where an arrow ends when its model does not mind.
         self._reach = round(room * 0.4)
@@ -248,10 +268,20 @@ class _Drawing:
         prices += [point.price for point in self._chart.path]
         prices += [scenario.price for scenario in self._chart.scenarios]
         prices += [self._price_of(line, last + self._reach) for line in self._chart.lines]
-        prices += [
-            price for zone in self._chart.zones for price in (zone.price_low, zone.price_high)
-        ]
         lowest, highest = min(prices), max(prices)
+        # A zone opens the frame too, but only so far. A model may hold a whole book
+        # of levels open, and one of them sitting far from price would otherwise
+        # flatten the candles the chart is actually about. A zone past the limit is
+        # still drawn, clipped at the edge; the level it belongs to is on the axis
+        # already when the model thought it worth an arrow.
+        reach = (highest - lowest) * MOST_ZONE_REACH
+        near_enough = [
+            price
+            for zone in self._chart.zones
+            for price in (zone.price_low, zone.price_high)
+            if lowest - reach <= price <= highest + reach
+        ]
+        lowest, highest = min([lowest, *near_enough]), max([highest, *near_enough])
         height = (highest - lowest) or abs(highest) * 0.001 or 1.0
         # Enough for the three rows of text beyond the highest and the lowest level.
         axes.set_ylim(lowest - 0.21 * height, highest + 0.21 * height)

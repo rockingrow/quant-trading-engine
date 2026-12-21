@@ -15,12 +15,12 @@ import pytest
 from qte_shared.models import Candle
 from qte_strategy_engine.position_chart import (
     EXIT_MARKS,
+    LOOKBACK_BARS,
     STOP_COLOR,
     TARGET_COLOR,
     ChartExit,
     ChartLevels,
     charts_available,
-    lookback_for,
     price_decimals,
     render_position_chart,
     select_window,
@@ -64,24 +64,24 @@ def _levels(candles: list[Candle], entry_index: int, *, side: str = "LONG") -> C
     )
 
 
-def test_lookback_follows_the_operator_table():
-    assert lookback_for("M5") == timedelta(days=1)
-    assert lookback_for("15") == timedelta(days=3)
-    assert lookback_for("H1") == timedelta(weeks=1)
-    assert lookback_for("H4") == timedelta(weeks=2)
-    assert lookback_for("D1") == timedelta(days=30)
+def test_the_lookback_is_the_same_bar_count_on_every_timeframe():
+    candles = _candles(900)
+    levels = _levels(candles, 800)
+    # Counted in bars rather than in wall-clock hours, so a weekend takes no room
+    # and the picture is as long on M15 as it is on D1.
+    for timeframe in ("M5", "M15", "H1", "H4", "D1"):
+        assert len(select_window(candles, timeframe, levels).candles) == LOOKBACK_BARS + 1
 
 
-def test_entry_window_ends_on_the_entry_bar_and_reaches_back_three_days():
-    candles = _candles(500)
-    levels = _levels(candles, 400)
+def test_entry_window_ends_on_the_entry_bar_and_reaches_back_the_whole_lookback():
+    candles = _candles(900)
+    levels = _levels(candles, 800)
 
     window = select_window(candles, "M15", levels)
 
-    assert window.candles[-1] == candles[400]
+    assert window.candles[-1] == candles[800]
     assert window.entry_index == len(window.candles) - 1
-    # Three days of M15 bars before the entry bar, plus the entry bar itself.
-    assert len(window.candles) == 3 * 96 + 1
+    assert len(window.candles) == LOOKBACK_BARS + 1
     assert window.exit_index is None
 
 

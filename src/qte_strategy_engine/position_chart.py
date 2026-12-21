@@ -4,7 +4,7 @@ Two pictures per cycle, both from the candles the runner already keeps in
 Redis:
 
 * **entry** — the bars leading up to the entry, far enough back to see the
-  setup (:data:`LOOKBACK`), with the entry, stop and targets drawn as dashed
+  setup (:data:`LOOKBACK_BARS`), with the entry, stop and targets drawn as dashed
   levels that run on into an empty margin on the right.
 * **exit** — the same window carried on to the bar that closed the position,
   with a dashed path and a title showing the final action, green for a
@@ -40,19 +40,33 @@ from qte_shared.chart_watermark import draw_watermark
 from qte_shared.models import Candle
 from qte_shared.timeframes import CLOCK_TOLERANCE, normalize_timeframe, timeframe_seconds
 
-#: How far before the entry bar a chart reaches, per timeframe: long enough to
-#: show the swing the entry came out of. The operator's choice for M5 to D1;
-#: M1 and M30 sit between their neighbours.
-LOOKBACK: dict[str, timedelta] = {
-    "M1": timedelta(hours=6),
-    "M5": timedelta(days=1),
-    "M15": timedelta(days=3),
-    "M30": timedelta(days=5),
-    "H1": timedelta(weeks=1),
-    "H4": timedelta(weeks=2),
-    "D1": timedelta(days=30),
-}
-DEFAULT_LOOKBACK_BARS = 200
+#: How far before the entry bar a chart reaches, in bars: as much of the window
+#: Redis keeps as a picture can carry at a legible candle width, so the entry is
+#: read against the trend around it and not just the session it happened in. The
+#: same count on every timeframe, and counted in bars rather than in hours, so a
+#: weekend costs the chart nothing. Fewer bars are drawn when the cache holds
+#: fewer, which is the ordinary case on a timeframe the engine has just started on.
+LOOKBACK_BARS = 600
+#: Most bars a picture draws in total. The exit picture runs from the lookback to
+#: the bar that closed the position, so a position held for weeks would otherwise
+#: draw the whole cache. Past this the window gives up its oldest bars, and a very
+#: long hold loses its entry bar the way one that scrolled out of Redis does.
+MOST_BARS = 900
+
+#: Figure size in inches. The width is for :data:`CANDLES_PER_FIGURE` bars and
+#: grows with the window past that, so a long chart keeps the candle width of a
+#: short one instead of squeezing every bar into a hairline.
+FIGURE_WIDTH = 12.0
+FIGURE_HEIGHT = 6.6
+CANDLES_PER_FIGURE = 300
+#: Telegram scales a photo down to this many pixels on its longer side, so width
+#: beyond it costs bytes and buys no detail: the resolution gives way instead.
+LONGEST_SIDE = 2560
+#: White border the figure is saved with, on each side.
+PAD_INCHES = 0.3
+#: Widest the right-hand margin gets, in bars. It is a share of the window, so
+#: without a cap a long window would spend a sixth of itself on empty space.
+MOST_MARGIN_BARS = round(CANDLES_PER_FIGURE * 0.16)
 
 #: Points for the "SYMBOL · TF · SIDE" title.
 TITLE_FONT_SIZE = 13
@@ -128,12 +142,6 @@ class ChartWindow:
     exit_index: int | None = None
 
 
-def lookback_for(timeframe: str) -> timedelta:
-    """The span shown before the entry bar on a *timeframe* chart."""
-    label = normalize_timeframe(timeframe)
-    return LOOKBACK.get(label, timedelta(seconds=timeframe_seconds(label) * DEFAULT_LOOKBACK_BARS))
-
-
 def _as_utc(moment: datetime) -> datetime:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=UTC)
@@ -167,7 +175,7 @@ def select_window(
     """Cut the cached history down to what the picture shows.
 
     It ends on the entry bar (entry picture) or the exit bar (exit picture),
-    and starts :func:`lookback_for` before the entry bar — or at the oldest
+    and starts :data:`LOOKBACK_BARS` before the entry bar — or at the oldest
     cached bar when the cache does not reach that far. ``candles`` is
     oldest-first, as :meth:`RedisState.get_candles` returns it.
     """
@@ -183,15 +191,12 @@ def select_window(
     else:
         last_bar = len(ordered) - 1 if entry_bar is None else entry_bar
 
-    anchor = (
-        _as_utc(ordered[entry_bar].open_time)
-        if entry_bar is not None
-        else _as_utc(levels.entry_time)
-    )
-    window_start = anchor - lookback_for(timeframe)
-    first_index = 0
-    while first_index < last_bar and _as_utc(ordered[first_index].open_time) < window_start:
-        first_index += 1
+    # Counted back from the entry bar; from the oldest cached bar when the entry
+    # itself has scrolled out of Redis, since everything kept is then after it.
+    # A long hold stops at MOST_BARS, counted back from the bar that closed it.
+    anchor_bar = entry_bar if entry_bar is not None else 0
+    reaches_back = max(anchor_bar - LOOKBACK_BARS, last_bar - MOST_BARS + 1, 0)
+    first_index = min(reaches_back, last_bar)
     shown_candles = ordered[first_index : last_bar + 1]
     entry_index = (
         entry_bar - first_index if entry_bar is not None and entry_bar >= first_index else None
@@ -281,7 +286,13 @@ def render_position_chart(
 
     # Room on the right for the levels to run on past the last bar: wide on the
     # entry picture, where the future is the point, narrow on the exit one.
-    right_margin = max(4.0, bar_count * (0.16 if exit_at is None else 0.05))
+    right_margin = max(4.0, min(bar_count * (0.16 if exit_at is None else 0.05), MOST_MARGIN_BARS))
+    # A long window gets a wider figure rather than thinner candles.
+    figure_width = FIGURE_WIDTH * min(
+        max(bar_count / CANDLES_PER_FIGURE, 1.0), MOST_BARS / CANDLES_PER_FIGURE
+    )
+    # The saved file carries the padding too, so it is what the limit is held to.
+    image_dpi = min(dpi, LONGEST_SIDE / (figure_width + 2 * PAD_INCHES))
     market_colors = mpf.make_marketcolors(up=UP_COLOR, down=DOWN_COLOR, inherit=True)
     chart_style = mpf.make_mpf_style(
         base_mpf_style="yahoo",
@@ -301,7 +312,7 @@ def render_position_chart(
             type="candle",
             style=chart_style,
             returnfig=True,
-            figsize=(12, 6.6),
+            figsize=(figure_width, FIGURE_HEIGHT),
             xlim=(-1.0, bar_count - 0.5 + right_margin),
             ylim=(span_low - margin, span_high + margin),
             datetime_format=date_format,
@@ -460,9 +471,9 @@ def render_position_chart(
             figure.savefig(
                 buffer,
                 format="png",
-                dpi=dpi,
+                dpi=image_dpi,
                 bbox_inches="tight",
-                pad_inches=0.3,
+                pad_inches=PAD_INCHES,
                 facecolor="white",
             )
             return buffer.getvalue()

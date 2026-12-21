@@ -65,8 +65,10 @@ position, edited in place*.
 
 Each cycle also gets a candlestick picture, replied under its message:
 
-- **at the entry** — the bars leading up to it (M5: 1 day, M15: 3 days,
-  H1: 1 week, H4: 2 weeks, D1: 1 month, or whatever Redis holds if less), the
+- **at the entry** — the six hundred bars leading up to it, or whatever Redis
+  holds if it keeps fewer; the same count on every timeframe, and counted in bars
+  rather than in hours, so a weekend takes no room. A long window is drawn on a
+  wider picture rather than with thinner candles. Then the
   entry, stop and targets as dashed lines (blue, red, green) with their price
   above the line, and a right-hand column with every level plus the window's
   highest and lowest price;

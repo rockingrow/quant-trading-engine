@@ -14,7 +14,7 @@ from qte_forecast.chart_image import (
     LEAD_CANDLES,
     LONGEST_SIDE,
     MOST_CANDLES,
-    MOST_CANDLES_FOR_A_ZONE,
+    MOST_ZONE_REACH,
     _candles_to_show,
     _Drawing,
     _position,
@@ -91,7 +91,7 @@ def full_chart(bars: list[Candle]) -> dict:
 def test_everything_a_model_can_ask_for_is_drawn():
     bars = candles()
     encoded = draw_one(result(full_chart(bars), bars, "<note> " * 60), bars)
-    assert Image.open(io.BytesIO(encoded)).size == (1300, 775)
+    assert Image.open(io.BytesIO(encoded)).size == (1789, 775)
 
 
 @pytest.mark.parametrize(
@@ -225,16 +225,48 @@ def test_a_position_is_counted_in_candles_so_a_weekend_takes_no_room():
     assert _position(bars, FIRST_OPEN - HOUR) == -1
 
 
-def test_the_whole_pattern_is_shown_and_an_old_zone_is_not_worth_it():
-    bars = candles()
+def test_the_whole_pattern_is_shown_and_an_old_zone_reaches_just_as_far():
+    bars = candles(700)
 
     def shown(chart: dict) -> int:
         return _candles_to_show(ForecastChart.model_validate({"title": "Gaps", **chart}), bars)
 
     assert shown({"path": [point(bars[-181], 100)]}) == 180 + LEAD_CANDLES
     assert shown({"path": [point(bars[0], 100)]}) == MOST_CANDLES
+    # A model's oldest open zone is the reason to go this far back, so it is not
+    # held to a shorter window than a pattern is.
     old_zone = {"since": bars[0].open_time, "price_low": 90, "price_high": 91}
-    assert shown({"zones": [old_zone]}) == MOST_CANDLES_FOR_A_ZONE
+    assert shown({"zones": [old_zone]}) == MOST_CANDLES
+
+
+def test_a_far_zone_does_not_flatten_the_candles_it_is_drawn_among():
+    bars = candles(700)
+    # The saw-tooth runs 99 to 107, so everything but the zones spans eight.
+    room = 8 * MOST_ZONE_REACH
+    near = {"since": bars[-50].open_time, "price_low": 107, "price_high": 107 + room / 2}
+    far = {"since": bars[-50].open_time, "price_low": 10, "price_high": 11}
+    chart = ForecastChart.model_validate({"title": "Gaps", "zones": [near, far]})
+    drawing = _Drawing(Figure().add_subplot(), chart, bars, MOST_CANDLES, UTC)
+
+    drawing._frame(None)
+    lowest, highest = drawing._axes.get_ylim()
+
+    # The far band is drawn and clipped, not left holding the axis open.
+    assert lowest > 11
+    assert highest > 107 + room / 2
+
+
+def test_a_long_window_is_drawn_wider_rather_than_thinner():
+    bars = candles(700)
+    old_zone = {"since": bars[0].open_time, "price_low": 90, "price_high": 91}
+
+    def width_of(chart: dict) -> int:
+        encoded = draw_one(result(chart, bars), bars)
+        return Image.open(io.BytesIO(encoded)).size[0]
+
+    # Six hundred candles against ninety: the picture grows with the window rather
+    # than squeezing them, and stops where Telegram would scale it down anyway.
+    assert width_of({}) < width_of({"zones": [old_zone]}) <= LONGEST_SIDE
 
 
 def test_a_line_keeps_its_slope_when_it_began_before_the_chart():

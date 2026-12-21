@@ -155,12 +155,24 @@ return {
 | --- | --- |
 | `path` | turning points joined in order, then joined to the last close |
 | `lines` | dashed levels running on past now: one point makes a flat one, two give it a slope |
-| `zones` | shaded price ranges, from `since` on |
+| `zones` | shaded price ranges, from `since` on; forty at most |
 | `scenarios` | two at most: an arrow from the last close to a price, with its chance and baseline |
 
 The charts of one symbol share one picture, described under [What comes out](#what-comes-out).
 Every `time` is the **open time** of a candle. The right-hand side is marked as hypothetical:
 an arrow says where price could go, not by which path or when.
+
+**How far back the picture reaches.** The window follows what the model points at: ninety
+candles when it points at something recent, and up to six hundred when its oldest `path`
+point or `zone` is that far back. Past three hundred the picture is drawn wider rather than
+with thinner candles, until it reaches the size Telegram scales a photo down to. So a model
+that holds a long book of open levels gets a long chart by saying so in its `zones`, and a
+model that found a short pattern still gets a close-up of it. A zone older than six hundred
+candles starts at the left edge instead of pulling the window further.
+
+Only a zone with a `label` is named on the picture. A model drawing many of them should
+leave the label empty on the ones it is not reporting a number for: forty names stacked
+against the right-hand edge hide the one the reader was meant to see.
 
 ## When a model runs
 
