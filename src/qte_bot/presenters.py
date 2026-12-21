@@ -18,7 +18,7 @@ import html
 from datetime import UTC, datetime
 from typing import Any
 
-from qte_bot.mounts import MountedRepository
+from qte_bot.mounts import MountedForecastRepository, MountedRepository
 from qte_bot.pagination import (
     BoxSection,
     Paginator,
@@ -30,6 +30,8 @@ from qte_bot.pagination import (
 from qte_bot.tables import marked
 from qte_shared import emoji_constants as em
 from qte_shared.config import settings
+from qte_shared.forecasts import ForecastResult, ForecastState
+from qte_shared.forecasts.rendering import display_moment, finding_rows
 from qte_shared.market_data_plan import MarketDataPlan
 from qte_shared.notifications.telegram_sink import clipped
 from qte_shared.strategies.mapping import SymbolMapping
@@ -43,6 +45,11 @@ NO_RUNNER = (
 NO_INGESTION = (
     f"{em.WARNING} Ingestion did not answer. It may be down, or wired to another book — "
     "this bot is on <code>{namespace}</code>."
+)
+
+NO_FORECAST = (
+    f"{em.WARNING} No forecast service answered. It is optional: QTE_FORECAST__ENABLED=true in "
+    ".env starts it with the stack. This bot is on <code>{namespace}</code>."
 )
 
 
@@ -211,7 +218,7 @@ def _why_not_ready(row: dict[str, Any], status: dict[str, Any]) -> str:
 BOX_DIVIDER = "-----------"
 
 
-def _bundle_lines(repository: MountedRepository) -> list[str]:
+def _bundle_lines(repository: MountedRepository | MountedForecastRepository) -> list[str]:
     """The build a repository's ``BUNDLE_VERSION.json`` describes, one fact a line.
 
     A folder with no stamp keeps one honest line rather than a column of
@@ -273,6 +280,67 @@ def strategy_box(repository: MountedRepository) -> BoxSection:
             *_strategy_lines(repository),
             BOX_DIVIDER,
         ],
+    )
+
+
+def _published_model_lines(repository: MountedForecastRepository) -> list[str]:
+    """What the repository publishes, from the mount record."""
+    if not repository.recorded:
+        return ["Models: not in forecasts.toml", "Run: make forecast-mount"]
+    if repository.manifest_failed:
+        # Not "none published": the repository is broken, and an operator who read
+        # it as empty would look for a model that was never going to load.
+        return [
+            f"{em.FLAG_OFF} manifest.py would not import",
+            "Fix it, then run: make forecast-mount",
+        ]
+    published = repository.published
+    if not published:
+        return ["Models: none published"]
+    model_names = sorted(published)
+    model_lines = [f"Models ({len(model_names)}):"]
+    for model_name in model_names:
+        if published[model_name]:
+            model_lines.append(f"{em.FLAG_ON} {escaped(model_name)}")
+        else:
+            model_lines.append(f"{em.FLAG_OFF} {escaped(model_name)} (failed audit)")
+    return model_lines
+
+
+def forecast_box(repository: MountedForecastRepository) -> BoxSection:
+    """One mounted model repository as one box: its build, then what it publishes."""
+    return BoxSection(
+        f"[{em.PACKAGE} {escaped(repository.name)}]",
+        [
+            BOX_DIVIDER,
+            *_bundle_lines(repository),
+            BOX_DIVIDER,
+            *_published_model_lines(repository),
+            BOX_DIVIDER,
+        ],
+    )
+
+
+def forecast_bundles(repositories: list[MountedForecastRepository], namespace: str) -> Paginator:
+    """``/models``: one box per mounted forecast model repository.
+
+    The disk again, for the reason ``/strategies`` reads it: the service holds
+    the build it imported before a deploy until it restarts, and ``/forecast``
+    bare is its own account of what it loaded.
+    """
+    heading = header("Forecast models", namespace)
+    if not repositories:
+        return Paginator(
+            f"{heading}\n\nNo model repository is mounted in <code>__forecasts__/</code>. "
+            "Clone one in and run <code>make forecast-mount</code>."
+        )
+    repository_count = len(repositories)
+    footer = (
+        f"{repository_count} {'repository' if repository_count == 1 else 'repositories'} · "
+        "read from disk — <code>/forecast</code> shows what runs"
+    )
+    return Paginator(
+        heading, [forecast_box(repository) for repository in repositories], footer=footer
     )
 
 
@@ -706,6 +774,93 @@ def demo_result(
         [TextSection(problems), TextSection(fired_entries), TextSection(closing_notes)],
         footer=footer,
     )
+
+
+# ── Forecasts ─────────────────────────────────────────────────────────────
+
+
+def forecast_models(
+    models: list[dict[str, Any]], namespace: str, *, refusal: str = ""
+) -> Paginator:
+    """What can be run and how to ask for it, straight from what each model declares."""
+    headline = header("Forecast models", namespace)
+    return Paginator(
+        f"{headline}\n\n{refusal}" if refusal else headline,
+        [
+            TextSection(_model_lines(described), heading=f"<b>{escaped(described.get('name'))}</b>")
+            for described in models
+        ],
+    )
+
+
+def _model_lines(described: dict[str, Any]) -> list[str]:
+    symbols = described.get("symbols") or []
+    example = f"/forecast {described.get('name')} {symbols[0] if symbols else 'SYMBOL'}"
+    lines = [
+        f"Runs: {escaped(described.get('schedule'))}",
+        f"On: {escaped(', '.join(symbols))}",
+        f"Timeframes: {escaped(', '.join(described.get('supported_timeframes') or []))}",
+        f"<code>{escaped(example)}</code>",
+    ]
+    configured = described.get("params") or {}
+    for parameter in described.get("parameters") or []:
+        label = parameter.get("name")
+        notes = [str(parameter.get("type"))]
+        if parameter.get("choices"):
+            notes.append("one of " + ", ".join(str(choice) for choice in parameter["choices"]))
+        for bound, word in (("minimum", "from"), ("maximum", "to")):
+            if parameter.get(bound) is not None:
+                notes.append(f"{word} {parameter[bound]}")
+        if parameter.get("description"):
+            notes.append(str(parameter["description"]))
+        lines.append(
+            f"· <code>{escaped(label)}={escaped(configured.get(label))}</code> "
+            f"{escaped(', '.join(notes))}"
+        )
+    return lines
+
+
+def forecast_results(
+    title: str,
+    results: list[ForecastResult],
+    problems: list[str],
+    namespace: str,
+) -> Paginator:
+    """The answers of one ``/forecast``, a section each. *problems* are escaped lines."""
+    is_one_model = len({result.model for result in results}) <= 1
+    sections: list[Section] = []
+    for result in results:
+        if result.state is not ForecastState.READY:
+            state_text = result.state.value.replace("_", " ").lower()
+            problems = [
+                *problems,
+                f"· {escaped(result.symbol)} {escaped(_asked_series(result, is_one_model))}: "
+                f"{state_text} — <code>{problem(result.reason)}</code>",
+            ]
+            continue
+        sections.append(
+            TextSection(
+                finding_rows(result) or ["Nothing to report."],
+                heading=(
+                    f"<b>{escaped(result.symbol)}</b> "
+                    f"{escaped(_asked_series(result, is_one_model))} · "
+                    f"{display_moment(result.as_of)}"
+                ),
+            )
+        )
+    footer = ""
+    if is_one_model and results and results[0].params:
+        footer = f"<code>{escaped(_params_text(results[0].params))}</code>"
+    return Paginator(
+        header(title, namespace),
+        [TextSection(problems, heading=f"{em.WARNING} <b>No forecast</b>"), *sections],
+        footer=footer,
+    )
+
+
+def _asked_series(result: ForecastResult, is_one_model: bool) -> str:
+    """The timeframe, after the model's name where the title does not hold it."""
+    return result.timeframe if is_one_model else f"{result.model} {result.timeframe}"
 
 
 def usage(

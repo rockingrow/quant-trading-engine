@@ -76,6 +76,7 @@ async def main() -> None:
     engine = EngineClient(
         request_timeout=bot_settings.request_timeout,
         flat_timeout=bot_settings.flat_timeout,
+        forecast_timeout=bot_settings.forecast_timeout,
     )
     await engine.start()
 

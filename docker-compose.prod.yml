@@ -11,6 +11,10 @@ services:
     environment:
       QTE_ENV: prod
       QTE_STATE__MODE: ${QTE_STATE__MODE:-shadow}
+  qte-forecast:
+    environment:
+      QTE_ENV: prod
+      QTE_STATE__MODE: ${QTE_STATE__MODE:-shadow}
   db-migrate:
     environment:
       QTE_ENV: prod

@@ -23,7 +23,13 @@ import pytest
 
 from qte_shared.config import settings
 from qte_shared.models import Candle, SignalAction
-from qte_shared.notifications.telegram_sink import ChatTarget, EditOutcome, TelegramSink
+from qte_shared.notifications.telegram_sink import (
+    ChatTarget,
+    EditOutcome,
+    SendReceipt,
+    SendVerdict,
+    TelegramSink,
+)
 from qte_shared.strategies.brackets import BracketFill
 from qte_strategy_engine.chart_notify import (
     CHART_KIND_ENTRY,
@@ -638,6 +644,81 @@ async def test_sink_uploads_a_reply_and_replaces_media(monkeypatch):
     assert b"924584" in body  # the forum topic
     assert requests[1].url.path.endswith("/editMessageMedia")
     assert b"attach://chart" in requests[1].content
+
+
+@pytest.mark.parametrize(
+    ("status", "answer", "receipt"),
+    [
+        (200, {"ok": True, "result": []}, SendReceipt(SendVerdict.TAKEN)),
+        (
+            429,
+            {"ok": False, "parameters": {"retry_after": 17}},
+            SendReceipt(SendVerdict.POSTPONED, wait_seconds=17.0),
+        ),
+        (502, {}, SendReceipt(SendVerdict.POSTPONED)),
+        (504, {}, SendReceipt(SendVerdict.UNKNOWN)),
+        (
+            400,
+            {"ok": False, "description": "PHOTO_INVALID_DIMENSIONS"},
+            SendReceipt(SendVerdict.REFUSED),
+        ),
+    ],
+)
+async def test_sink_uploads_an_album_and_says_what_became_of_it(
+    monkeypatch, status, answer, receipt
+):
+    monkeypatch.setattr(settings.telegram, "enabled", True)
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, json=answer)
+
+    sink = TelegramSink("123:ABC")
+    sink._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    pictures = [("XAUUSD H1", FAKE_PNG), ("US500 H1", FAKE_PNG)]
+    album_receipt = await sink.post_album(PRIVATE_CHAT, pictures, reply_to_message_id="77")
+    # One picture is no album; the Bot API refuses it as one.
+    photo_receipt = await sink.post_album(PRIVATE_CHAT, pictures[:1], reply_to_message_id="77")
+    await sink.stop()
+
+    assert album_receipt == photo_receipt == receipt
+    assert [request.url.path.rpartition("/")[2] for request in requests] == [
+        "sendMediaGroup",
+        "sendPhoto",
+    ]
+    body = requests[0].content
+    assert b"attach://chart0" in body and b"attach://chart1" in body
+    assert b'"message_id": 77' in body and b"924584" in body
+
+
+@pytest.mark.parametrize(
+    ("failure", "verdict"),
+    [
+        (httpx.ConnectError, SendVerdict.POSTPONED),
+        (httpx.ConnectTimeout, SendVerdict.POSTPONED),
+        (httpx.WriteTimeout, SendVerdict.POSTPONED),
+        # Written in full, with the answer still to come: the chat may well have it.
+        (httpx.ReadTimeout, SendVerdict.UNKNOWN),
+        (httpx.RemoteProtocolError, SendVerdict.UNKNOWN),
+    ],
+)
+async def test_sink_tells_a_lost_answer_from_a_message_that_never_left(
+    monkeypatch, failure, verdict
+):
+    monkeypatch.setattr(settings.telegram, "enabled", True)
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        raise failure("no luck", request=request)
+
+    sink = TelegramSink("123:ABC")
+    sink._client = httpx.AsyncClient(transport=httpx.MockTransport(broken))
+    assert (await sink.post_message(PRIVATE_CHAT, "text")).verdict is verdict
+    assert (await sink.post_photo(PRIVATE_CHAT, FAKE_PNG, "caption")).verdict is verdict
+    # To everyone else it is still a message with no id.
+    assert await sink.send_message(PRIVATE_CHAT, "text") is None
+    assert await sink.send_photo(PRIVATE_CHAT, FAKE_PNG, "caption") is None
+    await sink.stop()
 
 
 class RecordingCharts:

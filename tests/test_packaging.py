@@ -38,6 +38,7 @@ SERVICES = (
     "qte_strategy_audit",
     "qte_simulator",
     "qte_bot",
+    "qte_forecast",
 )
 
 #: The leaves. ``qte_shared`` is the hub every one of them depends on.

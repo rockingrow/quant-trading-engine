@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A forecast service, `qte-forecast`, that runs private models the way the
+  runner runs strategies.** Repositories are mounted in the git-ignored
+  `__forecasts__/` and publish models through `manifest.py`'s `load_all()`. A
+  model runs on every close of its timeframe, or once a day or once a week, on
+  the first close at or after a configured time. It may have several schedules,
+  each for timeframes of its own, such as H1 every day and H4 every week.
+  `config/forecast.toml` overrides its symbols, timeframes, schedule and parameters. Results go to
+  the private Telegram chats: what a model finds on a close is one message, and a
+  daily or weekly run is one message for all its symbols and timeframes. The latest of
+  each series is kept in Redis. A stated probability must carry its
+  baseline. The service sends no orders and has no tables. See
+  `docs/forecasts.md`.
+- **Its container, off until `QTE_FORECAST__ENABLED=true`.** It has its own
+  memory and CPU limits, a read-only mount, its models' dependencies in its own
+  image, and none of the broker, bot, vendor or database credentials. Nothing
+  depends on it. `make forecast-config`, `forecast-mount`, `forecast-check` and
+  `forecast-restart` manage it, and `make status` reports it as a warning at
+  worst. A model repository deploys like a strategy repository:
+  `make forecast-mount FORECAST=<name>` installs one repository's dependencies
+  (every one when `FORECAST` is unset), and `make restart` rebuilds and recreates
+  the forecast container along with ingestion and the runner while the service
+  is on. `make forecast-mount` also audits what it mounts, as `make strategy-mount`
+  does: it records one verdict per model in `__forecasts__/forecasts.toml`,
+  `make forecast-requirements` freezes only repositories with a passing model, and
+  the service leaves out a model that failed. `make forecast-audit FORECAST=<name>`
+  prints the verdict alone. A repository whose `manifest.py` will not import is
+  recorded as `"manifest.py" = false` rather than as an empty table, so it is
+  not mistaken for one that publishes nothing and is not imported on every
+  start; `make forecast-check` lists what the record left out as `Left out:`.
+- **`/models` in the operator bot** lists each mounted forecast model repository
+  as a box: the build its `BUNDLE_VERSION.json` records and the models it
+  publishes, each marked as passing or failing its audit. It reads the disk, as
+  `/strategies` does, so the bot container mounts `__forecasts__/` read-only.
+- **`/forecast MODEL SYMBOL` in the operator bot** runs a model on request, with
+  its parameters written as `name=value`; `all` stands for every model or every
+  symbol, and bare, it lists the models and what each one takes.
+- **Forecasts come with one picture per symbol.** A model may describe a chart
+  in its report: turning points, levels, price zones, and up to two arrows to
+  where price could go next, each with its chance and its baseline. The service
+  draws the charts of every model on that symbol in one picture, a column per
+  model from the longest timeframe down, and sends it with the scheduled message
+  and in answer to `/forecast`. It carries the same watermark as a position
+  chart. The forecast image installs the `charts` extra for it.
+- **`QTE_TELEGRAM__ATTACH_FORECASTS`** (off by default) adds to a position's
+  private message the forecasts in force on its symbol when it was opened.
+
 ### Fixed
 
 - **The test suite runs again with `redis` 8.2.** `fakeredis` 2.38 could not

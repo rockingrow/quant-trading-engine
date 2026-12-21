@@ -721,6 +721,21 @@ class RedisState:
         await self.client.hdel(hash_key, cycle_field(symbol, signal_uxid))
         await self._drop_legacy_field(hash_key, symbol, signal_uxid)
 
+    # ── Forecasts ─────────────────────────────────────────────────────
+
+    async def set_forecast(
+        self, symbol: str, model_name: str, timeframe: str, record: dict[str, Any]
+    ) -> None:
+        """Keep the newest scheduled result of one series, over the one before it."""
+        await self.client.hset(
+            self.key("forecast", symbol), f"{model_name}:{timeframe}", json.dumps(record)
+        )
+
+    async def get_forecasts(self, symbol: str) -> list[dict[str, Any]]:
+        """The newest result of every model and timeframe that has run on *symbol*."""
+        stored = await self.client.hgetall(self.key("forecast", symbol))
+        return [json.loads(raw) for raw in (stored or {}).values()]
+
     # ── Generic flags (shadow mode, kill switch, …) ───────────────────
 
     async def set_flag(self, name: str, value: Any) -> None:

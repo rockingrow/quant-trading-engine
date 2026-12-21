@@ -74,8 +74,9 @@ parquet = [
 # production dependency: candlesticks with dashed level lines and a right-hand
 # price axis are its whole job, it renders headless on matplotlib's Agg backend,
 # and the alternatives (plotly + kaleido, lightweight-charts) need a browser in
-# the image. Only the runner installs it; without it no chart is drawn and the
-# text message is unaffected. 0.12.10b0 is the project's current release line.
+# the image. The runner installs it, and the forecast service, which draws with the
+# matplotlib it brings; without it no chart is drawn and the text message is
+# unaffected. 0.12.10b0 is the project's current release line.
 charts = [
     "mplfinance>=0.12.10b0",
 ]
@@ -89,6 +90,7 @@ qte-strategy-audit = "qte_strategy_audit.main:run"
 qte-strategy-mount = "qte_strategy_audit.mount:run"
 qte-simulator = "qte_simulator.cli:main"
 qte-bot = "qte_bot.main:run"
+qte-forecast = "qte_forecast.main:run"
 
 [dependency-groups]
 dev = [
@@ -115,6 +117,7 @@ packages = [
     "src/qte_strategy_audit",
     "src/qte_simulator",
     "src/qte_bot",
+    "src/qte_forecast",
 ]
 
 # Marks this file as the repository root for `qte_shared.config._find_repo_root()`,

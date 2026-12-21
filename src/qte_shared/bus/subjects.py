@@ -65,6 +65,10 @@ class Subjects:
         """
         return f"{self.prefix}.ingestion.control"
 
+    def forecast_control(self) -> str:
+        """The forecast service's control plane: status, its models, a manual run."""
+        return f"{self.prefix}.forecast.control"
+
     def signal_emitted(self) -> str:
         """Mirror of every signal the runner produced, for observers/UI."""
         return f"{self.prefix}.signal.emitted"

@@ -18,10 +18,16 @@ git clone git@github.com:you/my-private-strategies.git __strategies__/my-strateg
 make strategy-mount STRATEGY=my-strategies
 make strategies                      # confirm the engine can see them
 
+# 3b. Forecast models, only if you run any: QTE_FORECAST__ENABLED=true in .env
+git clone git@github.com:you/my-private-forecasts.git __forecasts__/my-forecasts
+make forecast-config                 # config/forecast.toml, git-ignored — list the models in it
+make forecast-mount FORECAST=my-forecasts   # install its deps, then audit it
+
 # 4. Say what to feed and what trades it, then check the whole thing
 make tiingo                          # config/data_providers/tiingo.toml — symbols, timeframes, vendor knobs
 make strategy-mapping                # config/strategies_mapping.toml, git-ignored — edit it
 make audit-strict                    # fails on anything the runner would skip
+make forecast-check                  # forecast models only: fails when a timeframe is not fed
 
 # 5. `make start-prod` freezes plugin requirements into deploy/ first,
 #    and a one-shot db-migrate container creates the schema before the services
@@ -30,9 +36,15 @@ make start-prod
 make logs
 ```
 
+Updating either kind of repository later is the same two commands: pull it, then
+`make strategy-mount STRATEGY=<name>` or `make forecast-mount FORECAST=<name>`,
+then `make restart`, which rebuilds and recreates ingestion, the runner and — while
+`QTE_FORECAST__ENABLED=true` — the forecast service.
+
 Whatever deploys a strategy folder to the server should copy its
 `BUNDLE_VERSION.json` along with it, inside that folder — the file is how
-`/strategies` tells you afterwards which build is there.
+`/strategies` tells you afterwards which build is there. A model repository
+under `__forecasts__/` carries its own the same way, and `/models` reads it.
 
 ## Logs
 

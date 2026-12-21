@@ -1,0 +1,476 @@
+"""Draw one symbol's forecasts as a PNG: candles, what each model saw, what may come next.
+
+One picture holds every chart of the symbol: a column for each model, and in it the
+longest timeframe on top. Everything right of the vertical line is hypothetical, and says
+so. The picture is often forwarded without its message, so it carries the moment, the
+model and its verdict, and the baseline beside every percentage.
+
+Pure and synchronous: results and their candles in, PNG bytes out. It draws through
+matplotlib's ``Figure`` and never through ``pyplot``, whose state is global, so it
+needs no lock in the worker thread it runs in. matplotlib comes with the ``charts``
+extra; without it the service sends its text alone.
+"""
+
+from __future__ import annotations
+
+import io
+import math
+import textwrap
+from collections.abc import Sequence
+from datetime import UTC, datetime, tzinfo
+from typing import Any
+
+from qte_forecast.model_runner import ModelAnswer
+from qte_shared.chart_watermark import draw_watermark
+from qte_shared.forecasts import (
+    ChartLine,
+    ChartPoint,
+    ChartScenario,
+    ForecastChart,
+    ForecastResult,
+)
+from qte_shared.models import Candle
+from qte_shared.timeframes import timeframe_seconds
+
+#: Candles shown: enough to see a move in, few enough to tell them apart.
+FEWEST_CANDLES = 90
+MOST_CANDLES = 300
+#: A zone may be far older than anything worth showing; it starts at the edge then.
+MOST_CANDLES_FOR_A_ZONE = 160
+#: Candles kept before the oldest point of a pattern.
+LEAD_CANDLES = 14
+
+INK = "#191919"
+SECONDARY_INK = "#666666"
+GRID_COLOR = "#e7e7e7"
+CANDLE_COLOR = "#4a4a4a"
+HYPOTHETICAL_FILL = "#f4f4f4"
+#: The first scenario, and with it the pattern it belongs to; then the second.
+SCENARIO_COLORS = ("#257de0", "#f47230")
+
+#: Inches, on its own and as one of several. The type keeps its size in both, so it
+#: is larger beside the candles on a board, which a phone shows much smaller.
+LONE_CELL = (10.4, 6.2)
+BOARD_CELL = (8.2, 5.4)
+#: Inches above the columns for their models' names.
+HEADING_HEIGHT = 0.55
+#: Telegram scales a photo down to this many pixels on its longer side.
+LONGEST_SIDE = 2560
+SHARPEST_DPI = 125
+
+Window = Sequence[Candle]
+
+
+def charts_available() -> bool:
+    """Whether the ``charts`` extra is installed in this environment."""
+    try:
+        import matplotlib  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def board_columns(answers: Sequence[ModelAnswer]) -> list[list[ModelAnswer]]:
+    """A column for each model, in the order given, each from its longest timeframe down."""
+    columns: dict[str, list[ModelAnswer]] = {}
+    for answer in answers:
+        columns.setdefault(answer.result.model, []).append(answer)
+    return [
+        sorted(column, key=lambda answer: -timeframe_seconds(answer.result.timeframe))
+        for column in columns.values()
+    ]
+
+
+def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo = UTC) -> bytes:
+    """The one picture of *answers*, which are about one symbol and all have a chart."""
+    if not answers or any(entry.result.chart is None or not entry.candles for entry in answers):
+        raise ValueError("there is nothing to draw")
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    columns = board_columns(answers)
+    cell_width, cell_height = LONE_CELL if len(answers) == 1 else BOARD_CELL
+    heading = HEADING_HEIGHT if len(columns) > 1 else 0.0
+    width = cell_width * len(columns)
+    height = cell_height * max(map(len, columns)) + heading
+    dpi = min(SHARPEST_DPI, LONGEST_SIDE / max(width, height))
+    figure = Figure(figsize=(width, height), dpi=dpi, facecolor="white")
+    for across, column in enumerate(columns):
+        left = cell_width * across
+        if heading:
+            figure.text(
+                (left + 0.075 * cell_width) / width,
+                1 - 0.5 * heading / height,
+                column[0].result.model,
+                fontsize=17,
+                fontweight="bold",
+                color=SCENARIO_COLORS[0],
+                va="center",
+            )
+        for down, answer in enumerate(column):
+            bottom = height - heading - cell_height * (down + 1)
+            _draw_cell(
+                figure,
+                (left / width, bottom / height, cell_width / width, cell_height / height),
+                answer,
+                display_zone,
+                # The heading has said it already.
+                model_name="" if heading else answer.result.model,
+                caption_length=round(14.4 * cell_width),
+            )
+    encoded = io.BytesIO()
+    FigureCanvasAgg(figure).print_png(encoded)
+    return encoded.getvalue()
+
+
+def _draw_cell(
+    figure: Any,
+    place: tuple[float, float, float, float],
+    answer: ModelAnswer,
+    display_zone: tzinfo,
+    *,
+    model_name: str,
+    caption_length: int,
+) -> None:
+    """One chart with its title and caption, inside *place* of the figure."""
+    left, bottom, width, height = place
+    result, chart = answer.result, answer.result.chart
+    assert chart is not None
+    shown_count = _candles_to_show(chart, answer.candles)
+    shown = answer.candles[-shown_count:]
+    axes = figure.add_axes(
+        (left + 0.075 * width, bottom + 0.075 * height, 0.905 * width, 0.775 * height)
+    )
+    _Drawing(axes, chart, answer.candles, shown_count, display_zone).draw(result)
+    figure.text(
+        left + 0.075 * width,
+        bottom + 0.945 * height,
+        f"{result.symbol} {result.timeframe}: {chart.title}",
+        fontsize=15,
+        fontweight="bold",
+        color=INK,
+    )
+    moment = (result.as_of or shown[-1].open_time).astimezone(display_zone)
+    parts = (f"{moment:%Y-%m-%d %H:%M %Z}", model_name, result.note)
+    figure.text(
+        left + 0.075 * width,
+        bottom + 0.925 * height,
+        textwrap.shorten(
+            " · ".join(part for part in parts if part), caption_length, placeholder="…"
+        ),
+        fontsize=9,
+        color=SECONDARY_INK,
+        va="top",
+    )
+
+
+def _candles_to_show(chart: ForecastChart, candles: Window) -> int:
+    def age(moment: datetime) -> int:
+        return len(candles) - 1 - _position(candles, moment)
+
+    wanted = [FEWEST_CANDLES]
+    wanted += [age(point.time) + LEAD_CANDLES for point in chart.path]
+    wanted += [min(age(zone.since) + LEAD_CANDLES, MOST_CANDLES_FOR_A_ZONE) for zone in chart.zones]
+    return min(max(wanted), MOST_CANDLES)
+
+
+def _position(candles: Window, moment: datetime) -> int:
+    """The candle open at *moment*; before the first one, a negative position.
+
+    Counted in candles, not in hours, so that a weekend takes no room.
+    """
+    if moment < candles[0].open_time:
+        return -1
+    return next(
+        position
+        for position in reversed(range(len(candles)))
+        if candles[position].open_time <= moment
+    )
+
+
+class _Drawing:
+    """One chart being drawn, on an axis where every candle is one unit wide."""
+
+    def __init__(
+        self,
+        axes: Any,
+        chart: ForecastChart,
+        candles: Window,
+        shown_count: int,
+        display_zone: tzinfo,
+    ) -> None:
+        shown = candles[-shown_count:]
+        self._axes = axes
+        self._chart = chart
+        self._candles_read = candles
+        self._hidden_count = len(candles) - len(shown)
+        self._shown = shown
+        self._zone = display_zone
+        self._last = len(shown) - 1
+        self._close = shown[-1].close
+        asked = max((scenario.bars_ahead or 0 for scenario in chart.scenarios), default=0)
+        #: Room on the right for the arrows, and for a label beyond them.
+        room = max(round(len(shown) * 0.28), round(asked * 2.6), 4)
+        self._edge = self._last + room
+        #: Where an arrow ends when its model does not mind.
+        self._reach = round(room * 0.4)
+
+    def draw(self, result: ForecastResult) -> None:
+        self._frame(result.as_of)
+        draw_watermark(self._axes)
+        self._candles()
+        self._zones()
+        for line in self._chart.lines:
+            self._line(line)
+        self._path()
+        for scenario, color in zip(self._chart.scenarios, SCENARIO_COLORS, strict=False):
+            self._scenario(scenario, color)
+
+    def _place_of(self, moment: datetime) -> int:
+        """Where the candle open at *moment* is on the axis; negative left of the chart.
+
+        Counted over every candle the model read, so that a line through a point which
+        is no longer shown keeps its slope.
+        """
+        return _position(self._candles_read, moment) - self._hidden_count
+
+    # ── The frame ─────────────────────────────────────────────────────
+
+    def _frame(self, as_of: datetime | None) -> None:
+        axes, last = self._axes, self._last
+        prices = [price for candle in self._shown for price in (candle.high, candle.low)]
+        prices += [point.price for point in self._chart.path]
+        prices += [scenario.price for scenario in self._chart.scenarios]
+        prices += [self._price_of(line, last + self._reach) for line in self._chart.lines]
+        prices += [
+            price for zone in self._chart.zones for price in (zone.price_low, zone.price_high)
+        ]
+        lowest, highest = min(prices), max(prices)
+        height = (highest - lowest) or abs(highest) * 0.001 or 1.0
+        # Enough for the three rows of text beyond the highest and the lowest level.
+        axes.set_ylim(lowest - 0.21 * height, highest + 0.21 * height)
+        axes.set_xlim(-1.5, self._edge)
+        axes.yaxis.grid(True, color=GRID_COLOR, linewidth=0.8)
+        axes.set_axisbelow(True)
+        for spine in axes.spines.values():
+            spine.set_visible(False)
+        axes.tick_params(length=0, labelsize=9.5, labelcolor=SECONDARY_INK)
+        axes.yaxis.set_major_formatter("{x:,g}")
+
+        ticks = sorted({0, last // 3, 2 * last // 3, last})
+        moments = [self._shown[tick].open_time for tick in ticks]
+        moments[-1] = as_of or moments[-1]
+        axes.set_xticks(
+            ticks,
+            [
+                f"{moment.astimezone(self._zone):%d %b %H:%M}" + (" (now)" if at == last else "")
+                for at, moment in zip(ticks, moments, strict=True)
+            ],
+        )
+        axes.axvspan(last + 0.5, self._edge, color=HYPOTHETICAL_FILL, linewidth=0, zorder=0.4)
+        axes.axvline(last + 0.5, color=SECONDARY_INK, linewidth=1, zorder=1.5)
+        # Above the frame, where no price can reach it.
+        self._text("hypothetical →", (last + 0.5, axes.get_ylim()[1]), (0, 5), ha="left")
+
+    def _candles(self) -> None:
+        from matplotlib.collections import LineCollection, PolyCollection
+
+        wicks, bodies, fills = [], [], []
+        # A candle that closed where it opened still needs a body to be seen.
+        low_limit, high_limit = self._axes.get_ylim()
+        thinnest = (high_limit - low_limit) * 0.0015
+        for at, candle in enumerate(self._shown):
+            bottom, top = sorted((candle.open, candle.close))
+            if top - bottom < thinnest:
+                middle = (top + bottom) / 2
+                bottom, top = middle - thinnest / 2, middle + thinnest / 2
+            wicks += [[(at, candle.low), (at, bottom)], [(at, top), (at, candle.high)]]
+            bodies.append(
+                [(at - 0.34, bottom), (at + 0.34, bottom), (at + 0.34, top), (at - 0.34, top)]
+            )
+            fills.append("white" if candle.close >= candle.open else CANDLE_COLOR)
+        self._axes.add_collection(
+            LineCollection(wicks, colors=CANDLE_COLOR, linewidths=0.9, zorder=2), autolim=False
+        )
+        self._axes.add_collection(
+            PolyCollection(
+                bodies, facecolors=fills, edgecolors=CANDLE_COLOR, linewidths=0.9, zorder=2.1
+            ),
+            autolim=False,
+        )
+
+    # ── What the model saw ────────────────────────────────────────────
+
+    def _zones(self) -> None:
+        for zone in self._chart.zones:
+            is_above = zone.price_low >= self._close
+            color = self._color_towards(is_above)
+            since = max(self._place_of(zone.since), -1.5)
+            self._axes.fill_between(
+                [since, self._edge],
+                zone.price_low,
+                zone.price_high,
+                color=color,
+                alpha=0.16,
+                linewidth=0,
+                zorder=1.2,
+            )
+            # The side price meets first.
+            near_edge = zone.price_low if is_above else zone.price_high
+            self._axes.plot(
+                [since, self._edge], [near_edge] * 2, color=color, linewidth=1, zorder=1.3
+            )
+            self._level_label(zone.label, near_edge, is_above=is_above)
+
+    def _level_label(self, written: str, price: float, *, is_above: bool) -> None:
+        """What a level is called, clear of the arrow, which comes from the near side."""
+        arrow = next(
+            (entry for entry in self._chart.scenarios if math.isclose(entry.price, price)), None
+        )
+        if arrow is None:
+            anchor, offset, side = (self._edge, price), (-6, -5 if is_above else 5), "right"
+            is_over = not is_above
+        else:
+            # Beyond the two rows that state its chance.
+            anchor, offset, side = self._tip(arrow), (0, 36 if is_above else -36), "center"
+            is_over = is_above
+        self._text(written, anchor, offset, ha=side, va="bottom" if is_over else "top")
+
+    def _tip(self, scenario: ChartScenario) -> tuple[float, float]:
+        return self._last + (scenario.bars_ahead or self._reach), scenario.price
+
+    def _color_towards(self, is_above: bool) -> str:
+        """The colour of the arrow on that side of price."""
+        sides = [scenario.price >= self._close for scenario in self._chart.scenarios]
+        return SCENARIO_COLORS[sides.index(is_above) if is_above in sides else 0]
+
+    def _line(self, line: ChartLine) -> None:
+        starts = self._place_of(line.points[0].time)
+        ends = [max(starts - 2 if len(line.points) == 2 else starts, -1.5), self._edge]
+        prices = [self._price_of(line, at) for at in ends]
+        self._axes.plot(ends, prices, color=SECONDARY_INK, linewidth=1.3, dashes=(7, 4), zorder=2.5)
+        is_above = prices[-1] >= self._close
+        if len(line.points) == 1:
+            self._level_label(line.label, prices[-1], is_above=is_above)
+            return
+        # Over the pattern, where the right-hand side stays free for the arrows.
+        middle = (max(starts, 0) + max(self._place_of(line.points[1].time), 0)) / 2
+        self._text(
+            line.label,
+            (middle, self._price_of(line, middle)),
+            (0, 5 if is_above else -5),
+            ha="center",
+            va="bottom" if is_above else "top",
+        )
+
+    def _price_of(self, line: ChartLine, at: float) -> float:
+        first = line.points[0]
+        if len(line.points) == 1:
+            return first.price
+        second = line.points[1]
+        begins, passes = (self._place_of(point.time) for point in line.points)
+        if passes == begins:
+            return second.price
+        return second.price + (second.price - first.price) / (passes - begins) * (at - passes)
+
+    def _path(self) -> None:
+        """The turning points joined up to the last close."""
+        points = self._chart.path
+        prices = [point.price for point in points]
+        if points:
+            self._axes.plot(
+                [*(self._place_of(point.time) for point in points), self._last],
+                [*prices, self._close],
+                color=SCENARIO_COLORS[0],
+                linewidth=2,
+                solid_joinstyle="round",
+                zorder=3,
+            )
+        for at, point in enumerate(points):
+            beside = prices[max(0, at - 1) : at] + prices[at + 1 : at + 2] or [self._close]
+            self._point(point, is_low=point.price < sum(beside) / len(beside))
+
+    def _point(self, point: ChartPoint, *, is_low: bool) -> None:
+        at = self._place_of(point.time)
+        if at < 0:
+            return
+        self._axes.scatter(
+            [at],
+            [point.price],
+            s=64,
+            color=SCENARIO_COLORS[0],
+            edgecolors="white",
+            linewidths=1.8,
+            zorder=4,
+        )
+        # Kept clear of the right-hand side, where the arrows and their numbers are.
+        side = "right" if at > self._last - 5 else "center"
+        self._text(
+            point.label,
+            (at, point.price),
+            (-4 if side == "right" else 0, -9 if is_low else 9),
+            ha=side,
+            va="top" if is_low else "bottom",
+            color=INK,
+            fontsize=10,
+            fontweight="bold",
+        )
+
+    # ── What may come next ────────────────────────────────────────────
+
+    def _scenario(self, scenario: ChartScenario, color: str) -> None:
+        tip = self._tip(scenario)
+        self._axes.annotate(
+            "",
+            xy=tip,
+            xytext=(self._last + 0.5, self._close),
+            arrowprops={
+                "arrowstyle": "-|>,head_width=0.28,head_length=0.55",
+                "color": color,
+                "linewidth": 2,
+                "linestyle": (0, (4, 2.4)),
+                "shrinkA": 0,
+                "shrinkB": 0,
+            },
+            zorder=5,
+        )
+        is_above = scenario.price >= self._close
+        # The number first, then what it has to be compared with.
+        rows = [
+            (f"{scenario.label} {scenario.probability:.0%}", INK, 11.5, "bold"),
+            (f"any level {scenario.baseline:.0%}", SECONDARY_INK, 9, "normal"),
+        ]
+        offsets = (20, 8) if is_above else (-8, -23)
+        for (written, ink, size, weight), offset in zip(rows, offsets, strict=True):
+            self._text(
+                written,
+                tip,
+                (0, offset),
+                ha="center",
+                va="bottom" if is_above else "top",
+                color=ink,
+                fontsize=size,
+                fontweight=weight,
+            )
+
+    def _text(
+        self, written: str, at: tuple[float, float], offset: tuple[float, float], **style: Any
+    ) -> None:
+        """Text with a white outline, so that it reads on top of candles and lines."""
+        if not written:
+            return
+        from matplotlib.patheffects import withStroke
+
+        self._axes.annotate(
+            written,
+            xy=at,
+            xytext=offset,
+            textcoords="offset points",
+            annotation_clip=False,
+            path_effects=[withStroke(linewidth=3, foreground="white")],
+            zorder=6,
+            **({"color": SECONDARY_INK, "fontsize": 9.5} | style),
+        )
+
+
+__all__ = ["board_columns", "charts_available", "render_forecast_board"]
