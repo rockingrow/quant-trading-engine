@@ -62,6 +62,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`QTE_TELEGRAM__ATTACH_FORECASTS`** (off by default) adds to a position's
   private message the forecasts in force on its symbol when it was opened.
 
+### Changed
+
+- **The forecast service says what it ran, and the libraries stop flooding the
+  log.** Each scheduled run logs its model, series, line count, candle count and
+  duration at INFO, and each message logs its delivery status, so a model that
+  ran and found nothing is told apart from one that never ran. `matplotlib` and
+  `httpcore` are held at WARNING even under `QTE_LOG_LEVEL=DEBUG`; they wrote about
+  250 and ten lines per chart and request into files that are never pruned.
+
 ### Fixed
 
 - Scheduled forecasts now check each Telegram delivery, isolate rejected album

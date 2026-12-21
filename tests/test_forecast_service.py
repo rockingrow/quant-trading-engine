@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -539,6 +540,18 @@ async def test_stopping_sends_what_is_still_being_grouped(state):
     await service.on_candle(bar(MONDAY))
     await asyncio.wait_for(service._digest.close(), timeout=2)
     assert len(service.notifier.groups) == 1
+
+
+async def test_every_run_and_every_message_leaves_an_info_line(state, caplog):
+    # Silence is a normal answer for a model that watches every close, so the log is the
+    # only way to tell "ran and found nothing" from "never ran".
+    caplog.set_level(logging.INFO, logger="qte_forecast.service")
+    await store(state, MONDAY - HOUR)
+    service = ClockedService(state, model_class())
+    await service.close_bar(bar(MONDAY))
+    lines = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+    assert any("answered for the" in line and "XAUUSD" in line for line in lines)
+    assert any("1 answer(s)" in line and "delivery" in line for line in lines)
 
 
 async def test_an_undelivered_forecast_is_sent_on_the_next_close(state):

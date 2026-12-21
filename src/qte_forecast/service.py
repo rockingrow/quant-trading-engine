@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -336,6 +337,7 @@ class ForecastService:
             if await self._already_answered(run_key, occurrence):
                 return
             candles = await self._closed_candles(series, planned.model.history_bars, up_to=candle)
+            started = time.monotonic()
             result = await self._runner.run(
                 planned.model,
                 series,
@@ -354,6 +356,14 @@ class ForecastService:
                 self._answered[run_key] = occurrence
                 log.error("%s %s %s gave no forecast: %s", *run_key, result.reason)
                 return
+            log.info(
+                "%s %s %s answered for the %s close: %d line(s) from %d candle(s) in %.2fs",
+                *run_key,
+                occurrence.isoformat(),
+                len(result.lines),
+                len(candles),
+                time.monotonic() - started,
+            )
             result = result.model_copy(
                 update={"valid_until": schedule.valid_until(occurrence, series.timeframe)}
             )
@@ -399,6 +409,14 @@ class ForecastService:
             "suppress_replay": delivery.suppress_replay,
             **asdict(delivery),
         }
+        log.info(
+            "%s forecast of %s: %d answer(s), %d with something to say, delivery %s",
+            key.model_name,
+            key.occurrence.isoformat(),
+            len(answers),
+            sum(1 for answer in answers if answer.result.lines or answer.result.note),
+            delivery.status,
+        )
         for result, _ in answers:
             run_key = (key.model_name, result.symbol, result.timeframe)
             if not delivery.suppress_replay and self._answered.get(run_key) == key.occurrence:

@@ -192,3 +192,15 @@ def test_a_token_quoted_by_a_traceback_is_redacted_too(tmp_path, capsys):
     body = (tmp_path / "logs" / stamped("strategy-runner")).read_text(encoding="utf-8")
     assert FAKE_TOKEN not in body
     assert FAKE_TOKEN not in capsys.readouterr().err
+
+
+def test_a_library_that_floods_the_file_at_debug_is_held_at_warning():
+    # QTE_LOG_LEVEL=DEBUG is how an operator looks into a service. Without this the
+    # forecast service wrote some 250 matplotlib font lines for every chart it drew.
+    logging.getLogger("matplotlib").setLevel(logging.NOTSET)
+    configure_logging(level="DEBUG")
+
+    assert logging.getLogger().level == logging.DEBUG
+    assert logging.getLogger("matplotlib.font_manager").getEffectiveLevel() == logging.WARNING
+    assert logging.getLogger("httpcore.http11").getEffectiveLevel() == logging.WARNING
+    assert logging.getLogger("httpx").getEffectiveLevel() == logging.DEBUG
