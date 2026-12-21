@@ -33,10 +33,9 @@ from qte_shared.models import Candle
 from qte_shared.price_column import (
     EXTREME_COLOR,
     PriceTags,
+    draw_price_axes,
     draw_price_column,
     label_gap,
-    price_decimals,
-    ticks_clear_of,
 )
 from qte_shared.timeframes import timeframe_seconds
 
@@ -79,6 +78,10 @@ SHARPEST_DPI = 125
 #: rather than a share of the cell, because a price tag is the same size whether
 #: the chart beside it is a tall one of its own or one column of a board.
 PRICE_COLUMN = 0.66
+#: Pixels kept clear between a price label and the edge of its cell.
+LABEL_PADDING = 4
+#: Points, for the prices down both edges of a chart.
+TICK_LABEL_SIZE = 9.5
 #: Most of a cell the column may take, so a narrow cell still shows candles.
 MOST_PRICE_COLUMN = 0.13
 
@@ -128,6 +131,7 @@ def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo =
     height = cell_height * max(map(len, columns)) + heading
     dpi = min(SHARPEST_DPI, LONGEST_SIDE / max(width, height))
     figure = Figure(figsize=(width, height), dpi=dpi, facecolor="white")
+    canvas = FigureCanvasAgg(figure)
     for across, column in enumerate(columns):
         left = cell_width * across
         if heading:
@@ -154,7 +158,7 @@ def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo =
                 caption_length=round(14.4 * cell_width),
             )
     encoded = io.BytesIO()
-    FigureCanvasAgg(figure).print_png(encoded)
+    canvas.print_png(encoded)
     return encoded.getvalue()
 
 
@@ -183,6 +187,7 @@ def _draw_cell(
         )
     )
     _Drawing(axes, chart, answer.candles, shown_count, display_zone).draw(result)
+    keep_labels_inside(figure, axes, left)
     figure.text(
         left + 0.075 * width,
         bottom + 0.945 * height,
@@ -209,6 +214,26 @@ def _draw_cell(
         color=SECONDARY_INK,
         va="top",
     )
+
+
+def keep_labels_inside(figure: Any, axes: Any, left_edge: float) -> None:
+    """Move the left side of *axes* in until its price labels sit inside their cell.
+
+    The room the labels get is a share of the cell, and a price written to eight
+    decimals does not fit in what four fit in comfortably. Rather than guess how
+    wide a label will be, the figure is asked once it has been drawn: whatever
+    reaches past *left_edge* (a share of the figure) is taken off the axis, so the
+    candles give way a little and no digit is cut off.
+    """
+    labels = axes.yaxis.get_tightbbox(figure.canvas.get_renderer())
+    if labels is None:
+        return
+    overflow = left_edge * figure.bbox.width + LABEL_PADDING - labels.x0
+    if overflow <= 0:
+        return
+    x0, y0, width, height = axes.get_position().bounds
+    shift = overflow / figure.bbox.width
+    axes.set_position((x0 + shift, y0, width - shift, height))
 
 
 def _candles_to_show(chart: ForecastChart, candles: Window) -> int:
@@ -318,11 +343,7 @@ class _Drawing:
         axes.set_axisbelow(True)
         for spine in axes.spines.values():
             spine.set_visible(False)
-        axes.tick_params(length=0, labelsize=9.5, labelcolor=SECONDARY_INK)
-        # Prices on the right, where the position picture keeps them and where a
-        # reader's eye already is: beside the last candle, not behind the first.
-        axes.yaxis.tick_right()
-        axes.yaxis.set_major_formatter("{x:,g}")
+        axes.tick_params(length=0, labelsize=TICK_LABEL_SIZE, labelcolor=SECONDARY_INK)
 
         ticks = sorted({0, last // 3, 2 * last // 3, last})
         moments = [self._shown[tick].open_time for tick in ticks]
@@ -538,15 +559,15 @@ class _Drawing:
 
         The same column the position picture carries: the window's two extremes in
         grey, the last close, then each level the model named, each in the colour
-        it was drawn in. A tick label the column would print over goes blank.
+        it was drawn in. The axis is read off at both edges: every tick on the left,
+        and on the right the ticks a tag does not already stand over.
         """
-        from matplotlib import ticker, transforms
+        from matplotlib import transforms
 
         axes = self._axes
         highest = max(candle.high for candle in self._shown)
         lowest = min(candle.low for candle in self._shown)
-        decimals = price_decimals([highest, lowest, *(price for price, _ in self._tagged)])
-        tags = PriceTags(decimals)
+        tags = PriceTags()
         # The window's reach first, so a level the model named overwrites it where
         # the two round to the same number: the named one has more to say.
         tags.add(highest, EXTREME_COLOR)
@@ -558,12 +579,15 @@ class _Drawing:
         positions = draw_price_column(
             axes,
             tags,
-            decimals=decimals,
             value_transform=transforms.blended_transform_factory(axes.transAxes, axes.transData),
             gap=gap,
         )
-        axes.yaxis.set_major_formatter(
-            ticker.FuncFormatter(ticks_clear_of(positions, gap, lambda value: f"{value:,g}"))
+        draw_price_axes(
+            axes,
+            tag_positions=positions,
+            gap=gap,
+            label_size=TICK_LABEL_SIZE,
+            label_color=SECONDARY_INK,
         )
 
     def _text(

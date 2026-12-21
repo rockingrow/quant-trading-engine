@@ -71,7 +71,9 @@ Each cycle also gets a candlestick picture, replied under its message:
   wider picture rather than with thinner candles. Then the
   entry, stop and targets as dashed lines (blue, red, green) with their price
   above the line, and a right-hand column with every level plus the window's
-  highest and lowest price;
+  highest and lowest price. The axis prices are written at both edges, and every
+  price on the picture has two decimals, or two digits past the zeros below one
+  (`0.000012`);
 - **at the close** (`TP2`, `TP`, `SL`, `R_SL`, `FLAT`) — the exit picture replaces
   the entry picture. The left title shows the last action after the side,
   for example `XAGUSD · M15 · SHORT  ◉ TP2`. The action and dashed exit path

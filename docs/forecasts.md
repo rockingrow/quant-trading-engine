@@ -174,15 +174,24 @@ Only a zone with a `label` is named on the picture. A model drawing many of them
 leave the label empty on the ones it is not reporting a number for: forty names stacked
 against the right-hand edge hide the one the reader was meant to see.
 
-**The price column.** Down the right-hand edge, the same column a position picture carries:
-the prices of the axis, and over them a coloured tag for every level the chart drew. The
-window's highest and lowest price go in grey, the last close in black, and then each level
-in the colour it was drawn in — a `zone` the model named at its near edge, a one-point
-`line`, and every `scenario` at the price its arrow points to. An arrow pointing at a band
-takes that tag, because the arrow is what the picture is about. A band with no `label` is
-not in the column, so the whole book of open levels can be drawn without filling it. A tick
-the column would print over goes blank, and two levels a few points apart are spread to one
-row each, so nothing is written twice over.
+**The price column.** The same one a position picture carries, at both edges. The axis
+prices are written down the left edge and again down the right, so a level can be followed
+from whichever side the eye is on. Over the right-hand ones sit coloured tags, one for every
+level the chart drew: the window's highest and lowest price in grey, the last close in black,
+and then each level in the colour it was drawn in — a `zone` the model named at its near
+edge, a one-point `line`, and every `scenario` at the price its arrow points to. An arrow
+pointing at a band takes that tag, because the arrow is what the picture is about. A band
+with no `label` is not in the column, so the whole book of open levels can be drawn without
+filling it. A tick the tags would print over goes blank on the right alone, and two levels a
+few points apart are spread to one row each. Two levels at the same price are one tag.
+
+**How a price is written.** Every price the engine draws on a chart — tags, ticks, a level's
+name, an exit — follows one rule, `format_price` in `qte_shared.price_column`: a price of one
+or more has two decimals (`3681.7349` is `3681.73`), and a price below one keeps its first two
+digits past the leading zeros (`0.0123` is `0.012`, `0.00001234` is `0.000012`), so that a coin
+priced in millionths still says something. The ticks of one axis share their places and gain
+as many as it takes to tell them apart. The label a model writes itself, in `zones` or
+`lines`, is its own text and is drawn as written.
 
 ## When a model runs
 

@@ -9,13 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **A forecast chart now carries the price column a position chart has.** Its
-  prices moved from the left-hand edge to the right, and over them sit the same
+- **Prices on a chart are written to two decimals, or two digits for a price
+  below one.** A price of one or more is `3681.73`; a price below one keeps its
+  first two digits past the leading zeros, so `0.00001234` is `0.000012` and a
+  coin priced in millionths stays readable. One rule, `format_price` in
+  `qte_shared.price_column`, now writes every price drawn on a position or a
+  forecast picture: the tags, the axis ticks, a level's name, an exit. It used
+  to be three to five decimals chosen from the size of the price. Two levels a
+  few percent apart can now read alike, so a level is a tag of its own whatever
+  it is written as. The text under a position picture is unchanged.
+- **A forecast chart now carries the price column a position chart has, at
+  both edges.** The axis prices are written down the left edge and again down
+  the right, on both pictures, and over the right-hand ones sit the same
   coloured tags: the drawn window's highest and lowest price in grey, the last
   close in black, then every level the model named — a zone's near edge, a flat
   line, and the price each arrow points to — in the colour it was drawn in. A
-  tick the column would print over goes blank, and levels a few points apart are
-  spread to a row each. The column itself is now one piece of shared code in
+  tick a tag stands over goes blank on the right alone, and levels a few points
+  apart are spread to a row each. The column is one piece of shared code in
   `qte_shared.price_column`, which both pictures call, so the two cannot drift
   into looking like two products. See `docs/forecasts.md`.
 - **Position and forecast charts reach back over far more of the cached

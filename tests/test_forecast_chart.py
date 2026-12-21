@@ -22,12 +22,13 @@ from qte_forecast.chart_image import (
     _Drawing,
     _position,
     board_columns,
+    keep_labels_inside,
     render_forecast_board,
 )
 from qte_forecast.model_runner import ModelAnswer
 from qte_shared.forecasts import ForecastChart, ForecastResult, ForecastState, ForecastTrigger
 from qte_shared.models import Candle
-from qte_shared.price_column import EXTREME_COLOR, draw_price_column
+from qte_shared.price_column import EXTREME_COLOR, draw_price_axes, draw_price_column
 from qte_strategy_engine import position_chart
 
 FIRST_OPEN = datetime(2026, 12, 1, tzinfo=UTC)
@@ -283,17 +284,36 @@ def test_the_price_column_states_the_window_the_close_and_every_named_level():
 
     tags = tags_of(chart, bars)
 
-    assert set(tags) == {"107.000", "99.000", "104.000", "110.000"}
+    assert set(tags) == {"107.00", "99.00", "104.00", "110.00"}
     # The arrow is drawn last, so the level it points at takes its colour, and a
     # band the model did not name stays off the column.
-    assert tags["110.000"] == to_rgba(SCENARIO_COLORS[0])
-    assert tags["107.000"] == tags["99.000"] == to_rgba(EXTREME_COLOR)
+    assert tags["110.00"] == to_rgba(SCENARIO_COLORS[0])
+    assert tags["107.00"] == tags["99.00"] == to_rgba(EXTREME_COLOR)
 
 
 def test_the_price_column_is_the_same_one_the_position_picture_carries():
     # Both charts call into qte_shared for it, so neither can drift on its own.
     assert chart_image.draw_price_column is draw_price_column
     assert position_chart.draw_price_column is draw_price_column
+
+
+def test_a_price_written_to_many_places_is_not_cut_off_by_its_cell():
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    figure = Figure(figsize=(8, 4), dpi=100)
+    FigureCanvasAgg(figure)
+    axes = figure.add_axes((0.02, 0.1, 0.9, 0.8))
+    axes.set_ylim(0.0000116, 0.0000130)
+    draw_price_axes(axes, tag_positions=(), gap=0.0, label_size=9.5, label_color="black")
+
+    keep_labels_inside(figure, axes, 0.0)
+
+    labels = axes.yaxis.get_tightbbox(figure.canvas.get_renderer())
+    assert labels.x0 >= 0
+    # A cell that already holds its labels is left exactly where it was.
+    before = axes.get_position().bounds
+    keep_labels_inside(figure, axes, 0.0)
+    assert axes.get_position().bounds == before
 
 
 def test_a_long_window_is_drawn_wider_rather_than_thinner():

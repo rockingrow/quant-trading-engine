@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from qte_shared.models import Candle
+from qte_shared.price_column import price_decimals
 from qte_strategy_engine.position_chart import (
     EXIT_MARKS,
     LOOKBACK_BARS,
@@ -21,7 +22,6 @@ from qte_strategy_engine.position_chart import (
     ChartExit,
     ChartLevels,
     charts_available,
-    price_decimals,
     render_position_chart,
     select_window,
     spread_labels,

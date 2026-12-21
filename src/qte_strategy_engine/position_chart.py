@@ -41,11 +41,10 @@ from qte_shared.models import Candle
 from qte_shared.price_column import (
     EXTREME_COLOR,
     PriceTags,
+    draw_price_axes,
     draw_price_column,
     format_price,
-    price_decimals,
     spread_labels,
-    ticks_clear_of,
 )
 from qte_shared.timeframes import CLOCK_TOLERANCE, normalize_timeframe, timeframe_seconds
 
@@ -71,6 +70,13 @@ CANDLES_PER_FIGURE = 300
 #: Telegram scales a photo down to this many pixels on its longer side, so width
 #: beyond it costs bytes and buys no detail: the resolution gives way instead.
 LONGEST_SIDE = 2560
+#: Inches the left-hand price labels are given, so the axis can be read from
+#: either edge. In inches rather than a share of the figure: a label is the same
+#: size on a wide picture as on a narrow one.
+PRICE_MARGIN = 0.85
+#: Points and colour of the tick labels at both edges.
+PRICE_LABEL_SIZE = 9
+PRICE_LABEL_COLOR = "#455a64"
 #: White border the figure is saved with, on each side.
 PAD_INCHES = 0.3
 #: Widest the right-hand margin gets, in bars. It is a share of the window, so
@@ -235,7 +241,6 @@ def render_position_chart(
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        import matplotlib.ticker as ticker
         import matplotlib.transforms as transforms
         import mplfinance as mpf
         import pandas as pd
@@ -268,7 +273,6 @@ def render_position_chart(
     ]
     if exit_at is not None:
         level_prices.append(exit_at.price)
-    decimals = price_decimals([*level_prices, window_high, window_low])
     span_low = min(window_low, *level_prices)
     span_high = max(window_high, *level_prices)
     margin = (span_high - span_low) * 0.07 or abs(span_high) * 0.001 or 1.0
@@ -290,7 +294,7 @@ def render_position_chart(
         gridcolor="#d9dee3",
         facecolor="white",
         figcolor="white",
-        y_on_right=True,
+        y_on_right=False,
         rc={"font.size": 9},
     )
     date_format = "%Y-%m-%d" if label == "D1" else "%m-%d %H:%M"
@@ -312,7 +316,7 @@ def render_position_chart(
         )
         try:
             price_axis = axes[0]
-            figure.subplots_adjust(left=0.03, right=0.9, top=0.9, bottom=0.1)
+            figure.subplots_adjust(left=PRICE_MARGIN / figure_width, right=0.9, top=0.9, bottom=0.1)
             value_transform = transforms.blended_transform_factory(
                 price_axis.transAxes, price_axis.transData
             )
@@ -322,14 +326,14 @@ def render_position_chart(
             # axis: one line of 8.5 pt text on the 6.6 inch figure.
             label_gap = (axis_high - axis_low) * 0.034
             level_labels: list[tuple[float, str, str]] = []
-            tags = PriceTags(decimals)
+            tags = PriceTags()
             price_tag = tags.add
 
             def level(price: float | None, name: str, color: str) -> None:
                 if price is None:
                     return
                 price_axis.axhline(price, color=color, linestyle="--", linewidth=1.2, zorder=3)
-                level_labels.append((price, f"{name} {format_price(price, decimals)}", color))
+                level_labels.append((price, f"{name} {format_price(price)}", color))
 
             level(levels.entry, "ENTRY", ENTRY_COLOR)
             level(levels.sl, "SL", STOP_COLOR)
@@ -366,7 +370,7 @@ def render_position_chart(
                 )
 
             if exit_at is not None:
-                _draw_exit(price_axis, window, levels, exit_at, decimals, price_tag)
+                _draw_exit(price_axis, window, levels, exit_at, price_tag)
 
             # Levels a few points apart would print on top of each other, so
             # each column is spread to one line per label, keeping its order.
@@ -390,14 +394,17 @@ def render_position_chart(
             tag_positions = draw_price_column(
                 price_axis,
                 tags,
-                decimals=decimals,
                 value_transform=value_transform,
                 gap=label_gap,
             )
-            price_axis.yaxis.set_major_formatter(
-                ticker.FuncFormatter(
-                    ticks_clear_of(tag_positions, label_gap, lambda value: f"{value:g}")
-                )
+            # Prices at both edges: every tick on the left, the right ones left
+            # blank under a tag.
+            draw_price_axes(
+                price_axis,
+                tag_positions=tag_positions,
+                gap=label_gap,
+                label_size=PRICE_LABEL_SIZE,
+                label_color=PRICE_LABEL_COLOR,
             )
 
             side = levels.side.upper()
@@ -446,7 +453,9 @@ def render_position_chart(
             return buffer.getvalue()
         finally:
             plt.close(figure)
-def _draw_exit(price_axis, window, levels, exit_at, decimals, price_tag) -> None:
+
+
+def _draw_exit(price_axis, window, levels, exit_at, price_tag) -> None:
     """The dashed path from the entry (or its corner) to the exit bar."""
     color = TARGET_COLOR if exit_at.is_win(levels) else STOP_COLOR
     exit_index = window.exit_index if window.exit_index is not None else len(window.candles) - 1
@@ -470,7 +479,7 @@ def _draw_exit(price_axis, window, levels, exit_at, decimals, price_tag) -> None
     )
     price_axis.scatter([exit_index], [exit_at.price], marker="o", s=60, color=color, zorder=8)
     price_axis.annotate(
-        f"{exit_at.action.upper()} {format_price(exit_at.price, decimals)}",
+        f"{exit_at.action.upper()} {format_price(exit_at.price)}",
         xy=(exit_index, exit_at.price),
         # Left of the marker: the exit bar is the last one drawn, so text to
         # its right would run into the price column.
