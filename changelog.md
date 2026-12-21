@@ -7,8 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Prices on a chart are written to two decimals, or two digits for a price
+  below one.** A price of one or more is `3681.73`; a price below one keeps its
+  first two digits past the leading zeros, so `0.00001234` is `0.000012` and a
+  coin priced in millionths stays readable. One rule, `format_price` in
+  `qte_shared.price_column`, now writes every price drawn on a position or a
+  forecast picture: the tags, the axis ticks, a level's name, an exit. It used
+  to be three to five decimals chosen from the size of the price. Two levels a
+  few percent apart can now read alike, so a level is a tag of its own whatever
+  it is written as. The text under a position picture is unchanged.
+- **A forecast chart now carries the price column a position chart has, at
+  both edges.** The axis prices are written down the left edge and again down
+  the right, on both pictures, and over the right-hand ones sit the same
+  coloured tags: the drawn window's highest and lowest price in grey, the last
+  close in black, then every level the model named — a zone's near edge, a flat
+  line, and the price each arrow points to — in the colour it was drawn in. A
+  tick a tag stands over goes blank on the right alone, and levels a few points
+  apart are spread to a row each. The column is one piece of shared code in
+  `qte_shared.price_column`, which both pictures call, so the two cannot drift
+  into looking like two products. See `docs/forecasts.md`.
+- **Position and forecast charts reach back over far more of the cached
+  history.** A position chart now shows the six hundred bars before the entry on
+  every timeframe, counted in bars rather than in wall-clock hours, so a weekend
+  costs it nothing; it used to show between one and thirty days depending on the
+  timeframe. A forecast chart reaches up to six hundred candles instead of three
+  hundred, and an old zone now pulls the window back just as far as an old
+  pattern does. Past three hundred candles both pictures are drawn wider rather
+  than with thinner candles, until they reach the size Telegram scales a photo
+  down to, so the extra history costs pixels and not legibility. A forecast
+  chart also takes forty zones instead of ten, which is what lets a model draw
+  the whole book of levels it is holding open. See `docs/telegram.md` and
+  `docs/forecasts.md`.
+
 ### Added
 
+- **Post chosen forecasts to public Telegram channels, steered from the operator bot.**
+  Three new commands: `/broadcast on | off` is the master switch,
+  `/broadcast_models add | remove MODEL | all` chooses which models are posted,
+  and `/broadcast_channels add | remove CHAT_ID` sets where. It starts off with no
+  model and no channel, so nothing changes until an operator opts in; a model is
+  posted only while the switch is on, it is on the list and a channel is set. The
+  setting is kept in Redis and read before each scheduled message, so a change
+  applies to the next one without a restart. A channel gets the same text and
+  picture as the private chats, never a manual `/forecast`, and a message the
+  private chats receive again is not posted to the channels twice. See
+  `docs/forecasts.md`.
 - **Choose forecast symbols independently of ingestion.** The optional
   top-level `symbols` in `config/forecast.toml` accepts a list or a table of
   on/off switches. It covers schedules and `/forecast`. Per-model lists can

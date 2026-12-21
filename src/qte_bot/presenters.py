@@ -31,6 +31,7 @@ from qte_bot.tables import marked
 from qte_shared import emoji_constants as em
 from qte_shared.config import settings
 from qte_shared.forecasts import ForecastResult, ForecastState
+from qte_shared.forecasts.broadcast import ForecastBroadcast
 from qte_shared.forecasts.rendering import display_moment, finding_rows
 from qte_shared.market_data_plan import MarketDataPlan
 from qte_shared.notifications.telegram_sink import clipped
@@ -865,6 +866,161 @@ def forecast_results(
 def _asked_series(result: ForecastResult, is_one_model: bool) -> str:
     """The timeframe, after the model's name where the title does not hold it."""
     return result.timeframe if is_one_model else f"{result.model} {result.timeframe}"
+
+
+# ── The forecast broadcast ────────────────────────────────────────────────
+
+NO_BROADCAST_SETTING = (
+    f"{em.WARNING} Could not read or store the forecast broadcast setting in Redis, so "
+    "nothing was changed."
+)
+#: Said under every answer, because it is what an operator is really asking about.
+BROADCAST_TIMING = "Takes effect with the next forecast message; ones already sent stay."
+
+
+def _broadcast_headline(title: str, namespace: str, *, notice: str = "", refusal: str = "") -> str:
+    lines = [header(title, namespace)]
+    if refusal:
+        lines.append(f"\n{refusal}")
+    if notice:
+        lines.append(f"\n{notice}")
+    return "".join(lines)
+
+
+def _broadcast_warning(broadcast: ForecastBroadcast) -> str:
+    """Why the switch, as it stands, would post nothing — empty when it would."""
+    missing = [
+        label
+        for label, named in (
+            ("no model is chosen", broadcast.models),
+            ("no channel", broadcast.channels),
+        )
+        if not named
+    ]
+    if not broadcast.enabled or not missing:
+        return ""
+    return f"{em.WARNING} The switch is on but {' and '.join(missing)}, so nothing is posted."
+
+
+def forecast_broadcast_status(
+    broadcast: ForecastBroadcast, namespace: str, *, notice: str = "", refusal: str = ""
+) -> Paginator:
+    """``/broadcast``: the switch, and what it would post and where."""
+    state = f"{em.CONFIRM} <b>ON</b>" if broadcast.enabled else f"{em.CANCEL} <b>OFF</b>"
+    sections: list[Section] = [
+        TextSection(
+            [
+                f"Broadcast is {state}",
+                "Forecasts of the chosen models are posted to the public channels"
+                if broadcast.enabled
+                else "No forecast is posted to the public channels",
+            ]
+        ),
+        TextSection(
+            [f"· <code>{escaped(name)}</code>" for name in broadcast.models]
+            or ["None — see <code>/broadcast_models</code>"],
+            heading=f"<b>Models</b> ({len(broadcast.models)})",
+        ),
+        TextSection(
+            [f"· <code>{escaped(channel)}</code>" for channel in broadcast.channels]
+            or ["None — see <code>/broadcast_channels</code>"],
+            heading=f"<b>Channels</b> ({len(broadcast.channels)})",
+        ),
+    ]
+    caveat = _broadcast_warning(broadcast)
+    footer = "\n".join(
+        line
+        for line in (
+            caveat,
+            "<code>/broadcast on</code> · <code>/broadcast off</code>",
+            BROADCAST_TIMING if notice else "",
+        )
+        if line
+    )
+    return Paginator(
+        _broadcast_headline("Forecast broadcast", namespace, notice=notice, refusal=refusal),
+        sections,
+        footer=footer,
+    )
+
+
+def broadcast_models(
+    broadcast: ForecastBroadcast,
+    known: list[str],
+    namespace: str,
+    *,
+    notice: str = "",
+    refusal: str = "",
+) -> Paginator:
+    """``/broadcast_models``: which models are posted, and which could be."""
+    chosen = {name.lower() for name in broadcast.models}
+    mounted = {name.lower() for name in known}
+    posted = [
+        f"· <code>{escaped(name)}</code>"
+        + ("" if name.lower() in mounted else " — not mounted or running")
+        + f"\n   <code>/broadcast_models remove {escaped(name)}</code>"
+        for name in broadcast.models
+    ]
+    waiting = [
+        f"· <code>/broadcast_models add {escaped(name)}</code>"
+        for name in known
+        if name.lower() not in chosen
+    ]
+    sections: list[Section] = [
+        TextSection(posted or ["None"], heading=f"<b>Broadcast</b> ({len(broadcast.models)})"),
+        TextSection(waiting or ["None left"], heading="<b>Private only</b>"),
+    ]
+    footer = "\n".join(
+        line
+        for line in (
+            "<code>/broadcast_models add all</code> · <code>/broadcast_models remove all</code>",
+            ""
+            if broadcast.enabled
+            else f"{em.WARNING} Broadcast is OFF — <code>/broadcast on</code>",
+            BROADCAST_TIMING if notice else "",
+        )
+        if line
+    )
+    return Paginator(
+        _broadcast_headline("Broadcast models", namespace, notice=notice, refusal=refusal),
+        sections,
+        footer=footer,
+    )
+
+
+def broadcast_channels(
+    broadcast: ForecastBroadcast, namespace: str, *, notice: str = "", refusal: str = ""
+) -> Paginator:
+    """``/broadcast_channels``: where the broadcast goes, and how to change it."""
+    sections: list[Section] = [
+        TextSection(
+            [
+                f"· <code>{escaped(channel)}</code>\n   "
+                f"<code>/broadcast_channels remove {escaped(channel)}</code>"
+                for channel in broadcast.channels
+            ]
+            or ["None"],
+            heading=f"<b>Channels</b> ({len(broadcast.channels)})",
+        )
+    ]
+    footer = "\n".join(
+        line
+        for line in (
+            "<code>/broadcast_channels add CHAT_ID</code> — or <code>CHAT_ID_TOPIC_ID</code>, "
+            "<code>@channel</code>",
+            "The forecast bot must be able to post there.",
+            ""
+            if broadcast.enabled
+            else f"{em.WARNING} Broadcast is OFF — <code>/broadcast on</code>",
+            BROADCAST_TIMING if notice else "",
+        )
+        if line
+    )
+    return Paginator(
+        _broadcast_headline("Broadcast channels", namespace, notice=notice, refusal=refusal),
+        sections,
+        footer=footer,
+    )
 
 
 def usage(

@@ -30,15 +30,31 @@ from qte_shared.forecasts import (
     ForecastResult,
 )
 from qte_shared.models import Candle
+from qte_shared.price_column import (
+    EXTREME_COLOR,
+    PriceTags,
+    draw_price_axes,
+    draw_price_column,
+    label_gap,
+)
 from qte_shared.timeframes import timeframe_seconds
 
 #: Candles shown: enough to see a move in, few enough to tell them apart.
 FEWEST_CANDLES = 90
-MOST_CANDLES = 300
-#: A zone may be far older than anything worth showing; it starts at the edge then.
-MOST_CANDLES_FOR_A_ZONE = 160
-#: Candles kept before the oldest point of a pattern.
+MOST_CANDLES = 600
+#: Candles kept before the oldest point of a pattern, or the oldest open zone.
 LEAD_CANDLES = 14
+#: Candles a cell of the stated size holds at the legibility the sizes were chosen
+#: for. Past it the cell grows wider instead of squeezing them, up to the point
+#: where :data:`LONGEST_SIDE` caps the picture.
+CANDLES_PER_CELL = 300
+#: Widest the hypothetical margin gets, in candles. It is a share of the window,
+#: so without a cap a long window would spend a quarter of itself on empty space.
+MOST_MARGIN_CANDLES = round(CANDLES_PER_CELL * 0.28)
+#: How far past the candles and the levels a zone may open the price axis, as a
+#: share of what they already span. Everything else on the chart sets the frame
+#: first; this is only what a shaded band is allowed to add to it.
+MOST_ZONE_REACH = 0.15
 
 INK = "#191919"
 SECONDARY_INK = "#666666"
@@ -57,6 +73,17 @@ HEADING_HEIGHT = 0.55
 #: Telegram scales a photo down to this many pixels on its longer side.
 LONGEST_SIDE = 2560
 SHARPEST_DPI = 125
+#: Inches kept to the right of the candles for the price column: the tick labels
+#: and the tags over them, as the position picture carries them. A fixed width
+#: rather than a share of the cell, because a price tag is the same size whether
+#: the chart beside it is a tall one of its own or one column of a board.
+PRICE_COLUMN = 0.66
+#: Pixels kept clear between a price label and the edge of its cell.
+LABEL_PADDING = 4
+#: Points, for the prices down both edges of a chart.
+TICK_LABEL_SIZE = 9.5
+#: Most of a cell the column may take, so a narrow cell still shows candles.
+MOST_PRICE_COLUMN = 0.13
 
 Window = Sequence[Candle]
 
@@ -90,11 +117,21 @@ def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo =
 
     columns = board_columns(answers)
     cell_width, cell_height = LONE_CELL if len(answers) == 1 else BOARD_CELL
+    # Worked out once, here, because the widest window decides the cell every column
+    # is drawn in, and each cell then draws the window it asked for.
+    shown_counts = [
+        [_candles_to_show(answer.result.chart, answer.candles) for answer in column]
+        for column in columns
+    ]
+    widest = max(max(column) for column in shown_counts)
+    cell_width *= min(max(widest / CANDLES_PER_CELL, 1.0), MOST_CANDLES / CANDLES_PER_CELL)
+    price_column = min(PRICE_COLUMN / cell_width, MOST_PRICE_COLUMN)
     heading = HEADING_HEIGHT if len(columns) > 1 else 0.0
     width = cell_width * len(columns)
     height = cell_height * max(map(len, columns)) + heading
     dpi = min(SHARPEST_DPI, LONGEST_SIDE / max(width, height))
     figure = Figure(figsize=(width, height), dpi=dpi, facecolor="white")
+    canvas = FigureCanvasAgg(figure)
     for across, column in enumerate(columns):
         left = cell_width * across
         if heading:
@@ -114,12 +151,14 @@ def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo =
                 (left / width, bottom / height, cell_width / width, cell_height / height),
                 answer,
                 display_zone,
+                shown_count=shown_counts[across][down],
+                price_column=price_column,
                 # The heading has said it already.
                 model_name="" if heading else answer.result.model,
                 caption_length=round(14.4 * cell_width),
             )
     encoded = io.BytesIO()
-    FigureCanvasAgg(figure).print_png(encoded)
+    canvas.print_png(encoded)
     return encoded.getvalue()
 
 
@@ -129,6 +168,8 @@ def _draw_cell(
     answer: ModelAnswer,
     display_zone: tzinfo,
     *,
+    shown_count: int,
+    price_column: float,
     model_name: str,
     caption_length: int,
 ) -> None:
@@ -136,12 +177,17 @@ def _draw_cell(
     left, bottom, width, height = place
     result, chart = answer.result, answer.result.chart
     assert chart is not None
-    shown_count = _candles_to_show(chart, answer.candles)
     shown = answer.candles[-shown_count:]
     axes = figure.add_axes(
-        (left + 0.075 * width, bottom + 0.075 * height, 0.905 * width, 0.775 * height)
+        (
+            left + 0.075 * width,
+            bottom + 0.075 * height,
+            (0.905 - price_column) * width,
+            0.775 * height,
+        )
     )
     _Drawing(axes, chart, answer.candles, shown_count, display_zone).draw(result)
+    keep_labels_inside(figure, axes, left)
     figure.text(
         left + 0.075 * width,
         bottom + 0.945 * height,
@@ -170,13 +216,35 @@ def _draw_cell(
     )
 
 
+def keep_labels_inside(figure: Any, axes: Any, left_edge: float) -> None:
+    """Move the left side of *axes* in until its price labels sit inside their cell.
+
+    The room the labels get is a share of the cell, and a price written to eight
+    decimals does not fit in what four fit in comfortably. Rather than guess how
+    wide a label will be, the figure is asked once it has been drawn: whatever
+    reaches past *left_edge* (a share of the figure) is taken off the axis, so the
+    candles give way a little and no digit is cut off.
+    """
+    labels = axes.yaxis.get_tightbbox(figure.canvas.get_renderer())
+    if labels is None:
+        return
+    overflow = left_edge * figure.bbox.width + LABEL_PADDING - labels.x0
+    if overflow <= 0:
+        return
+    x0, y0, width, height = axes.get_position().bounds
+    shift = overflow / figure.bbox.width
+    axes.set_position((x0 + shift, y0, width - shift, height))
+
+
 def _candles_to_show(chart: ForecastChart, candles: Window) -> int:
     def age(moment: datetime) -> int:
         return len(candles) - 1 - _position(candles, moment)
 
+    # A zone reaches as far back as a pattern does: a model's oldest open level is
+    # the reason to go this far at all. Older than the window, it starts at the edge.
     wanted = [FEWEST_CANDLES]
     wanted += [age(point.time) + LEAD_CANDLES for point in chart.path]
-    wanted += [min(age(zone.since) + LEAD_CANDLES, MOST_CANDLES_FOR_A_ZONE) for zone in chart.zones]
+    wanted += [age(zone.since) + LEAD_CANDLES for zone in chart.zones]
     return min(max(wanted), MOST_CANDLES)
 
 
@@ -216,10 +284,14 @@ class _Drawing:
         self._close = shown[-1].close
         asked = max((scenario.bars_ahead or 0 for scenario in chart.scenarios), default=0)
         #: Room on the right for the arrows, and for a label beyond them.
-        room = max(round(len(shown) * 0.28), round(asked * 2.6), 4)
+        room = max(min(round(len(shown) * 0.28), MOST_MARGIN_CANDLES), round(asked * 2.6), 4)
         self._edge = self._last + room
         #: Where an arrow ends when its model does not mind.
         self._reach = round(room * 0.4)
+        #: Levels to write against the price axis, in the order they were drawn.
+        #: A later one wins the number it shares with an earlier one, so an arrow
+        #: takes the colour from the band it points at.
+        self._tagged: list[tuple[float, str]] = []
 
     def draw(self, result: ForecastResult) -> None:
         self._frame(result.as_of)
@@ -231,6 +303,7 @@ class _Drawing:
         self._path()
         for scenario, color in zip(self._chart.scenarios, SCENARIO_COLORS, strict=False):
             self._scenario(scenario, color)
+        self._price_column()
 
     def _place_of(self, moment: datetime) -> int:
         """Where the candle open at *moment* is on the axis; negative left of the chart.
@@ -248,10 +321,20 @@ class _Drawing:
         prices += [point.price for point in self._chart.path]
         prices += [scenario.price for scenario in self._chart.scenarios]
         prices += [self._price_of(line, last + self._reach) for line in self._chart.lines]
-        prices += [
-            price for zone in self._chart.zones for price in (zone.price_low, zone.price_high)
-        ]
         lowest, highest = min(prices), max(prices)
+        # A zone opens the frame too, but only so far. A model may hold a whole book
+        # of levels open, and one of them sitting far from price would otherwise
+        # flatten the candles the chart is actually about. A zone past the limit is
+        # still drawn, clipped at the edge; the level it belongs to is on the axis
+        # already when the model thought it worth an arrow.
+        reach = (highest - lowest) * MOST_ZONE_REACH
+        near_enough = [
+            price
+            for zone in self._chart.zones
+            for price in (zone.price_low, zone.price_high)
+            if lowest - reach <= price <= highest + reach
+        ]
+        lowest, highest = min([lowest, *near_enough]), max([highest, *near_enough])
         height = (highest - lowest) or abs(highest) * 0.001 or 1.0
         # Enough for the three rows of text beyond the highest and the lowest level.
         axes.set_ylim(lowest - 0.21 * height, highest + 0.21 * height)
@@ -260,8 +343,7 @@ class _Drawing:
         axes.set_axisbelow(True)
         for spine in axes.spines.values():
             spine.set_visible(False)
-        axes.tick_params(length=0, labelsize=9.5, labelcolor=SECONDARY_INK)
-        axes.yaxis.set_major_formatter("{x:,g}")
+        axes.tick_params(length=0, labelsize=TICK_LABEL_SIZE, labelcolor=SECONDARY_INK)
 
         ticks = sorted({0, last // 3, 2 * last // 3, last})
         moments = [self._shown[tick].open_time for tick in ticks]
@@ -326,6 +408,11 @@ class _Drawing:
             self._axes.plot(
                 [since, self._edge], [near_edge] * 2, color=color, linewidth=1, zorder=1.3
             )
+            # Only a band the model named: a whole book of open levels would put
+            # forty tags down the column, and the ones with something to say
+            # about them would be lost among the rest.
+            if zone.label:
+                self._tagged.append((near_edge, color))
             self._level_label(zone.label, near_edge, is_above=is_above)
 
     def _level_label(self, written: str, price: float, *, is_above: bool) -> None:
@@ -357,6 +444,9 @@ class _Drawing:
         self._axes.plot(ends, prices, color=SECONDARY_INK, linewidth=1.3, dashes=(7, 4), zorder=2.5)
         is_above = prices[-1] >= self._close
         if len(line.points) == 1:
+            # A flat line is a level, so it belongs in the column; a sloped one is
+            # a trend, and the number it happens to end on is not a level at all.
+            self._tagged.append((prices[-1], SECONDARY_INK))
             self._level_label(line.label, prices[-1], is_above=is_above)
             return
         # Over the pattern, where the right-hand side stays free for the arrows.
@@ -426,6 +516,9 @@ class _Drawing:
 
     def _scenario(self, scenario: ChartScenario, color: str) -> None:
         tip = self._tip(scenario)
+        # Last, so where an arrow points at a band the column takes the arrow's
+        # colour: that is the level the picture is actually about.
+        self._tagged.append((scenario.price, color))
         self._axes.annotate(
             "",
             xy=tip,
@@ -458,6 +551,44 @@ class _Drawing:
                 fontsize=size,
                 fontweight=weight,
             )
+
+    # ── The price column ──────────────────────────────────────────────
+
+    def _price_column(self) -> None:
+        """Every level the chart drew, written again against the price axis.
+
+        The same column the position picture carries: the window's two extremes in
+        grey, the last close, then each level the model named, each in the colour
+        it was drawn in. The axis is read off at both edges: every tick on the left,
+        and on the right the ticks a tag does not already stand over.
+        """
+        from matplotlib import transforms
+
+        axes = self._axes
+        highest = max(candle.high for candle in self._shown)
+        lowest = min(candle.low for candle in self._shown)
+        tags = PriceTags()
+        # The window's reach first, so a level the model named overwrites it where
+        # the two round to the same number: the named one has more to say.
+        tags.add(highest, EXTREME_COLOR)
+        tags.add(lowest, EXTREME_COLOR)
+        tags.add(self._close, INK)
+        for price, color in self._tagged:
+            tags.add(price, color)
+        gap = label_gap(axes)
+        positions = draw_price_column(
+            axes,
+            tags,
+            value_transform=transforms.blended_transform_factory(axes.transAxes, axes.transData),
+            gap=gap,
+        )
+        draw_price_axes(
+            axes,
+            tag_positions=positions,
+            gap=gap,
+            label_size=TICK_LABEL_SIZE,
+            label_color=SECONDARY_INK,
+        )
 
     def _text(
         self, written: str, at: tuple[float, float], offset: tuple[float, float], **style: Any

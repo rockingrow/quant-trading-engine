@@ -54,10 +54,11 @@ from qte_shared.forecasts import (
     ForecastTrigger,
     SymbolForecast,
 )
+from qte_shared.forecasts.broadcast import FORECAST_BROADCAST_FLAG, ForecastBroadcast
 from qte_shared.logging_setup import get_logger
 from qte_shared.market_data_plan import SymbolFeed
 from qte_shared.models import Candle, CandleClosedEvent
-from qte_shared.notifications import ServiceStatusNotifier, TelegramErrorNotifier
+from qte_shared.notifications import ChatTarget, ServiceStatusNotifier, TelegramErrorNotifier
 from qte_shared.timeframes import (
     CLOCK_TOLERANCE,
     bucket_close,
@@ -393,17 +394,25 @@ class ForecastService:
         by_symbol: dict[str, list[ModelAnswer]] = {}
         for answer in answers:
             by_symbol.setdefault(answer.result.symbol, []).append(answer)
-        delivery = await self.notifier.send(
-            [
-                SymbolForecast(
-                    symbol,
-                    tuple(answer.result for answer in found),
-                    await self._drawn(found) if self.notifier.active else None,
-                )
-                for symbol, found in by_symbol.items()
-            ],
-            stopping=self._stopping,
-        )
+        broadcast_targets = await self._broadcast_targets(key, answers)
+        has_audience = self.notifier.active or bool(broadcast_targets and self.notifier.can_send)
+        forecasts = [
+            SymbolForecast(
+                symbol,
+                tuple(answer.result for answer in found),
+                await self._drawn(found) if has_audience else None,
+            )
+            for symbol, found in by_symbol.items()
+        ]
+        private_send = self.notifier.send(forecasts, stopping=self._stopping)
+        if broadcast_targets:
+            # Side by side: a private chat that is still being retried must not hold
+            # the public channels back. The broadcast never raises.
+            delivery, _ = await asyncio.gather(
+                private_send, self._broadcast(key, answers, forecasts, broadcast_targets)
+            )
+        else:
+            delivery = await private_send
         record = {
             "occurrence": key.occurrence.isoformat(),
             "suppress_replay": delivery.suppress_replay,
@@ -432,6 +441,74 @@ class ForecastService:
                     await self.state.set_flag(_answered_flag(run_key), key.occurrence.isoformat())
             except Exception:  # noqa: BLE001 - keep recording the other series
                 log.exception("Could not record forecast delivery for %s", run_key)
+
+    async def _read_broadcast(self) -> ForecastBroadcast:
+        """The public audience the operator set, or nobody when it cannot be read."""
+        try:
+            return ForecastBroadcast.from_payload(
+                await self.state.get_flag(FORECAST_BROADCAST_FLAG, None)
+            )
+        except Exception:  # noqa: BLE001 - a public feed that cannot be read says nothing
+            log.exception("Could not read the forecast broadcast setting; not broadcasting")
+            return ForecastBroadcast()
+
+    async def _broadcast_targets(
+        self, key: DigestKey, answers: Sequence[ModelAnswer]
+    ) -> list[ChatTarget]:
+        """The public channels this message is owed to, none when it was already sent.
+
+        The setting is read once, before anything is sent, so one message is never half
+        public. A message the channels already hold is not owed again: a private send
+        Telegram put off is run again at the next close, and the public one must not be
+        repeated with it.
+        """
+        broadcast = await self._read_broadcast()
+        if not broadcast.allows(key.model_name) or not self.notifier.can_send:
+            return []
+        for answer in answers:
+            run_key = (key.model_name, answer.result.symbol, answer.result.timeframe)
+            try:
+                stored = await self.state.get_flag(_broadcast_flag(run_key))
+                marked = datetime.fromisoformat(stored) if stored else None
+                if marked is None or marked < key.occurrence:
+                    return broadcast.targets
+            except Exception:  # noqa: BLE001 - an unreadable mark is "not sent yet"
+                # At worst a repeat, never a silent loss, and never a private message
+                # held back by a mark that is not a timestamp.
+                log.exception("Could not read the broadcast mark for %s", run_key)
+                return broadcast.targets
+        return []
+
+    async def _broadcast(
+        self,
+        key: DigestKey,
+        answers: Sequence[ModelAnswer],
+        forecasts: Sequence[SymbolForecast],
+        targets: Sequence[ChatTarget],
+    ) -> None:
+        """Send the message to the public channels. Never raises: the private one is done."""
+        try:
+            delivery = await self.notifier.send(forecasts, stopping=self._stopping, targets=targets)
+        except Exception:  # noqa: BLE001 - the private delivery is already recorded
+            log.exception("%s forecast could not be broadcast", key.model_name)
+            return
+        log.info(
+            "%s forecast of %s broadcast to %d channel(s): %s",
+            key.model_name,
+            key.occurrence.isoformat(),
+            len(targets),
+            delivery.status,
+        )
+        if not delivery:
+            # Failed or partial, so it is unmarked: a run repeated for the private chats
+            # tries the channels again. Only confirmed, quiet and disabled are final.
+            return
+        for answer in answers:
+            run_key = (key.model_name, answer.result.symbol, answer.result.timeframe)
+            try:
+                await self.state.set_flag(_broadcast_flag(run_key), key.occurrence.isoformat())
+            except Exception:  # noqa: BLE001 - keep marking the other series
+                log.exception("Could not record the broadcast of %s", run_key)
 
     async def _drawn(self, answers: Sequence[ModelAnswer]) -> bytes | None:
         """One picture of every chart among *answers*, which are about one symbol.
@@ -642,6 +719,10 @@ def _answered_flag(run_key: RunKey) -> str:
 
 def _delivery_flag(run_key: RunKey) -> str:
     return ":".join(("forecast", "delivery", *run_key))
+
+
+def _broadcast_flag(run_key: RunKey) -> str:
+    return ":".join(("forecast", "broadcast", *run_key))
 
 
 def _has_closed(candle: Candle, timeframe: str, horizon: datetime) -> bool:

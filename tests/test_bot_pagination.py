@@ -24,6 +24,7 @@ from qte_bot.pagination import (
     page_keyboard,
 )
 from qte_shared.forecasts import ForecastResult, ForecastState, ForecastTrigger
+from qte_shared.forecasts.broadcast import ForecastBroadcast
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
 from qte_shared.models import BrokerSignal, PositionBlock, SignalAction
 from qte_shared.strategies.mapping import Pairing, SymbolMapping
@@ -134,6 +135,15 @@ def every_long_listing() -> dict[str, Paginator]:
         "mapping": presenters.strategy_mapping(mapping, NAMESPACE),
         "provider": presenters.data_providers({"mt5": provider_plan}, NAMESPACE),
         "strategies": presenters.strategy_bundles([repository], NAMESPACE),
+        "broadcast": presenters.forecast_broadcast_status(
+            ForecastBroadcast(models=STRATEGIES, channels=SYMBOLS), NAMESPACE
+        ),
+        "broadcast models": presenters.broadcast_models(
+            ForecastBroadcast(models=STRATEGIES[:4]), STRATEGIES, NAMESPACE
+        ),
+        "broadcast channels": presenters.broadcast_channels(
+            ForecastBroadcast(channels=[f"-100{index:010d}" for index in range(40)]), NAMESPACE
+        ),
         "models": presenters.forecast_bundles(
             [
                 MountedForecastRepository(

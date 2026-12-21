@@ -6,24 +6,30 @@ import io
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from matplotlib.colors import to_rgba
 from matplotlib.figure import Figure
 from PIL import Image
 from pydantic import ValidationError
 
+from qte_forecast import chart_image
 from qte_forecast.chart_image import (
     LEAD_CANDLES,
     LONGEST_SIDE,
     MOST_CANDLES,
-    MOST_CANDLES_FOR_A_ZONE,
+    MOST_ZONE_REACH,
+    SCENARIO_COLORS,
     _candles_to_show,
     _Drawing,
     _position,
     board_columns,
+    keep_labels_inside,
     render_forecast_board,
 )
 from qte_forecast.model_runner import ModelAnswer
 from qte_shared.forecasts import ForecastChart, ForecastResult, ForecastState, ForecastTrigger
 from qte_shared.models import Candle
+from qte_shared.price_column import EXTREME_COLOR, draw_price_axes, draw_price_column
+from qte_strategy_engine import position_chart
 
 FIRST_OPEN = datetime(2026, 12, 1, tzinfo=UTC)
 HOUR = timedelta(hours=1)
@@ -91,7 +97,7 @@ def full_chart(bars: list[Candle]) -> dict:
 def test_everything_a_model_can_ask_for_is_drawn():
     bars = candles()
     encoded = draw_one(result(full_chart(bars), bars, "<note> " * 60), bars)
-    assert Image.open(io.BytesIO(encoded)).size == (1300, 775)
+    assert Image.open(io.BytesIO(encoded)).size == (1789, 775)
 
 
 @pytest.mark.parametrize(
@@ -225,16 +231,102 @@ def test_a_position_is_counted_in_candles_so_a_weekend_takes_no_room():
     assert _position(bars, FIRST_OPEN - HOUR) == -1
 
 
-def test_the_whole_pattern_is_shown_and_an_old_zone_is_not_worth_it():
-    bars = candles()
+def test_the_whole_pattern_is_shown_and_an_old_zone_reaches_just_as_far():
+    bars = candles(700)
 
     def shown(chart: dict) -> int:
         return _candles_to_show(ForecastChart.model_validate({"title": "Gaps", **chart}), bars)
 
     assert shown({"path": [point(bars[-181], 100)]}) == 180 + LEAD_CANDLES
     assert shown({"path": [point(bars[0], 100)]}) == MOST_CANDLES
+    # A model's oldest open zone is the reason to go this far back, so it is not
+    # held to a shorter window than a pattern is.
     old_zone = {"since": bars[0].open_time, "price_low": 90, "price_high": 91}
-    assert shown({"zones": [old_zone]}) == MOST_CANDLES_FOR_A_ZONE
+    assert shown({"zones": [old_zone]}) == MOST_CANDLES
+
+
+def test_a_far_zone_does_not_flatten_the_candles_it_is_drawn_among():
+    bars = candles(700)
+    # The saw-tooth runs 99 to 107, so everything but the zones spans eight.
+    room = 8 * MOST_ZONE_REACH
+    near = {"since": bars[-50].open_time, "price_low": 107, "price_high": 107 + room / 2}
+    far = {"since": bars[-50].open_time, "price_low": 10, "price_high": 11}
+    chart = ForecastChart.model_validate({"title": "Gaps", "zones": [near, far]})
+    drawing = _Drawing(Figure().add_subplot(), chart, bars, MOST_CANDLES, UTC)
+
+    drawing._frame(None)
+    lowest, highest = drawing._axes.get_ylim()
+
+    # The far band is drawn and clipped, not left holding the axis open.
+    assert lowest > 11
+    assert highest > 107 + room / 2
+
+
+def tags_of(chart: dict, bars: list[Candle]) -> dict[str, str]:
+    """The price column as written price to the colour it was written in."""
+    forecast = result(chart, bars)
+    assert forecast.chart is not None
+    drawing = _Drawing(Figure().add_subplot(), forecast.chart, bars, 90, UTC)
+    drawing.draw(forecast)
+    return {
+        written.get_text(): written.get_bbox_patch().get_facecolor()
+        for written in drawing._axes.texts
+        if written.get_bbox_patch() is not None
+    }
+
+
+def test_the_price_column_states_the_window_the_close_and_every_named_level():
+    bars = candles(200)
+    # The saw-tooth runs 99 to 107 and ends on a close of 104.
+    named = {"since": bars[-40].open_time, "price_low": 110, "price_high": 111, "label": "gap"}
+    unnamed = {"since": bars[-40].open_time, "price_low": 101, "price_high": 102.5}
+    chart = {"zones": [named, unnamed], "scenarios": [arrow(110)]}
+
+    tags = tags_of(chart, bars)
+
+    assert set(tags) == {"107.00", "99.00", "104.00", "110.00"}
+    # The arrow is drawn last, so the level it points at takes its colour, and a
+    # band the model did not name stays off the column.
+    assert tags["110.00"] == to_rgba(SCENARIO_COLORS[0])
+    assert tags["107.00"] == tags["99.00"] == to_rgba(EXTREME_COLOR)
+
+
+def test_the_price_column_is_the_same_one_the_position_picture_carries():
+    # Both charts call into qte_shared for it, so neither can drift on its own.
+    assert chart_image.draw_price_column is draw_price_column
+    assert position_chart.draw_price_column is draw_price_column
+
+
+def test_a_price_written_to_many_places_is_not_cut_off_by_its_cell():
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    figure = Figure(figsize=(8, 4), dpi=100)
+    FigureCanvasAgg(figure)
+    axes = figure.add_axes((0.02, 0.1, 0.9, 0.8))
+    axes.set_ylim(0.0000116, 0.0000130)
+    draw_price_axes(axes, tag_positions=(), gap=0.0, label_size=9.5, label_color="black")
+
+    keep_labels_inside(figure, axes, 0.0)
+
+    labels = axes.yaxis.get_tightbbox(figure.canvas.get_renderer())
+    assert labels.x0 >= 0
+    # A cell that already holds its labels is left exactly where it was.
+    before = axes.get_position().bounds
+    keep_labels_inside(figure, axes, 0.0)
+    assert axes.get_position().bounds == before
+
+
+def test_a_long_window_is_drawn_wider_rather_than_thinner():
+    bars = candles(700)
+    old_zone = {"since": bars[0].open_time, "price_low": 90, "price_high": 91}
+
+    def width_of(chart: dict) -> int:
+        encoded = draw_one(result(chart, bars), bars)
+        return Image.open(io.BytesIO(encoded)).size[0]
+
+    # Six hundred candles against ninety: the picture grows with the window rather
+    # than squeezing them, and stops where Telegram would scale it down anyway.
+    assert width_of({}) < width_of({"zones": [old_zone]}) <= LONGEST_SIDE
 
 
 def test_a_line_keeps_its_slope_when_it_began_before_the_chart():

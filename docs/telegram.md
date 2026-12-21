@@ -65,11 +65,15 @@ position, edited in place*.
 
 Each cycle also gets a candlestick picture, replied under its message:
 
-- **at the entry** — the bars leading up to it (M5: 1 day, M15: 3 days,
-  H1: 1 week, H4: 2 weeks, D1: 1 month, or whatever Redis holds if less), the
+- **at the entry** — the six hundred bars leading up to it, or whatever Redis
+  holds if it keeps fewer; the same count on every timeframe, and counted in bars
+  rather than in hours, so a weekend takes no room. A long window is drawn on a
+  wider picture rather than with thinner candles. Then the
   entry, stop and targets as dashed lines (blue, red, green) with their price
   above the line, and a right-hand column with every level plus the window's
-  highest and lowest price;
+  highest and lowest price. The axis prices are written at both edges, and every
+  price on the picture has two decimals, or two digits past the zeros below one
+  (`0.000012`);
 - **at the close** (`TP2`, `TP`, `SL`, `R_SL`, `FLAT`) — the exit picture replaces
   the entry picture. The left title shows the last action after the side,
   for example `XAGUSD · M15 · SHORT  ◉ TP2`. The action and dashed exit path
@@ -164,7 +168,9 @@ outage cannot prevent shutdown.
 
 Set `QTE_FORECAST__CHAT_IDS` for scheduled reports. A topic uses
 `<chat_id>_<topic_id>`. An empty setting falls back to the private chat list.
-Manual `/forecast` replies go to the operator's requesting chat. Both paths
+Manual `/forecast` replies go to the operator's requesting chat. Neither goes to a public
+channel unless an operator opted in with `/broadcast`, `/broadcast_models` and
+`/broadcast_channels` — see [broadcasting](forecasts.md#broadcasting-to-public-channels). Both paths
 respect the [forecast symbol selection](forecasts.md#choosing-symbols).
 
 One short report can be a photo caption. A larger group sends text followed
@@ -176,7 +182,7 @@ check incomplete or uncertain sends before posting a report again.
 
 ## Steering the engine from Telegram
 
-The notifications above are one-way. The bot is the other half: fifteen commands
+The notifications above are one-way. The bot is the other half: nineteen commands
 for looking at a running engine and steering it, shaped after
 `algo-trading-broker`'s own bot so the two read alike — the same monospace
 tables, the same Prev/Next paging, the same confirmation in front of anything
@@ -201,6 +207,9 @@ because only one process may poll `getUpdates` for a token at a time.
 | `/models` | Each mounted forecast model repository as a box: the build its `BUNDLE_VERSION.json` records and the models it publishes |
 | `/mapping` | The symbol → strategy table as the file states it, with each pair's parameters and the per-strategy defaults |
 | `/provider` | Each data provider's plan: the symbols it feeds, their market and timeframes, and the vendor's own knobs |
+| `/broadcast on \| off` | The master switch for [posting forecasts to public channels](forecasts.md#broadcasting-to-public-channels). Bare, it shows the switch, the chosen models and the channels |
+| `/broadcast_models add \| remove MODEL \| all` | Which models are posted publicly. Bare, it lists what is posted and what stays private |
+| `/broadcast_channels add \| remove CHAT_ID` | Where they are posted: `-100…`, `-100…_TOPIC` or `@channel`. Bare, it lists them |
 | `/positions` | What is open: symbol, timeframe, strategy, `signal_uxid`, opened |
 | `/closed` | Positions that are over, newest first, paged |
 | `/forecast MODEL SYMBOL` | Runs a [forecast](forecasts.md#asking-by-hand) now. Use `all` in either position for the enabled selection. Bare `/forecast` lists models, symbols and parameters. |
