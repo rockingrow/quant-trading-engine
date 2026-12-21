@@ -149,18 +149,28 @@ Uptime: 4h 12m
 2026-10-09 11:24:05 UTC
 ```
 
-Two services speak: `data-ingestion` and `strategy-runner`. Redis, Postgres,
-NATS and the Tailscale node are images this repository does not control, and
-they do not need to announce themselves — neither service finishes starting
-without them, so an UP message is itself proof that its dependencies answered.
+The engine sends lifecycle announcements for `data-ingestion`, `strategy-runner`
+and the optional `qte-forecast` service. Each UP message follows the startup
+checks for that service. Forecast startup confirms the subscriptions were
+installed. A selected series may still be waiting for candles.
 A service that dies on the way up still sends a DOWN message, marked `did not
 finish starting`, which is the case nobody is watching a terminal for.
 
-Both announcements are awaited rather than queued: there are two per process
-lifetime, and the DOWN one has to leave before the event loop does. Like
-everything else here they go to `QTE_TELEGRAM__LOG_CHAT_IDS` (falling back to
-the private chats), never to the broadcast audience, and a Telegram outage
-never stops a service from stopping.
+The service waits for these announcements within a bounded timeout. They go to
+`QTE_TELEGRAM__LOG_CHAT_IDS`, falling back to the private chats. A Telegram
+outage cannot prevent shutdown.
+
+## Forecast reports
+
+Set `QTE_FORECAST__CHAT_IDS` for scheduled reports. A topic uses
+`<chat_id>_<topic_id>`. An empty setting falls back to the private chat list.
+Manual `/forecast` replies go to the operator's requesting chat. Both paths
+respect the [forecast symbol selection](forecasts.md#choosing-symbols).
+
+One short report can be a photo caption. A larger group sends text followed
+by images. If Telegram definitively rejects an album, the service tries the
+pictures separately. See [delivery records](forecasts.md#what-comes-out) to
+check incomplete or uncertain sends before posting a report again.
 
 ---
 
@@ -193,7 +203,7 @@ because only one process may poll `getUpdates` for a token at a time.
 | `/provider` | Each data provider's plan: the symbols it feeds, their market and timeframes, and the vendor's own knobs |
 | `/positions` | What is open: symbol, timeframe, strategy, `signal_uxid`, opened |
 | `/closed` | Positions that are over, newest first, paged |
-| `/forecast MODEL SYMBOL` | Runs a [forecast model](forecasts.md#asking-by-hand) now; `all` stands for every model or symbol; bare, it lists the models and their parameters |
+| `/forecast MODEL SYMBOL` | Runs a [forecast](forecasts.md#asking-by-hand) now. Use `all` in either position for the enabled selection. Bare `/forecast` lists models, symbols and parameters. |
 | `/flat all \| SYMBOL \| STRATEGY` | Closes positions, after a confirmation |
 | `/prevent all \| SYMBOL \| STRATEGY` | Stops deciding — on closed bars and on ticks |
 | `/allow all \| SYMBOL \| STRATEGY` | Resumes deciding |
@@ -229,6 +239,9 @@ and the models the last `make forecast-mount` recorded for it, each marked as pa
 failing its audit; a repository whose `manifest.py` would not import says that instead of
 "none published". It reads the disk too, so after a deploy it shows the build that is
 there, and `/forecast` bare shows what the service has loaded.
+For example, `/forecast all all` requests each enabled pairing. A disabled
+symbol stays excluded even if the provider still feeds it. A model with no
+enabled symbols stays listed and idle.
 
 `/mapping` and `/provider` read the two configuration files back —
 [`config/strategies_mapping.toml`](mapping-and-sizing.md#pairing-symbols-with-strategies) and
@@ -279,6 +292,6 @@ Three things are worth knowing before you use the acting commands:
 There is no HTTP control plane and this adds none: the bot asks the running
 services over NATS request/reply — the same actions `qte-control` uses — and
 reads Redis and Postgres directly for `/redis`, `/positions` and `/closed`, so
-those three still answer when the runner is down — as do `/strategies`,
+those three still answer when the runner is down — as do `/strategies`, `/models`,
 `/mapping` and `/provider`, which read the mounted directory and the
 configuration files, and `/demo`, which drives the mounted strategies itself.

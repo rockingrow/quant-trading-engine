@@ -10,6 +10,10 @@ make mt5                              # config/data_providers/mt5.toml — symbo
 QTE_MARKET_DATA__PROVIDER=mt5         # in .env
 ```
 
+To change only which symbols get forecasts, edit
+[`[symbols]` in the forecast plan](forecasts.md#choosing-symbols). The MT5
+ingester and provider plan still determine which bars ingestion can supply.
+
 - **Bars, not ticks.** The ingester already closed them, so ingestion skips its
   resampler: each bar goes through the same Redis outbox and
   `QTE.candle.closed.<symbol>.<tf>` subject as a resampled one.

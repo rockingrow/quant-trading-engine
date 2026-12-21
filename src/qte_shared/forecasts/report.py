@@ -107,6 +107,9 @@ class ForecastResult(BaseModel):
     state: ForecastState
     #: Close time of the newest bar the model saw; ``None`` when there was none.
     as_of: AwareDatetime | None = None
+    #: Manual replies identify the last bar and warn about missed closes.
+    provider: str = ""
+    stale: bool = False
     #: When the next scheduled run replaces it; ``None`` for a manual run.
     valid_until: AwareDatetime | None = None
     params: dict[str, Any] = Field(default_factory=dict)

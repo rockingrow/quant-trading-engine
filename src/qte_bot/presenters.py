@@ -795,7 +795,9 @@ def forecast_models(
 
 def _model_lines(described: dict[str, Any]) -> list[str]:
     symbols = described.get("symbols") or []
-    example = f"/forecast {described.get('name')} {symbols[0] if symbols else 'SYMBOL'}"
+    if not symbols:
+        return ["No forecast symbols enabled."]
+    example = f"/forecast {described.get('name')} {symbols[0]}"
     lines = [
         f"Runs: {escaped(described.get('schedule'))}",
         f"On: {escaped(', '.join(symbols))}",
@@ -845,6 +847,8 @@ def forecast_results(
                     f"<b>{escaped(result.symbol)}</b> "
                     f"{escaped(_asked_series(result, is_one_model))} · "
                     f"{display_moment(result.as_of)}"
+                    + (f" · {escaped(result.provider)}" if result.provider else "")
+                    + (" · STALE DATA" if result.stale else "")
                 ),
             )
         )

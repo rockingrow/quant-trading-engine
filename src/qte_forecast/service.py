@@ -22,15 +22,23 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, NamedTuple
+from zoneinfo import ZoneInfo
 
 from nats.aio.msg import Msg
 
 from qte_forecast.chart_image import charts_available, render_forecast_board
 from qte_forecast.digest import DigestKey, ForecastDigest
 from qte_forecast.forecast_loader import ForecastLoader
-from qte_forecast.forecast_plan import ForecastSeries, PlannedModel, load_forecast_plan
+from qte_forecast.forecast_plan import (
+    ForecastSeries,
+    PlannedModel,
+    has_symbol_selection,
+    load_forecast_plan,
+)
 from qte_forecast.model_runner import ModelAnswer, ModelRunner
 from qte_forecast.parameters import resolve_parameters
 from qte_forecast.schedule import CANDLE_CLOSE
@@ -52,6 +60,7 @@ from qte_shared.notifications import ServiceStatusNotifier, TelegramErrorNotifie
 from qte_shared.timeframes import (
     CLOCK_TOLERANCE,
     bucket_close,
+    next_bucket,
     normalize_timeframe,
     timeframe_seconds,
 )
@@ -71,11 +80,18 @@ EVERY_MODEL = "all"
 RunKey = tuple[str, str, str]
 
 
-def configured_feeds() -> list[SymbolFeed]:
-    """What ingestion feeds, by the precedence rules ingestion itself applies."""
-    return settings.engine.resolve_subscriptions(
-        market_data_plan(), settings.market_stream.market_overrides
-    )
+def configured_feeds(config_file: Path | None = None) -> list[SymbolFeed]:
+    """Resolve ingestion metadata when available. Explicit symbols can stand alone."""
+    provider_plan = market_data_plan()
+    try:
+        return settings.engine.resolve_subscriptions(
+            provider_plan, settings.market_stream.market_overrides
+        )
+    except ValueError as error:
+        if not has_symbol_selection(config_file or forecast_settings.config_file):
+            raise
+        log.warning("Using forecast symbols without ingestion overrides: %s", error)
+        return list(provider_plan.feeds)
 
 
 class LoadedModels(NamedTuple):
@@ -125,7 +141,7 @@ class ForecastService:
         self.notifier = notifier or ForecastNotifier(self._settings.chat_ids)
         self.telegram_errors = TelegramErrorNotifier()
         self.status = ServiceStatusNotifier(SERVICE_NAME)
-        self.feeds = list(configured_feeds() if feeds is None else feeds)
+        self.feeds = configured_feeds(self._settings.config_file) if feeds is None else list(feeds)
         self._load_on_start = planned is None
         self.planned: tuple[PlannedModel, ...] = tuple(planned or ())
         self._clock = clock
@@ -158,6 +174,14 @@ class ForecastService:
                 f"{self._settings.config_file} enable none"
             )
         self._warn_on_short_history()
+        for planned in self.planned:
+            unlisted = planned.outside_feed(self.feeds)
+            if unlisted:
+                log.warning(
+                    "%s needs closed candles outside the local feed: %s",
+                    planned.model_name,
+                    ", ".join(unlisted),
+                )
         await self.state.connect()
         await self.bus.connect()
         self.bus.on_reconnect(self.catch_up)
@@ -175,7 +199,7 @@ class ForecastService:
                 "Forecast model ready model=%s tf=%s symbols=%s schedule=%s",
                 planned.model_name,
                 "/".join(planned.timeframes),
-                ",".join(planned.symbols),
+                ",".join(planned.symbols) or "none enabled",
                 planned.describe_schedule(),
             )
         log.info(
@@ -266,6 +290,9 @@ class ForecastService:
     async def on_candle(self, candle: Candle) -> None:
         """Run every model that is due on this close."""
         series = ForecastSeries(candle.symbol, normalize_timeframe(candle.timeframe))
+        if not _has_closed(candle, series.timeframe, self._clock() + CLOCK_TOLERANCE):
+            log.warning("Ignored an ineligible close for %s", series)
+            return
         for planned in self.planned:
             if series in planned.series and not self._stopping.is_set():
                 try:
@@ -297,8 +324,12 @@ class ForecastService:
         self, planned: PlannedModel, series: ForecastSeries, candle: Candle
     ) -> None:
         schedule = planned.schedules[series.timeframe]
-        occurrence = schedule.occurrence(bucket_close(candle.open_time, series.timeframe))
-        if not schedule.is_due(occurrence, series.timeframe, now=self._clock()):
+        closed_at = bucket_close(candle.open_time, series.timeframe)
+        occurrence = schedule.occurrence(closed_at)
+        current = self._clock()
+        if candle.origin and candle.origin.synthetic:
+            current = max(current, closed_at)
+        if not schedule.is_due(occurrence, series.timeframe, now=current):
             return
         run_key = (planned.model_name, series.symbol, series.timeframe)
         async with self._turn:
@@ -352,7 +383,7 @@ class ForecastService:
         by_symbol: dict[str, list[ModelAnswer]] = {}
         for answer in answers:
             by_symbol.setdefault(answer.result.symbol, []).append(answer)
-        delivered = await self.notifier.send(
+        delivery = await self.notifier.send(
             [
                 SymbolForecast(
                     symbol,
@@ -363,15 +394,26 @@ class ForecastService:
             ],
             stopping=self._stopping,
         )
+        record = {
+            "occurrence": key.occurrence.isoformat(),
+            "suppress_replay": delivery.suppress_replay,
+            **asdict(delivery),
+        }
         for result, _ in answers:
             run_key = (key.model_name, result.symbol, result.timeframe)
-            if delivered:
-                await self.state.set_flag(_answered_flag(run_key), key.occurrence.isoformat())
-            elif self._answered.get(run_key) == key.occurrence:
+            if not delivery.suppress_replay and self._answered.get(run_key) == key.occurrence:
                 # Telegram took nothing. While the occurrence is still due, the
                 # next close runs the model again and sends what it says then. That
                 # rescues a weekly run; a finding made on one close is gone by then.
                 del self._answered[run_key]
+            # A partial delivery is not a successful answer. Keep its receipts
+            # separately so a restart cannot duplicate an already accepted part.
+            try:
+                await self.state.set_flag(_delivery_flag(run_key), record)
+                if delivery:
+                    await self.state.set_flag(_answered_flag(run_key), key.occurrence.isoformat())
+            except Exception:  # noqa: BLE001 - keep recording the other series
+                log.exception("Could not record forecast delivery for %s", run_key)
 
     async def _drawn(self, answers: Sequence[ModelAnswer]) -> bytes | None:
         """One picture of every chart among *answers*, which are about one symbol.
@@ -395,6 +437,10 @@ class ForecastService:
         if answered is None:
             stored = await self.state.get_flag(_answered_flag(run_key))
             answered = datetime.fromisoformat(stored) if stored else None
+            if answered is None or answered < occurrence:
+                delivery = await self.state.get_flag(_delivery_flag(run_key))
+                if delivery and delivery["suppress_replay"]:
+                    answered = datetime.fromisoformat(delivery["occurrence"])
         return answered is not None and answered >= occurrence
 
     async def _closed_candles(
@@ -404,17 +450,21 @@ class ForecastService:
         stored = await self.state.get_candles(
             series.symbol, series.timeframe, count + HISTORY_SLACK
         )
-        # One bar per open time; the later entry is the live close.
-        by_open_time = {candle.open_time: candle for candle in stored}
-        if up_to is not None:
-            by_open_time[up_to.open_time] = up_to
+        # Filter before deduplication so a forming revision cannot hide a valid close.
         horizon = self._clock() + CLOCK_TOLERANCE
+        by_open_time = {
+            candle.open_time: candle
+            for candle in stored
+            if _has_closed(candle, series.timeframe, horizon)
+        }
+        if up_to is not None:
+            if not _has_closed(up_to, series.timeframe, horizon):
+                return []
+            by_open_time[up_to.open_time] = up_to
         window = [
             candle
             for open_time, candle in sorted(by_open_time.items())
             if (up_to is None or open_time <= up_to.open_time)
-            # An announced close is one: ingestion has checked it already.
-            and (up_to is not None or _has_closed(candle, series.timeframe, horizon))
         ]
         return window[-count:]
 
@@ -482,6 +532,18 @@ class ForecastService:
                 result = await self._runner.run(
                     planned.model, series, candles, params=params, trigger=ForecastTrigger.REQUEST
                 )
+            if candles and result.as_of is not None:
+                origin = candles[-1].origin
+                source = next((feed for feed in self.feeds if feed.symbol == series.symbol), None)
+                market = source.market if source else None
+                provider = source.provider if source else ""
+                expected = _next_market_close(result.as_of, series.timeframe, market)
+                result = result.model_copy(
+                    update={
+                        "provider": origin.provider if origin else provider or "unknown",
+                        "stale": self._clock() >= expected + CLOCK_TOLERANCE,
+                    }
+                )
             answers.append(ModelAnswer(result, candles))
         image_png = await self._drawn(answers)
         return {
@@ -525,14 +587,21 @@ class ForecastService:
     def _requested_series(
         self, planned: PlannedModel, command: dict[str, Any]
     ) -> list[ForecastSeries]:
-        """The timeframe named, or every configured one. Any fed symbol will do; the
-        configured ones are only what runs by itself."""
+        """An explicit symbol selection applies even when the request names one symbol."""
         requested = command.get("timeframe")
         timeframes = [normalize_timeframe(requested)] if requested else planned.timeframes
         if not set(timeframes) <= set(planned.model.timeframes):
             supported = ", ".join(planned.model.timeframes)
             raise ValueError(f"{planned.model_name} only supports {supported}")
-        symbol = str(command.get("symbol") or "").upper()
+        symbol = str(command.get("symbol") or "").strip().upper()
+        if planned.explicit_symbols:
+            if symbol not in planned.symbols:
+                available = ", ".join(planned.symbols) or "none"
+                raise ValueError(
+                    f"{symbol or 'unnamed symbol'} is not enabled for {planned.model_name} "
+                    f"(enabled: {available})"
+                )
+            return [ForecastSeries(symbol, timeframe) for timeframe in timeframes]
         fed = [
             ForecastSeries(feed.symbol, timeframe)
             for timeframe in timeframes
@@ -553,11 +622,30 @@ def _answered_flag(run_key: RunKey) -> str:
     return ":".join(("forecast", "answered", *run_key))
 
 
+def _delivery_flag(run_key: RunKey) -> str:
+    return ":".join(("forecast", "delivery", *run_key))
+
+
 def _has_closed(candle: Candle, timeframe: str, horizon: datetime) -> bool:
     """Whether the bar's bucket has ended. The simulator dates its bars ahead on purpose."""
+    if not candle.is_closed or candle.open_time.utcoffset() is None:
+        return False
     if candle.origin is not None and candle.origin.synthetic:
         return True
     return bucket_close(candle.open_time, timeframe) <= horizon
+
+
+def _next_market_close(closed_at: datetime, timeframe: str, market: str | None) -> datetime:
+    """Expected next UTC bucket, skipping the FX weekend in New York local time."""
+    if market == "fx":
+        eastern = closed_at.astimezone(ZoneInfo("America/New_York"))
+        friday = eastern.replace(hour=17, minute=0, second=0, microsecond=0) + timedelta(
+            days=4 - eastern.weekday()
+        )
+        reopen = friday + timedelta(days=2)
+        if friday <= eastern < reopen:
+            return next_bucket(reopen, timeframe)
+    return bucket_close(closed_at, timeframe)
 
 
 __all__ = [

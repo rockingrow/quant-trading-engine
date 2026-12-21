@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from fakeredis.aioredis import FakeRedis
 from nats.errors import NoRespondersError
 
@@ -26,7 +27,7 @@ from qte_forecast.forecast_plan import load_forecast_plan
 from qte_forecast.service import ForecastService
 from qte_shared.cache import RedisState
 from qte_shared.config import settings
-from qte_shared.forecasts import ForecastResult, ForecastState, ForecastTrigger
+from qte_shared.forecasts import ForecastResult, ForecastState, ForecastTrigger, SymbolForecast
 from qte_shared.market_data_plan import SymbolFeed
 from qte_shared.models import Candle
 
@@ -106,6 +107,7 @@ class FakeMessage:
 
     async def answer_media_group(self, media):
         self.pictures.append([entry.caption for entry in media])
+        return [FakeMessage() for _ in media]
 
 
 @pytest.fixture
@@ -176,6 +178,14 @@ async def test_a_run_shows_what_the_model_said_and_the_parameters_it_had(bus):
     assert "Gap &lt;1&gt;  4010.2–4015.7" in shown
     assert "gap 0.5 side up" in shown and "2026-12-21 00:00 UTC" in shown
     assert "min_gap_atr=0.5 side=up" in shown
+    assert settings.state_scope.origin().provider in shown and "STALE DATA" not in shown
+
+
+async def test_manual_forecasts_show_the_source_and_warn_about_missing_closes(bus):
+    bus.service._clock = lambda: MONDAY + timedelta(hours=2)
+    shown = await ask(bus, "FVG XAUUSD")
+    assert "STALE DATA" in shown and "2026-12-21 00:00 UTC" in shown
+    assert settings.state_scope.origin().provider in shown
 
 
 async def test_the_charts_follow_the_text_as_one_message(bus):
@@ -195,6 +205,25 @@ async def test_the_charts_follow_the_text_as_one_message(bus):
     assert message.pictures == [["XAUUSD", "US500"]]
 
 
+@pytest.mark.parametrize("ambiguous", [True, False])
+async def test_album_failure_does_not_lose_later_pictures_or_repeat_uncertain_ones(ambiguous):
+    class FailingAlbum(FakeMessage):
+        async def answer_media_group(self, media):
+            failure = TelegramNetworkError if ambiguous else TelegramBadRequest
+            raise failure(method=None, message="failed album")
+
+        async def answer_photo(self, photo, caption):
+            if caption == "SYMBOL1":
+                raise TelegramBadRequest(method=None, message="bad photo")
+            await super().answer_photo(photo, caption)
+
+    message = FailingAlbum()
+    forecasts = [SymbolForecast(f"SYMBOL{number}", (), b"\x89PNG") for number in range(11)]
+    await handlers._send_pictures(message, forecasts)
+    expected = [10] if ambiguous else [0, *range(2, 11)]
+    assert message.pictures == [[f"SYMBOL{number}"] for number in expected]
+
+
 async def test_all_runs_every_configured_symbol_and_names_the_one_with_no_answer(bus):
     shown = await ask(bus, "FVG all")
     assert [asked["symbol"] for asked in bus.asked if asked["action"] == "run"] == [
@@ -203,6 +232,28 @@ async def test_all_runs_every_configured_symbol_and_names_the_one_with_no_answer
     ]
     assert "<b>XAUUSD</b>" in shown
     assert "US500 H1: warming up" in shown and "0 of 3 closed candles" in shown
+
+
+async def test_all_respects_global_switches_and_model_subsets(bus, tmp_path):
+    config_file = tmp_path / "forecast.toml"
+    config_file.write_text(
+        "[symbols]\nUS500 = false\nXAUUSD = true\n[models.FVG]\n"
+        '[models.SHAPES]\nsymbols = ["US500"]',
+        encoding="utf-8",
+    )
+    models = {
+        "FVG": bus.service.planned[0].model,
+        "SHAPES": ForecastModel.read("SHAPES", GapModel, Path("manifest.py")),
+    }
+    bus.service.planned = load_forecast_plan(config_file, models, FEEDS)
+    listing = await ask(bus, "")
+    assert "On: XAUUSD" in listing and "US500" not in listing
+    assert "No forecast symbols enabled" in listing
+    assert "No forecast symbols are enabled" in await ask(bus, "SHAPES all")
+    shown = await ask(bus, "all all")
+    assert "Gap &lt;1&gt;" in shown and "SHAPES" not in shown and "US500" not in shown
+    assert [asked["symbol"] for asked in bus.asked if asked["action"] == "run"] == ["XAUUSD"]
+    assert "not enabled for FVG" in await ask(bus, "FVG US500")
 
 
 async def test_every_model_answers_in_one_text_and_one_picture_per_symbol(bus):

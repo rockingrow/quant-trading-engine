@@ -132,9 +132,17 @@ def test_the_first_close_after_a_weekend_sends_nothing_for_the_sunday():
 
 def test_a_candle_close_run_is_stale_once_the_next_bar_has_closed():
     schedule = ForecastSchedule.parse({"trigger": "candle_close"})
-    assert schedule.is_due(MONDAY, "M15", now=MONDAY + timedelta(minutes=15))
+    assert schedule.is_due(MONDAY, "M15", now=MONDAY + timedelta(minutes=14, seconds=59))
+    assert not schedule.is_due(MONDAY, "M15", now=MONDAY + timedelta(minutes=15))
     assert not schedule.is_due(MONDAY, "M15", now=MONDAY + timedelta(minutes=16))
     assert schedule.valid_until(MONDAY, "M15") == MONDAY + timedelta(minutes=15)
+
+
+@pytest.mark.parametrize("declaration", [{}, DAILY_UTC, WEEKLY_UTC])
+def test_an_occurrence_cannot_run_ahead_of_clock_tolerance(declaration):
+    schedule = ForecastSchedule.parse(declaration)
+    assert schedule.is_due(MONDAY, "H1", now=MONDAY - timedelta(seconds=5))
+    assert not schedule.is_due(MONDAY, "H1", now=MONDAY - timedelta(seconds=6))
 
 
 @pytest.mark.parametrize(
@@ -430,6 +438,68 @@ def test_a_timeframe_the_file_names_and_nothing_feeds_is_refused(tmp_path):
 def test_a_disabled_model_is_left_out_even_when_it_is_not_mounted(tmp_path):
     config_file = write_plan(tmp_path, "[models.GONE]\nenabled = false\n")
     assert load_forecast_plan(config_file, {}, FEEDS) == ()
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        'symbols = [" eurusd ", "US500", "eurusd"]',
+        "[symbols]\neurusd = true\nXAUUSD = false\nUS500 = true",
+    ],
+)
+def test_explicit_symbols_control_every_schedule_independently_of_the_feed(tmp_path, selection):
+    config_file = write_plan(
+        tmp_path, selection + '\n[models.FVG]\n[models.CLOSES]\nsymbols = ["xauusd", "us500"]'
+    )
+    models = published(FVG=TwoSchedules, CLOSES=EveryClose)
+    for providers in (FEEDS, [], H4_FEEDS):
+        weekly, closes = load_forecast_plan(config_file, models, providers)
+        assert weekly.series == (
+            ForecastSeries("EURUSD", "H1"),
+            ForecastSeries("US500", "H1"),
+            ForecastSeries("EURUSD", "H4"),
+            ForecastSeries("US500", "H4"),
+        )
+        assert closes.series == (ForecastSeries("US500", "M15"),)
+        assert weekly.schedules["H4"].trigger == "weekly"
+        assert weekly.explicit_symbols and closes.explicit_symbols
+
+
+@pytest.mark.parametrize("selection", ["symbols = []", "[symbols]\nXAUUSD = false"])
+def test_an_empty_selection_never_falls_back_to_the_provider(tmp_path, selection):
+    config_file = write_plan(tmp_path, selection + '\n[models.FVG]\nsymbols = ["XAUUSD"]')
+    (planned,) = load_forecast_plan(config_file, published(FVG=WeeklyGap), FEEDS)
+    assert planned.series == () and planned.explicit_symbols
+    assert planned.timeframes == ["H1"]
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        'symbols = "XAUUSD"',
+        "symbols = [false]",
+        'symbols = ["  "]',
+        'symbols = ["ALL"]',
+        'symbols = ["a b"]',
+        'symbols = ["*"]',
+        'symbols = ["ABC.>"]',
+        'symbols = ["ABC:123"]',
+        'symbols = ["A=B"]',
+        'symbols = ["ABC..X"]',
+        '[symbols]\nXAUUSD = "false"',
+        "[symbols]\nxauusd = false\nXAUUSD = true",
+    ],
+)
+def test_malformed_forecast_symbols_fail_before_subscribing(tmp_path, selection):
+    config_file = write_plan(tmp_path, selection + "\n[models.FVG]")
+    with pytest.raises(ValueError, match="forecast.toml"):
+        load_forecast_plan(config_file, published(FVG=WeeklyGap), FEEDS)
+
+
+def test_a_model_subset_must_also_contain_literal_symbols(tmp_path):
+    config_file = write_plan(tmp_path, 'symbols = ["XAUUSD"]\n[models.FVG]\nsymbols = ["*"]')
+    with pytest.raises(ValueError, match="invalid forecast symbol"):
+        load_forecast_plan(config_file, published(FVG=WeeklyGap), FEEDS)
 
 
 @pytest.mark.parametrize(

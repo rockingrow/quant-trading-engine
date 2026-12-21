@@ -649,7 +649,7 @@ async def test_sink_uploads_a_reply_and_replaces_media(monkeypatch):
 @pytest.mark.parametrize(
     ("status", "answer", "receipt"),
     [
-        (200, {"ok": True, "result": []}, SendReceipt(SendVerdict.TAKEN)),
+        (200, {"ok": True, "result": []}, SendReceipt(SendVerdict.UNKNOWN)),
         (
             429,
             {"ok": False, "parameters": {"retry_after": 17}},
@@ -690,6 +690,35 @@ async def test_sink_uploads_an_album_and_says_what_became_of_it(
     body = requests[0].content
     assert b"attach://chart0" in body and b"attach://chart1" in body
     assert b'"message_id": 77' in body and b"924584" in body
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected", "identifiers"),
+    [
+        ([{"message_id": 41}, {"message_id": 42}], SendVerdict.TAKEN, ("41", "42")),
+        ([{"message_id": 41}], SendVerdict.UNKNOWN, ("41",)),
+        ([{"message_id": 41}, {"message_id": 41}], SendVerdict.UNKNOWN, ("41",)),
+        ([{"message_id": 41}, {"message_id": 0}], SendVerdict.UNKNOWN, ("41",)),
+        (
+            [{"message_id": 41}, {"message_id": 42, "message_thread_id": 12}],
+            SendVerdict.UNKNOWN,
+            ("41",),
+        ),
+    ],
+)
+async def test_album_confirmation_requires_every_message(
+    monkeypatch, messages, expected, identifiers
+):
+    monkeypatch.setattr(settings.telegram, "enabled", True)
+    sender = TelegramSink("123:ABC")
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"ok": True, "result": messages})
+    )
+    async with httpx.AsyncClient(transport=transport) as client:
+        sender._client = client
+        receipt = await sender.post_album(PRIVATE_CHAT, [("first", FAKE_PNG), ("second", FAKE_PNG)])
+    assert receipt.verdict == expected
+    assert receipt.album_ids == identifiers
 
 
 @pytest.mark.parametrize(

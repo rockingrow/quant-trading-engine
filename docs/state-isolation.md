@@ -47,6 +47,9 @@ prevents broker delivery.
 
 Custom Redis and NATS base prefixes still receive the identity suffix. All
 controls, runner ownership, watermarks, ticks, candles and outboxes use it.
+The [forecast symbol list](forecasts.md#choosing-symbols) selects subscriptions
+inside this same namespace. Changing it leaves the provider key unchanged and
+cannot read candles from another namespace.
 Broker subjects remain `SIGNALS.<strategy>` because they belong to the broker.
 Separate internal subjects do not isolate broker accounts; configure and
 reconcile the actual target account before enabling live delivery.

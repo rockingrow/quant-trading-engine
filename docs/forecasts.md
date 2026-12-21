@@ -18,7 +18,7 @@ whose forecasts have died, trades exactly the same.
 
 | Command | What it does |
 | --- | --- |
-| `make forecast-config` | writes `config/forecast.toml` from the template |
+| `make forecast-config` | creates `config/forecast.toml` from the template, leaving any existing file intact |
 | `make forecast-mount [FORECAST=<name>]` | installs the dependencies of one model repository (`__forecasts__/<name>`), or of every mounted one when `FORECAST` is unset, into this checkout, audits each and records its verdicts, then runs the check |
 | `make forecast-audit FORECAST=<name>` | audits one repository and prints `true` or `false`; the record is left alone |
 | `make forecast-check` | loads the models and the configuration and prints what would run, connecting to nothing; a model the mount record left out is listed as `Left out:` and does not fail it |
@@ -29,7 +29,7 @@ Deploying a model repository is the same two steps as deploying a strategy repos
 
 ```bash
 make forecast-mount FORECAST=my-forecasts   # its dependencies, then the check
-make restart                                # the new image and container
+make forecast-restart                       # only the forecast container on a running stack
 ```
 
 The models' dependencies come from their repositories' `pyproject.toml`, resolved against
@@ -108,15 +108,15 @@ with `_` or `.` are skipped.
 
 ```python
 class WeeklyGap(ForecastBase):
-    timeframes = ("H1",)                      # every timeframe it supports
+    timeframes = ("H1",)  # every timeframe it supports
     schedule = {"trigger": "weekly", "weekday": "MON", "time": "00:00"}
     parameters = ({"name": "min_gap_atr", "type": "float", "default": 0.25, "minimum": 0},)
-    history_bars = 1000                       # most closed candles it is handed
-    minimum_bars = 200                        # fewest it can answer on
+    history_bars = 1000  # most closed candles it is handed
+    minimum_bars = 200  # fewest it can answer on
 
     def forecast(self, candles, context):
         ...
-        return ForecastReport(lines=(...))    # or None: nothing to say
+        return ForecastReport(lines=(...))  # or None: nothing to say
 ```
 
 - `candles` is an OHLCV frame indexed by **open time** in UTC. Its last row is the
@@ -145,7 +145,7 @@ return {
         "lines": [{"label": "Neckline", "points": [left_neck, right_neck]}],
         "scenarios": [
             {"label": "Completes", "price": 4560.2, "probability": 0.82, "baseline": 0.86},
-            {"label": "Breaks", "price": 4453.4, "probability": 0.18, "baseline": 0.14},
+            {"label": "Breaks or expires", "price": 4453.4, "probability": 0.18, "baseline": 0.14},
         ],
     },
 }
@@ -165,6 +165,10 @@ an arrow says where price could go, not by which path or when.
 ## When a model runs
 
 Every schedule is driven by a closing candle, never by a timer.
+Both stored bars and announcements must be marked closed. The service allows five
+seconds of clock skew for market data. The development simulator may run ahead.
+A candle-close run expires exactly at the next close. Daily and weekly runs include
+the last instant of their grace period.
 
 | `trigger` | Runs |
 | --- | --- |
@@ -201,22 +205,66 @@ message, so on Monday the two above arrive as one.
 
 ## Configuring
 
-`config/forecast.toml` is git-ignored; start from `config/forecast.example.toml`.
+Run `make forecast-config` once to copy the [template](../config/forecast.example.toml).
+Edit the git-ignored `config/forecast.toml` file. Set
+`QTE_FORECAST__CONFIG_FILE` to use a different path. With a file present, list every
+model you want to run as `[models.<name>]`. An unknown enabled model or unsupported
+timeframe fails validation. Keep at least one model enabled.
 
-- **No file:** every mounted model runs on its own defaults, on every symbol the feed
-  carries at its timeframe.
-- **With a file:** only the models it lists run. Every key overrides the model's own
-  value, and `enabled = false` switches one off without deleting its settings.
+### Choosing symbols
 
-A model needs its timeframe fed: list it for the symbol in
-`config/data_providers/<provider>.toml`. With `mt5`, list it in the ingester's own market
-file **first** and restart it, since it publishes only the timeframes it is told to. Adding
-a timeframe changes no trading decision: each strategy listens to its own. `H4` bars line up
-only when the ingester's `server_timezone` is right and the broker's day starts at 00:00 UTC. An unknown model, an unsupported timeframe or
-candles the feed does not carry stop the service at start-up with the reason.
+Use one top-level `[symbols]` table for all models. Put it before the model tables.
+This example enables two symbols for FVG and one for the pattern model.
 
-`QTE_FORECAST__*` in `.env.example` covers the paths, the chats, the time one run may
-take and how long a daily or weekly run waits for its other symbols and timeframes.
+```toml
+[symbols]
+XAUUSD = true
+XAGUSD = true
+US500 = false
+
+[models.FVG]
+enabled = true
+
+[models.HEAD_AND_SHOULDERS]
+symbols = ["XAUUSD"]
+```
+
+For a shorter equivalent, replace the whole table with
+`symbols = ["XAUUSD", "XAGUSD"]` **before the first table**. Choose one form.
+Names are trimmed, uppercased and deduplicated in file order. Quote a name containing
+a dot. The keyword `all`, blank names, internal spaces, empty dotted segments,
+`*`, `>`, `:` and `=` are invalid.
+
+| Setting | Scheduled runs and manual requests |
+| --- | --- |
+| Top-level `symbols` | Only listed, enabled symbols can run. Changing a provider's list cannot add or remove a forecast symbol. |
+| Optional `symbols` inside a model | With a global selection, only the intersection runs. A model cannot switch a disabled symbol back on. |
+| `symbols = []` at the top or every switch false | Pause all symbols. The service still answers control requests. A model with an empty intersection is also idle. |
+| `enabled = false` inside a model | Leave that model out of the service entirely. |
+| No top-level `symbols` | Preserve provider-based selection. A model's own list limits scheduled runs and requires the listed candles in the provider plan. A manual request can name any fed symbol at a supported timeframe. |
+| No configuration file | Every mounted model uses its defaults on available provider series. |
+
+After editing, run `make forecast-check`. Check each model's symbols and timeframes,
+then use `make forecast-restart` on the running stack. Verify the loaded selection
+with `/forecast`. These switches leave ingestion, strategy mappings and training
+unchanged. Existing stored results keep their original expiry.
+
+### Where candles come from
+
+An explicit selection subscribes to every selected symbol at the model's planned
+timeframes. `make forecast-check` reports series outside the local feed as warnings.
+The check reads configuration only. It cannot verify that closed candles are arriving.
+
+Scheduled runs need close events on NATS and sufficient history in Redis in the
+[same namespace](state-isolation.md). A manual request reads the stored window.
+With too few candles it reports `WARMING_UP` and the count. If no producer publishes
+a selected series, enabling the symbol alone cannot create its history. For
+[MT5](mt5-ingester.md), check the ingester's market file, the timeframe in
+`config/data_providers/mt5.toml` and the broker timezone for H4 alignment.
+Switching off an already fed symbol for forecasts requires only the forecast file.
+
+See `.env.example` for `QTE_FORECAST__*` paths, chat targets, model timeout and
+the grouping window for daily and weekly runs.
 
 ## What comes out
 
@@ -238,9 +286,17 @@ take and how long a daily or weekly run waits for its other symbols and timefram
   picture that cannot be drawn or sent is logged, and the text still goes out. What
   Telegram puts off is sent again, to the chat that lacks it, up to three times over two
   to three minutes; a message whose answer was lost is not, since the chat most likely
-  has it.
+  has it. When Telegram explicitly refuses an entire album, the service tries each
+  picture separately. A missing or inconsistent receipt triggers a warning without
+  repeating an upload that may have arrived.
 - **Redis.** The latest scheduled result of every model, symbol and timeframe, as a
   `ForecastResult` with the moment the next run replaces it (`valid_until`).
+  The flag `forecast:delivery:<model>:<symbol>:<timeframe>` records the latest
+  occurrence, status, missing charts and per-destination receipts, including the
+  IDs of album photos. Treat these records as private. A partial or uncertain
+  delivery logs an error and suppresses duplicate sends across restarts. Only
+  completed runs, including quiet runs and disabled notifications, advance the
+  `forecast:answered` flag. Check the delivery status for positive confirmation.
 - **The trade's own message**, with `QTE_TELEGRAM__ATTACH_FORECASTS=true`. The private
   lifecycle message of a position ends with the forecasts in force on its symbol when it was
   opened, as much of them as the message has room for. They stay as they were at the entry,
@@ -261,10 +317,20 @@ From the [operator bot](telegram.md#steering-the-engine-from-telegram):
 /forecast FVG XAUUSD H4                   one timeframe the model supports
 /forecast FVG all                         every symbol the model is configured for
 /forecast all XAUUSD                      every model, in one picture
+/forecast all all                         every enabled model and symbol pair
 ```
 
-With no timeframe, a model runs on every one it is configured for. `all` in place of a model
-takes no parameters, and with a timeframe it leaves out the models that do not support it.
+With no timeframe, a model runs on its configured timeframes. A named timeframe can
+be any one the model supports. `all` in place of a model takes no parameters and
+skips models that exclude the symbol or lack the requested timeframe. A request
+outside the [symbol selection](#choosing-symbols) reports which symbols are enabled.
+
+Manual replies show the data provider and close time. `STALE DATA` means the next
+expected close is at least five seconds overdue. Crypto runs continuously. FX
+skips the weekend from Friday 17:00 to Sunday 17:00 in New York, including the
+daylight saving change. Without market metadata, the next UTC bucket is the expected
+close. Broker holidays and maintenance windows can also produce warnings. A stale
+snapshot remains available for inspection.
 
 The bot knows no model by itself: names, parameters and refusals all come from the service,
 so a new model needs no change in it. Underneath, the service answers on the NATS subject
@@ -278,5 +344,4 @@ so a new model needs no change in it. Underneath, the service answers on the NAT
 
 `image_png` is the symbol's picture in base64, or `null`. The bot sends it after the text.
 
-A manual run works on any symbol fed at a timeframe the model supports. It does not
-count as the scheduled run and does not replace the stored result.
+A manual run leaves the scheduled occurrence and stored result unchanged.

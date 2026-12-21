@@ -189,6 +189,8 @@ class SendReceipt(NamedTuple):
     message_id: str | None = None
     #: How long Telegram asked to wait, when it said so.
     wait_seconds: float | None = None
+    #: In upload order. A media group returns a list of messages.
+    album_ids: tuple[str, ...] = ()
 
     @property
     def has_arrived(self) -> bool:
@@ -395,7 +397,7 @@ class TelegramSink:
             for place, (_, image_png) in enumerate(pictures)
         }
         exchange = await self._call_multipart("sendMediaGroup", fields, files)
-        return _receipt("sendMediaGroup", target, exchange)
+        return _receipt("sendMediaGroup", target, exchange, album_size=len(pictures))
 
     async def edit_photo(
         self, target: ChatTarget, message_id: str, image_png: bytes, caption: str
@@ -532,17 +534,22 @@ def _may_have_arrived(failure: Exception) -> bool:
     )
 
 
-def _receipt(method: str, target: ChatTarget, exchange: _Exchange) -> SendReceipt:
+def _receipt(
+    method: str, target: ChatTarget, exchange: _Exchange, *, album_size: int = 0
+) -> SendReceipt:
     """Read what became of one new message, and log it when the chat may lack it."""
     response = exchange.response
     if response is None:
         lost = SendVerdict.UNKNOWN if exchange.may_have_arrived else SendVerdict.POSTPONED
         return SendReceipt(lost)
     if response.status_code == 200:
-        message_id = _result_field(response, "message_id")
-        return SendReceipt(
-            SendVerdict.TAKEN, message_id=None if message_id is None else str(message_id)
-        )
+        identifiers = _message_ids(response, target, album_size)
+        if len(identifiers) != (album_size or 1):
+            log.error("Telegram %s returned incomplete delivery evidence", method)
+            return SendReceipt(SendVerdict.UNKNOWN, album_ids=identifiers if album_size else ())
+        if album_size:
+            return SendReceipt(SendVerdict.TAKEN, album_ids=identifiers)
+        return SendReceipt(SendVerdict.TAKEN, message_id=identifiers[0])
     log.error("Telegram %s failed chat_id=%s: %s", method, target.label, response.text)
     if response.status_code == 504:
         return SendReceipt(SendVerdict.UNKNOWN)
@@ -559,11 +566,32 @@ def _retry_after(response: httpx.Response) -> float | None:
         return None
 
 
-def _result_field(response: httpx.Response, field_name: str) -> Any:
-    """Best-effort read of one field out of a Bot API ``result`` object."""
+def _message_ids(response: httpx.Response, target: ChatTarget, album_size: int) -> tuple[str, ...]:
+    """Accept only distinct message IDs for the requested destination."""
     try:
-        body = response.json()
+        payload = response.json()
     except Exception:  # noqa: BLE001 - notifications never reach the trade path
-        return None
-    result = body.get("result") if isinstance(body, dict) else None
-    return result.get(field_name) if isinstance(result, dict) else None
+        return ()
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return ()
+    result = payload.get("result")
+    messages = result if album_size else [result]
+    if not isinstance(messages, list) or len(messages) > (album_size or 1):
+        return ()
+    identifiers = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        message_id = message.get("message_id")
+        if type(message_id) is not int or message_id <= 0:
+            continue
+        destination = message.get("chat")
+        if isinstance(destination, dict) and not target.chat_id.startswith("@"):
+            if str(destination.get("id")) != target.chat_id:
+                continue
+        if target.message_thread_id is not None and (
+            message.get("message_thread_id", target.message_thread_id) != target.message_thread_id
+        ):
+            continue
+        identifiers.append(str(message_id))
+    return tuple(dict.fromkeys(identifiers))

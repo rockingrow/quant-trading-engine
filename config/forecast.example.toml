@@ -2,16 +2,21 @@
 # which is git-ignored; QTE_FORECAST__CONFIG_FILE points somewhere else.
 #
 # With no file, every model mounted in __forecasts__/ runs on its own defaults.
-# With one, only the models listed here run. Every key below is optional and
-# overrides what the model declares. Anything that cannot run — an unknown
-# model, a timeframe it does not support, candles the feed does not carry —
-# stops the service at start-up with the reason.
+# With a file, only the listed models run. Set forecast symbols independently
+# of ingestion. Both schedules and manual requests respect these switches.
+# Only true entries run. Turn all off to pause. Removing the entire table
+# restores selection from the provider plan. A compact alternative before
+# the first table is symbols = ["XAUUSD"].
+# A selected series still needs closed candles in the same state namespace.
+
+[symbols]
+XAUUSD = true
+US500 = false
 
 [models.QTE_EXAMPLE_INSIDE_BAR]
 enabled = true
-# Default: every symbol the feed carries at the timeframe. The timeframe has to
-# be listed for the symbol in config/data_providers/<provider>.toml.
-symbols = ["XAUUSD"]
+# Optional subset for this model. It cannot enable a symbol switched off above.
+# symbols = ["XAUUSD"]
 timeframes = ["M15"]
 trigger = "candle_close"
 
