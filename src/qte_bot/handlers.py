@@ -19,6 +19,10 @@ Callback data, and its 64-byte budget:
   what the message it is attached to says it will.
 * ``flat:no`` — cancel
 
+``/broadcast``, ``/broadcast_models`` and ``/broadcast_channels`` carry no
+callback: each is ``VERB ARGUMENT`` typed out, and answers with the setting as it
+stands after the change.
+
 The scope words are deliberately the same three everywhere: ``all``, a symbol,
 or a strategy. A name that is neither is refused with the list of what this
 book actually has, which is also what a bare ``/flat`` prints.
@@ -26,12 +30,20 @@ book actually has, which is also what a bare ``/flat`` prints.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
 
 from qte_bot import presenters
 from qte_bot.access import IsOperator
@@ -39,9 +51,16 @@ from qte_bot.commands import HELP
 from qte_bot.engine_client import EngineClient
 from qte_bot.pagination import CALLBACK_PREFIX, PageStore, page_keyboard
 from qte_shared import emoji_constants as em
+from qte_shared.forecasts import SymbolForecast
+from qte_shared.forecasts.broadcast import ForecastBroadcast, parse_channel
 from qte_shared.logging_setup import get_logger
 
 log = get_logger(__name__)
+
+#: Most pictures Telegram takes in one album.
+ALBUM_LIMIT = 10
+#: What ``/forecast`` takes in place of a model, and the service with it.
+EVERY_MODEL = "all"
 
 router = Router(name="qte-bot")
 router.message.filter(IsOperator())
@@ -87,6 +106,13 @@ async def show_runner(message: Message, engine: EngineClient, page_store: PageSt
 async def show_strategies(message: Message, engine: EngineClient, page_store: PageStore) -> None:
     repositories = await engine.mounted_repositories()
     listing = presenters.strategy_bundles(repositories, engine.namespace)
+    await message.answer(**page_store.publish(listing))
+
+
+@router.message(Command("models"))
+async def show_models(message: Message, engine: EngineClient, page_store: PageStore) -> None:
+    repositories = await engine.mounted_forecasts()
+    listing = presenters.forecast_bundles(repositories, engine.namespace)
     await message.answer(**page_store.publish(listing))
 
 
@@ -224,6 +250,339 @@ async def fire_demo(
     # The report replaces the message that announced the drill.
     report = presenters.demo_result(deliveries, failures, engine.namespace, target)
     await _safe_edit(announced, **page_store.publish(report))
+
+
+# ── Act: a forecast by hand ───────────────────────────────────────────────
+
+
+def _forecast_request(
+    argument: str,
+) -> tuple[str, str, str | None, dict[str, str]]:
+    """``MODEL SYMBOL [TIMEFRAME] [name=value …]``, in any order around the pairs.
+
+    Either of the first two may be ``all``.
+    """
+    words: list[str] = []
+    params: dict[str, str] = {}
+    for word in argument.split():
+        label, separator, supplied = word.partition("=")
+        if not separator:
+            words.append(word)
+        elif label in params:
+            raise ValueError(f"{label} is given twice")
+        else:
+            params[label] = supplied
+    if len(words) < 2:
+        raise ValueError("name a symbol after the model, or all")
+    if len(words) > 3:
+        raise ValueError(f"unexpected {words[3]}; a parameter is written name=value")
+    return words[0], words[1], words[2] if len(words) > 2 else None, params
+
+
+@router.message(Command("forecast"))
+async def run_forecast(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    """Run a forecast model now, or list the models when asked for nothing runnable.
+
+    Everything about a model comes from the service: its name, its symbols and
+    the parameters it takes. The scheduled runs are not touched by this one.
+    """
+    models = await engine.forecast_models()
+    if models is None:
+        await message.answer(presenters.NO_FORECAST.format(namespace=engine.namespace))
+        return
+
+    async def show_models(shown: list[dict[str, Any]], refusal: str = "") -> None:
+        listing = presenters.forecast_models(shown, engine.namespace, refusal=refusal)
+        await message.answer(**page_store.publish(listing))
+
+    argument = (command.args or "").strip()
+    if not argument:
+        await show_models(models)
+        return
+    requested = argument.split()[0]
+    chosen = [
+        entry
+        for entry in models
+        if requested.lower() in (EVERY_MODEL, str(entry.get("name")).lower())
+    ]
+    if not chosen:
+        await show_models(
+            models, f"<code>{presenters.problem(requested)}</code> is not a running model."
+        )
+        return
+    if argument == requested:
+        await show_models(chosen)
+        return
+    try:
+        _, wanted_symbol, timeframe, params = _forecast_request(argument)
+    except ValueError as refusal:
+        await show_models(chosen, presenters.problem(refusal))
+        return
+
+    is_every_model = requested.lower() == EVERY_MODEL
+    model_name = EVERY_MODEL if is_every_model else str(chosen[0]["name"])
+    title = "Every model" if is_every_model else model_name
+    symbols = (
+        list(dict.fromkeys(str(symbol) for entry in chosen for symbol in entry["symbols"]))
+        if wanted_symbol.lower() == "all"
+        else [wanted_symbol.upper()]
+    )
+    if not symbols:
+        await show_models(chosen, "No forecast symbols are enabled for this selection.")
+        return
+    announced = await message.answer(f"Running <code>{presenters.escaped(title)}</code>…")
+    answered: list[SymbolForecast] = []
+    problems: list[str] = []
+    for symbol in symbols:
+        answer = await engine.run_forecast(model_name, symbol, timeframe, params)
+        if isinstance(answer, SymbolForecast):
+            answered.append(answer)
+            continue
+        reason = "no answer in time" if answer is None else answer
+        problems.append(
+            f"· {presenters.escaped(symbol)}: <code>{presenters.problem(reason)}</code>"
+        )
+        if answer is None:
+            # A silent service stays silent: asking for each remaining symbol
+            # would only add one timeout after another.
+            break
+    report = presenters.forecast_results(
+        title,
+        [result for forecast in answered for result in forecast.results],
+        problems,
+        engine.namespace,
+    )
+    await _safe_edit(announced, **page_store.publish(report))
+    await _send_pictures(message, answered)
+
+
+async def _send_pictures(message: Message, forecasts: list[SymbolForecast]) -> None:
+    """The picture of each symbol after the text, in as few messages as Telegram allows."""
+    pictures = [
+        InputMediaPhoto(
+            media=BufferedInputFile(forecast.image_png, "chart.png"),
+            caption=presenters.escaped(forecast.symbol),
+        )
+        for forecast in forecasts
+        if forecast.image_png is not None
+    ]
+    for begins in range(0, len(pictures), ALBUM_LIMIT):
+        album = pictures[begins : begins + ALBUM_LIMIT]
+        if len(album) > 1:
+            try:
+                received = await message.answer_media_group(album)
+            except TelegramBadRequest:
+                # A definite rejection lets us isolate an invalid photo below.
+                log.warning("Forecast album rejected, trying its photos separately")
+            except TelegramAPIError as refusal:
+                log.error("Forecast album delivery uncertain: %s", refusal)
+                continue
+            else:
+                if len(received) != len(album):
+                    log.error("Incomplete forecast album receipt, skipping duplicate upload")
+                continue
+        for picture in album:
+            try:
+                await message.answer_photo(picture.media, caption=picture.caption)
+            except TelegramAPIError as refusal:
+                log.error("Could not send forecast chart for %s: %s", picture.caption, refusal)
+
+
+# ── Act: the forecast broadcast ───────────────────────────────────────────
+
+
+def _coded(value: Any) -> str:
+    """*value* as an operator's own words, escaped, cut and in a code span."""
+    return f"<code>{presenters.problem(value)}</code>"
+
+
+_ADD_OR_REMOVE = "is not <code>add</code> or <code>remove</code>."
+
+
+def _verb_and_name(argument: str) -> tuple[str, str]:
+    """``add NAME`` as ``("add", "NAME")``; the verb alone as ``("remove", "")``."""
+    verb, _, name = argument.strip().partition(" ")
+    return verb.lower(), name.strip()
+
+
+@router.message(Command("broadcast"))
+async def switch_broadcast(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    """Show the public forecast feed, or switch it ``on`` or ``off``.
+
+    The master switch only: the models and the channels it acts on are kept when
+    it goes off, so turning it back on needs nothing re-entered.
+    """
+    argument = (command.args or "").strip().lower()
+    refusal = ""
+    notice = ""
+    if argument in ("on", "off"):
+        log.warning(
+            "Operator %s switched the forecast broadcast %s", message.from_user.id, argument
+        )
+        broadcast, changed = await engine.change_forecast_broadcast(
+            lambda stored: stored.switch(enabled=argument == "on")
+        )
+        if broadcast is None:
+            await message.answer(presenters.NO_BROADCAST_SETTING)
+            return
+        verdict = "ON" if argument == "on" else "OFF"
+        notice = (
+            f"{em.CONFIRM} Broadcast is now {verdict}."
+            if changed
+            else f"Broadcast was already {verdict}."
+        )
+    else:
+        broadcast = await engine.read_forecast_broadcast()
+        if broadcast is None:
+            await message.answer(presenters.NO_BROADCAST_SETTING)
+            return
+        if argument:
+            refusal = f"{_coded(argument)} is not <code>on</code> or <code>off</code>."
+    listing = presenters.forecast_broadcast_status(
+        broadcast, engine.namespace, notice=notice, refusal=refusal
+    )
+    await message.answer(**page_store.publish(listing))
+
+
+@router.message(Command("broadcast_models"))
+async def choose_broadcast_models(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    """Which models are posted to the public channels: ``add``, ``remove``, or ``all``.
+
+    A model is added by a name the mount or the service knows, so a typo cannot
+    put a name on a public list that nothing would ever match. Removing takes any
+    name already on the list, a model that has since been unmounted included.
+    """
+    broadcast = await engine.read_forecast_broadcast()
+    if broadcast is None:
+        await message.answer(presenters.NO_BROADCAST_SETTING)
+        return
+    known = await engine.forecast_model_names()
+    verb, name = _verb_and_name(command.args or "")
+    refusal = ""
+    notice = ""
+    change: Callable[[ForecastBroadcast], bool] | None = None
+    if verb and verb not in ("add", "remove"):
+        refusal = f"{_coded(verb)} {_ADD_OR_REMOVE}"
+    elif verb and not name:
+        refusal = f"Name a model after <code>{verb}</code>, or <code>all</code>."
+    elif verb == "add":
+        if name.lower() == EVERY_MODEL:
+            wanted = known
+            if not wanted:
+                refusal = "No model is mounted or running."
+        else:
+            wanted = [model for model in known if model.lower() == name.lower()]
+            if not wanted:
+                refusal = f"{_coded(name)} is not a model in the mount."
+        if wanted and not refusal:
+            names = list(wanted)
+
+            def change(stored: ForecastBroadcast) -> bool:
+                return any([stored.add_model(model) for model in names])
+
+            listed = ", ".join(_coded(model) for model in names)
+            notice = f"{em.CONFIRM} Broadcasting {listed}."
+    elif verb == "remove":
+        if name.lower() == EVERY_MODEL:
+            change = ForecastBroadcast.clear_models
+            notice = f"{em.CONFIRM} No model is broadcast now."
+        elif not any(stored.lower() == name.lower() for stored in broadcast.models):
+            refusal = f"{_coded(name)} is not being broadcast."
+        else:
+
+            def change(stored: ForecastBroadcast) -> bool:
+                return stored.remove_model(name)
+
+            notice = f"{em.CONFIRM} {_coded(name)} stays private."
+    if change is not None:
+        log.warning(
+            "Operator %s changed the broadcast models: %s %r",
+            message.from_user.id,
+            verb,
+            name[:80],
+        )
+        updated, changed = await engine.change_forecast_broadcast(change)
+        if updated is None:
+            await message.answer(presenters.NO_BROADCAST_SETTING)
+            return
+        broadcast = updated
+        if not changed:
+            notice = "Nothing changed — it was already so."
+    listing = presenters.broadcast_models(
+        broadcast, known, engine.namespace, notice=notice, refusal=refusal
+    )
+    await message.answer(**page_store.publish(listing))
+
+
+@router.message(Command("broadcast_channels"))
+async def choose_broadcast_channels(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    """Where the public forecasts are posted: ``add`` or ``remove`` a chat.
+
+    A chat is written as the other chat lists write it — ``-100…``, ``@channel`` or
+    ``-100…_TOPIC`` — and exactly one at a time: this list is a public audience, so
+    what it takes is read back rather than guessed at.
+    """
+    broadcast = await engine.read_forecast_broadcast()
+    if broadcast is None:
+        await message.answer(presenters.NO_BROADCAST_SETTING)
+        return
+    verb, name = _verb_and_name(command.args or "")
+    refusal = ""
+    notice = ""
+    change: Callable[[ForecastBroadcast], bool] | None = None
+    target = parse_channel(name) if name else None
+    if verb and verb not in ("add", "remove"):
+        refusal = f"{_coded(verb)} {_ADD_OR_REMOVE}"
+    elif verb and target is None:
+        refusal = (
+            f"{_coded(name)} is not one chat: write "
+            "<code>-100…</code>, <code>@channel</code> or <code>-100…_TOPIC</code>."
+            if name
+            else f"Name a chat after <code>{verb}</code>."
+        )
+    elif verb == "add" and target is not None:
+        chosen = target
+
+        def change(stored: ForecastBroadcast) -> bool:
+            return stored.add_channel(chosen)
+
+        notice = f"{em.CONFIRM} Posting to {_coded(target.stored_key)}."
+    elif verb == "remove" and target is not None:
+        chosen = target
+        if target.stored_key not in broadcast.channels:
+            refusal = f"{_coded(name)} is not a broadcast channel."
+        else:
+
+            def change(stored: ForecastBroadcast) -> bool:
+                return stored.remove_channel(chosen)
+
+            notice = f"{em.CONFIRM} No longer posting to {_coded(target.stored_key)}."
+    if change is not None:
+        log.warning(
+            "Operator %s changed the broadcast channels: %s %r",
+            message.from_user.id,
+            verb,
+            name[:80],
+        )
+        updated, changed = await engine.change_forecast_broadcast(change)
+        if updated is None:
+            await message.answer(presenters.NO_BROADCAST_SETTING)
+            return
+        broadcast = updated
+        if not changed:
+            notice = "Nothing changed — it was already so."
+    listing = presenters.broadcast_channels(
+        broadcast, engine.namespace, notice=notice, refusal=refusal
+    )
+    await message.answer(**page_store.publish(listing))
 
 
 # ── Scope parsing ─────────────────────────────────────────────────────────

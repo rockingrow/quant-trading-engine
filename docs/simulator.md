@@ -300,7 +300,11 @@ make dev-restart
 
 `make dev` bind-mounts `src/`; Python processes pick up edits after restart.
 `dev-restart` restarts ingestion and runner, preserving the simulator clock.
-`make restart` rebuilds/recreates those same two services. Dependency or
+`make restart` rebuilds/recreates those same two services, and the forecast
+service too while it is switched on. To change only the
+[forecast symbol selection](forecasts.md#choosing-symbols), run `make forecast-check`
+and `make forecast-restart`. Selected symbols need candles in the simulator
+namespace. Dependency or
 migration changes need `make dev` again. Changes to simulator
 code require restarting that service itself; read section 6 before continuing
 an existing series.

@@ -19,6 +19,7 @@ import asyncio
 import html
 import json
 import re
+from collections.abc import Sequence
 from enum import Enum
 from typing import Any, NamedTuple
 
@@ -169,6 +170,41 @@ class EditOutcome(Enum):
     FAILED = "FAILED"
 
 
+class SendVerdict(Enum):
+    """What became of a new message, for a caller that may send it again."""
+
+    TAKEN = "TAKEN"
+    #: Not now: a rate limit, an outage, or a connection that never came about.
+    POSTPONED = "POSTPONED"
+    #: Not ever: the same message would be refused again.
+    REFUSED = "REFUSED"
+    #: It went out and no answer came back, so the chat most likely has it.
+    UNKNOWN = "UNKNOWN"
+
+
+class SendReceipt(NamedTuple):
+    """The answer to one new message."""
+
+    verdict: SendVerdict
+    message_id: str | None = None
+    #: How long Telegram asked to wait, when it said so.
+    wait_seconds: float | None = None
+    #: In upload order. A media group returns a list of messages.
+    album_ids: tuple[str, ...] = ()
+
+    @property
+    def has_arrived(self) -> bool:
+        """Whether sending it again would show it twice, as far as anyone can tell."""
+        return self.verdict in (SendVerdict.TAKEN, SendVerdict.UNKNOWN)
+
+
+class _Exchange(NamedTuple):
+    """One Bot API call: its response, or whether it may have arrived without one."""
+
+    response: httpx.Response | None
+    may_have_arrived: bool = False
+
+
 #: Bot API error fragments (lower-cased) that mean the message is unrecoverable.
 MESSAGE_GONE_MARKERS = (
     "message to edit not found",
@@ -191,6 +227,9 @@ class TelegramSink:
     is the caller's problem. All this holds is the token, the HTTP client and
     the two Bot API calls.
     """
+
+    #: Most pictures one album may hold.
+    ALBUM_LIMIT = 10
 
     def __init__(self, bot_token: str | None = None, *, http_timeout: float | None = None) -> None:
         self.enabled = settings.telegram.enabled
@@ -232,19 +271,17 @@ class TelegramSink:
         response could not be read: without an id the cycle cannot be edited
         later, so the caller must treat both as "no message to update".
         """
+        return (await self.post_message(target, message_text)).message_id
+
+    async def post_message(self, target: ChatTarget, message_text: str) -> SendReceipt:
+        """:meth:`send_message`, saying what became of it."""
         if not self._ready(target):
-            return None
-        response = await self._call("sendMessage", self._payload(target, message_text))
-        if response is None:
-            return None
-        if response.status_code != 200:
-            log.error("Telegram sendMessage failed chat_id=%s: %s", target.label, response.text)
-            return None
-        message_id = _result_field(response, "message_id")
-        if message_id is None:
+            return SendReceipt(SendVerdict.REFUSED)
+        exchange = await self._call("sendMessage", self._payload(target, message_text))
+        receipt = _receipt("sendMessage", target, exchange)
+        if receipt.verdict is SendVerdict.TAKEN and receipt.message_id is None:
             log.warning("Telegram sendMessage chat_id=%s returned no message_id", target.label)
-            return None
-        return str(message_id)
+        return receipt
 
     async def edit_message(
         self, target: ChatTarget, message_id: str, message_text: str
@@ -259,7 +296,7 @@ class TelegramSink:
             return EditOutcome.FAILED
         payload = self._payload(target, message_text)
         payload["message_id"] = message_id
-        response = await self._call("editMessageText", payload)
+        response = (await self._call("editMessageText", payload)).response
         if response is None:
             return EditOutcome.FAILED
         if response.status_code == 200:
@@ -291,8 +328,22 @@ class TelegramSink:
         from being lost to a 400: it lands as a plain photo instead. Returns the
         photo's ``message_id``, which an exit chart later edits in place.
         """
+        receipt = await self.post_photo(
+            target, image_png, caption, reply_to_message_id=reply_to_message_id
+        )
+        return receipt.message_id
+
+    async def post_photo(
+        self,
+        target: ChatTarget,
+        image_png: bytes,
+        caption: str,
+        *,
+        reply_to_message_id: str | None = None,
+    ) -> SendReceipt:
+        """:meth:`send_photo`, saying what became of it."""
         if not self._ready(target):
-            return None
+            return SendReceipt(SendVerdict.REFUSED)
         fields = self._media_fields(target)
         fields["caption"] = caption
         fields["parse_mode"] = "HTML"
@@ -300,16 +351,53 @@ class TelegramSink:
             fields["reply_parameters"] = json.dumps(
                 {"message_id": int(reply_to_message_id), "allow_sending_without_reply": True}
             )
-        response = await self._call_multipart(
+        exchange = await self._call_multipart(
             "sendPhoto", fields, {"photo": ("chart.png", image_png, "image/png")}
         )
-        if response is None:
-            return None
-        if response.status_code != 200:
-            log.error("Telegram sendPhoto failed chat_id=%s: %s", target.label, response.text)
-            return None
-        message_id = _result_field(response, "message_id")
-        return str(message_id) if message_id is not None else None
+        return _receipt("sendPhoto", target, exchange)
+
+    async def post_album(
+        self,
+        target: ChatTarget,
+        pictures: Sequence[tuple[str, bytes]],
+        *,
+        reply_to_message_id: str | None = None,
+    ) -> SendReceipt:
+        """Post up to :attr:`ALBUM_LIMIT` ``(caption, PNG)`` pictures as one message.
+
+        Every picture counts against the 20 messages a minute one group accepts, so an
+        album meets that limit long before text does. Waiting is the caller's decision.
+        """
+        if not self._ready(target):
+            return SendReceipt(SendVerdict.REFUSED)
+        if len(pictures) == 1:
+            # The Bot API wants at least two for an album.
+            [(caption, image_png)] = pictures
+            return await self.post_photo(
+                target, image_png, caption, reply_to_message_id=reply_to_message_id
+            )
+        fields = self._media_fields(target)
+        if reply_to_message_id:
+            fields["reply_parameters"] = json.dumps(
+                {"message_id": int(reply_to_message_id), "allow_sending_without_reply": True}
+            )
+        fields["media"] = json.dumps(
+            [
+                {
+                    "type": "photo",
+                    "media": f"attach://chart{place}",
+                    "caption": caption,
+                    "parse_mode": "HTML",
+                }
+                for place, (caption, _) in enumerate(pictures)
+            ]
+        )
+        files = {
+            f"chart{place}": (f"chart{place}.png", image_png, "image/png")
+            for place, (_, image_png) in enumerate(pictures)
+        }
+        exchange = await self._call_multipart("sendMediaGroup", fields, files)
+        return _receipt("sendMediaGroup", target, exchange, album_size=len(pictures))
 
     async def edit_photo(
         self, target: ChatTarget, message_id: str, image_png: bytes, caption: str
@@ -328,9 +416,10 @@ class TelegramSink:
         fields["media"] = json.dumps(
             {"type": "photo", "media": "attach://chart", "caption": caption, "parse_mode": "HTML"}
         )
-        response = await self._call_multipart(
+        exchange = await self._call_multipart(
             "editMessageMedia", fields, {"chart": ("chart.png", image_png, "image/png")}
         )
+        response = exchange.response
         if response is None:
             return EditOutcome.FAILED
         if response.status_code == 200:
@@ -360,26 +449,28 @@ class TelegramSink:
 
     async def _call_multipart(
         self, method: str, fields: dict[str, Any], files: dict[str, tuple[str, bytes, str]]
-    ) -> httpx.Response | None:
-        """One multipart Bot API call (an upload). ``None`` is a transport failure."""
+    ) -> _Exchange:
+        """One multipart Bot API call (an upload)."""
         client = self._client
         owns_client = client is None
         if client is None:
             client = httpx.AsyncClient(timeout=self._timeout)
         try:
-            return await client.post(
-                f"https://api.telegram.org/bot{self.bot_token}/{method}",
-                data=fields,
-                files=files,
-                # An upload is ~100 KB, not a few hundred bytes of JSON; a slow
-                # uplink needs more than the text timeout to push it out.
-                timeout=max(self._timeout, 30.0),
+            return _Exchange(
+                await client.post(
+                    f"https://api.telegram.org/bot{self.bot_token}/{method}",
+                    data=fields,
+                    files=files,
+                    # An upload is ~100 KB, not a few hundred bytes of JSON; a slow
+                    # uplink needs more than the text timeout to push it out.
+                    timeout=max(self._timeout, 30.0),
+                )
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - notifications never reach the trade path
-            log.error("Telegram %s raised for chat_id=%s: %s", method, fields["chat_id"], exc)
-            return None
+            log.error("Telegram %s raised for chat_id=%s: %r", method, fields["chat_id"], exc)
+            return _Exchange(None, may_have_arrived=_may_have_arrived(exc))
         finally:
             if owns_client:
                 await client.aclose()
@@ -406,31 +497,101 @@ class TelegramSink:
             payload["message_thread_id"] = target.message_thread_id
         return payload
 
-    async def _call(self, method: str, payload: dict[str, Any]) -> httpx.Response | None:
-        """One Bot API call. ``None`` is a transport failure, already logged."""
+    async def _call(self, method: str, payload: dict[str, Any]) -> _Exchange:
+        """One Bot API call. One without a response has been logged."""
         client = self._client
         owns_client = client is None
         if client is None:
             client = httpx.AsyncClient(timeout=self._timeout)
         try:
-            return await client.post(
-                f"https://api.telegram.org/bot{self.bot_token}/{method}", json=payload
+            return _Exchange(
+                await client.post(
+                    f"https://api.telegram.org/bot{self.bot_token}/{method}", json=payload
+                )
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - notifications never reach the trade path
-            log.error("Telegram %s raised for chat_id=%s: %s", method, payload["chat_id"], exc)
-            return None
+            log.error("Telegram %s raised for chat_id=%s: %r", method, payload["chat_id"], exc)
+            return _Exchange(None, may_have_arrived=_may_have_arrived(exc))
         finally:
             if owns_client:
                 await client.aclose()
 
 
-def _result_field(response: httpx.Response, field_name: str) -> Any:
-    """Best-effort read of one field out of a Bot API ``result`` object."""
+def _may_have_arrived(failure: Exception) -> bool:
+    """Whether Telegram may hold the request although its answer never came.
+
+    Not when no connection was made, or when it broke off before all was written.
+    """
+    return not isinstance(
+        failure,
+        httpx.ConnectError
+        | httpx.ConnectTimeout
+        | httpx.PoolTimeout
+        | httpx.WriteError
+        | httpx.WriteTimeout,
+    )
+
+
+def _receipt(
+    method: str, target: ChatTarget, exchange: _Exchange, *, album_size: int = 0
+) -> SendReceipt:
+    """Read what became of one new message, and log it when the chat may lack it."""
+    response = exchange.response
+    if response is None:
+        lost = SendVerdict.UNKNOWN if exchange.may_have_arrived else SendVerdict.POSTPONED
+        return SendReceipt(lost)
+    if response.status_code == 200:
+        identifiers = _message_ids(response, target, album_size)
+        if len(identifiers) != (album_size or 1):
+            log.error("Telegram %s returned incomplete delivery evidence", method)
+            return SendReceipt(SendVerdict.UNKNOWN, album_ids=identifiers if album_size else ())
+        if album_size:
+            return SendReceipt(SendVerdict.TAKEN, album_ids=identifiers)
+        return SendReceipt(SendVerdict.TAKEN, message_id=identifiers[0])
+    log.error("Telegram %s failed chat_id=%s: %s", method, target.label, response.text)
+    if response.status_code == 504:
+        return SendReceipt(SendVerdict.UNKNOWN)
+    if response.status_code == 429 or response.status_code >= 500:
+        return SendReceipt(SendVerdict.POSTPONED, wait_seconds=_retry_after(response))
+    return SendReceipt(SendVerdict.REFUSED)
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """Seconds a rate-limited call should wait, when Telegram says so."""
     try:
-        body = response.json()
+        return float(response.json()["parameters"]["retry_after"])
     except Exception:  # noqa: BLE001 - notifications never reach the trade path
         return None
-    result = body.get("result") if isinstance(body, dict) else None
-    return result.get(field_name) if isinstance(result, dict) else None
+
+
+def _message_ids(response: httpx.Response, target: ChatTarget, album_size: int) -> tuple[str, ...]:
+    """Accept only distinct message IDs for the requested destination."""
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - notifications never reach the trade path
+        return ()
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return ()
+    result = payload.get("result")
+    messages = result if album_size else [result]
+    if not isinstance(messages, list) or len(messages) > (album_size or 1):
+        return ()
+    identifiers = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        message_id = message.get("message_id")
+        if type(message_id) is not int or message_id <= 0:
+            continue
+        destination = message.get("chat")
+        if isinstance(destination, dict) and not target.chat_id.startswith("@"):
+            if str(destination.get("id")) != target.chat_id:
+                continue
+        if target.message_thread_id is not None and (
+            message.get("message_thread_id", target.message_thread_id) != target.message_thread_id
+        ):
+            continue
+        identifiers.append(str(message_id))
+    return tuple(dict.fromkeys(identifiers))

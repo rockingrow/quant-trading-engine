@@ -43,8 +43,9 @@ INGESTION_REPLY = {
 class FakeControlBus:
     """A NATS double that answers, or fails, per control subject."""
 
-    def __init__(self, *, runner=None, ingestion=None, unreachable=False):
+    def __init__(self, *, runner=None, ingestion=None, forecast=None, unreachable=False):
         self.runner_answer = runner
+        self.forecast_answer = forecast or NoRespondersError()
         self.ingestion_answer = ingestion
         self.unreachable = unreachable
         self.closed = False
@@ -57,8 +58,12 @@ class FakeControlBus:
         self.closed = True
 
     async def request(self, subject, payload, timeout=5.0):
-        asked_ingestion = subject.endswith(".ingestion.control")
-        answer = self.ingestion_answer if asked_ingestion else self.runner_answer
+        if subject.endswith(".ingestion.control"):
+            answer = self.ingestion_answer
+        elif subject.endswith(".forecast.control"):
+            answer = self.forecast_answer
+        else:
+            answer = self.runner_answer
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -365,3 +370,38 @@ async def test_a_service_that_answers_only_with_a_control_error_is_down(monkeypa
 
     assert runner.verdict == "fail" and "Redis is down" in runner.detail
     assert ingestion.verdict == "fail" and "Redis is down" in ingestion.detail
+
+
+# ── The optional forecast service ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("switch", "forecast_answer", "expected"),
+    [
+        ("", None, []),
+        ("false", None, []),
+        ("true", None, ["warn"]),
+        ("true", NatsTimeoutError(), ["warn"]),
+        # Answering although this container was started before the switch moved.
+        ("false", {"models": ["FVG"], "namespace": "dev:dev:mt5"}, ["ok"]),
+    ],
+)
+async def test_the_forecast_line_is_shown_only_where_it_is_wanted_and_never_fails(
+    monkeypatch, no_ingester, switch, forecast_answer, expected
+):
+    monkeypatch.setenv(connectivity.FORECAST_SWITCH, switch)
+    control_bus = FakeControlBus(
+        runner=RUNNER_REPLY, ingestion=INGESTION_REPLY, forecast=forecast_answer
+    )
+    monkeypatch.setattr(connectivity, "NatsBus", lambda **options: control_bus)
+    reports = await connectivity.probe_engine_bus()
+    lines = [report for report in reports if report.target == "qte-forecast"]
+    assert [report.verdict for report in lines] == expected
+    assert connectivity.exit_code(reports) == 0
+
+
+async def test_an_unreachable_bus_leaves_the_forecast_line_a_warning(monkeypatch, no_ingester):
+    monkeypatch.setenv(connectivity.FORECAST_SWITCH, "true")
+    monkeypatch.setattr(connectivity, "NatsBus", lambda **options: FakeControlBus(unreachable=True))
+    reports = await connectivity.probe_engine_bus()
+    assert {report.target: report.verdict for report in reports}["qte-forecast"] == "warn"

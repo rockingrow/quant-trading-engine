@@ -565,6 +565,10 @@ class TelegramSettings(BaseSettings):
     queue_capacity: int = Field(default=500, gt=0)
     #: Include the entry's indicator/input dump in the private message.
     include_signal_raw: bool = False
+    #: Add to the private message what the forecast models said about the symbol
+    #: at the entry. Needs the ``qte-forecast`` service; without it there is
+    #: simply nothing to add.
+    attach_forecasts: bool = False
     #: Forward every ERROR+ log record to Telegram, the way
     #: ``TELEGRAM_LOG_ERRORS_ENABLED`` does in ``algo-trading-broker``. Off by
     #: default: a chat full of stack traces is a decision, not a side effect of

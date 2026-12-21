@@ -75,6 +75,8 @@ flowchart TD
         BT["qte-backtest<br/>replay + fills + report"]
         CTL["qte-control<br/>shadow on/off, ping"]
         MAP["config/strategies_mapping.toml<br/>symbol → strategies"]
+        PLAN["config/forecast.toml<br/>symbols and models"]
+        FORECAST["qte-forecast<br/>optional, read-only market access"]
     end
 
     subgraph infra["🧱 Infrastructure"]
@@ -99,6 +101,9 @@ flowchart TD
     ING --> REDIS
     ING -->|"QTE.candle.closed.&lt;symbol&gt;.&lt;tf&gt;"| NATS
     NATS --> RUN
+    NATS -->|closed candles| FORECAST
+    PLAN --> FORECAST
+    FORECAST <-->|history and latest forecasts| REDIS
     RUN <-->|"import by path"| PLUG
     MAP -->|"pairs symbols with strategies"| RUN
     AUDIT -->|"gate before deploy"| PLUG
@@ -171,6 +176,8 @@ runner alike.
 | `make dev` / `make start-prod` | The stack with the simulator and live editing / production images |
 | `make status` | Containers, then every link the running stack depends on |
 | `make strategies` / `make audit` | What the engine can see / whether it is fit to trade |
+| `make forecast-config` / `make forecast-check` | Create the local forecast plan and check [which symbols each model runs on](docs/forecasts.md#choosing-symbols) |
+| `make forecast-restart` | Apply forecast changes on the running stack without restarting ingestion or the runner |
 | `make backtest STRATEGY=… SYMBOL=… TF=… FILE=…` | Replay a strategy over a parquet file, report and dashboard included |
 | `make chart REPORT=<file>.json` | The HTML dashboard for a report |
 | `uv run qte-control shadow status\|on\|off` | Read or flip the delivery pause on a running engine |
@@ -188,6 +195,7 @@ Everything beyond the quick start lives under [`docs/`](docs/).
 | Document | What is inside |
 | --- | --- |
 | [Writing and deploying strategies](docs/strategies.md) | The one-method-per-action interface, manifests and discovery, `make strategy-mount`, skipping a bundle, `DISABLED`, `BUNDLE_VERSION.json`, and the strategy audit |
+| [Writing and running forecast models](docs/forecasts.md) | The `qte-forecast` service: the model contract, schedules, `config/forecast.toml`, `make forecast-mount` and its audit, `BUNDLE_VERSION.json`, what it sends |
 | [Mapping and sizing](docs/mapping-and-sizing.md) | `config/strategies_mapping.toml`, risk-based sizing, trade cycles and the account-wide position ceiling |
 | [Backtesting](docs/backtesting.md) | Downloading history, running a replay, cost profiles, the report and its dashboard |
 | [Simulator walkthrough](docs/simulator.md) | Rehearsing the whole live path on one machine with no vendor key |

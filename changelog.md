@@ -5,6 +5,128 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-22
+
+### Changed
+
+- **Prices on a chart are written to two decimals, or two digits for a price
+  below one.** A price of one or more is `3681.73`; a price below one keeps its
+  first two digits past the leading zeros, so `0.00001234` is `0.000012` and a
+  coin priced in millionths stays readable. One rule, `format_price` in
+  `qte_shared.price_column`, now writes every price drawn on a position or a
+  forecast picture: the tags, the axis ticks, a level's name, an exit. It used
+  to be three to five decimals chosen from the size of the price. Two levels a
+  few percent apart can now read alike, so a level is a tag of its own whatever
+  it is written as. The text under a position picture is unchanged.
+- **A forecast chart now carries the price column a position chart has, at
+  both edges.** The axis prices are written down the left edge and again down
+  the right, on both pictures, and over the right-hand ones sit the same
+  coloured tags: the drawn window's highest and lowest price in grey, the last
+  close in black, then every level the model named — a zone's near edge, a flat
+  line, and the price each arrow points to — in the colour it was drawn in. A
+  tick a tag stands over goes blank on the right alone, and levels a few points
+  apart are spread to a row each. The column is one piece of shared code in
+  `qte_shared.price_column`, which both pictures call, so the two cannot drift
+  into looking like two products. See `docs/forecasts.md`.
+- **Position and forecast charts reach back over far more of the cached
+  history.** A position chart now shows the six hundred bars before the entry on
+  every timeframe, counted in bars rather than in wall-clock hours, so a weekend
+  costs it nothing; it used to show between one and thirty days depending on the
+  timeframe. A forecast chart reaches up to six hundred candles instead of three
+  hundred, and an old zone now pulls the window back just as far as an old
+  pattern does. Past three hundred candles both pictures are drawn wider rather
+  than with thinner candles, until they reach the size Telegram scales a photo
+  down to, so the extra history costs pixels and not legibility. A forecast
+  chart also takes forty zones instead of ten, which is what lets a model draw
+  the whole book of levels it is holding open. See `docs/telegram.md` and
+  `docs/forecasts.md`.
+
+### Added
+
+- **Post chosen forecasts to public Telegram channels, steered from the operator bot.**
+  Three new commands: `/broadcast on | off` is the master switch,
+  `/broadcast_models add | remove MODEL | all` chooses which models are posted,
+  and `/broadcast_channels add | remove CHAT_ID` sets where. It starts off with no
+  model and no channel, so nothing changes until an operator opts in; a model is
+  posted only while the switch is on, it is on the list and a channel is set. The
+  setting is kept in Redis and read before each scheduled message, so a change
+  applies to the next one without a restart. A channel gets the same text and
+  picture as the private chats, never a manual `/forecast`, and a message the
+  private chats receive again is not posted to the channels twice. See
+  `docs/forecasts.md`.
+- **Choose forecast symbols independently of ingestion.** The optional
+  top-level `symbols` in `config/forecast.toml` accepts a list or a table of
+  on/off switches. It covers schedules and `/forecast`. Per-model lists can
+  narrow it. An empty selection pauses forecasts while the control service
+  stays available. Omit the key to keep provider-based selection. Run
+  `make forecast-check` to inspect subscriptions, then `make forecast-restart`
+  to apply them. Series outside the local feed still need closed candles.
+- **A forecast service, `qte-forecast`, that runs private models the way the
+  runner runs strategies.** Repositories are mounted in the git-ignored
+  `__forecasts__/` and publish models through `manifest.py`'s `load_all()`. A
+  model runs on every close of its timeframe, or once a day or once a week, on
+  the first close at or after a configured time. It may have several schedules,
+  each for timeframes of its own, such as H1 every day and H4 every week.
+  `config/forecast.toml` overrides its symbols, timeframes, schedule and parameters. Results go to
+  the private Telegram chats: what a model finds on a close is one message, and a
+  daily or weekly run is one message for all its symbols and timeframes. The latest of
+  each series is kept in Redis. A stated probability must carry its
+  baseline. The service sends no orders and has no tables. See
+  `docs/forecasts.md`.
+- **Its container, off until `QTE_FORECAST__ENABLED=true`.** It has its own
+  memory and CPU limits, a read-only mount, its models' dependencies in its own
+  image, and none of the broker, bot, vendor or database credentials. Nothing
+  depends on it. `make forecast-config`, `forecast-mount`, `forecast-check` and
+  `forecast-restart` manage it, and `make status` reports it as a warning at
+  worst. A model repository deploys like a strategy repository:
+  `make forecast-mount FORECAST=<name>` installs one repository's dependencies
+  (every one when `FORECAST` is unset), and `make restart` rebuilds and recreates
+  the forecast container along with ingestion and the runner while the service
+  is on. `make forecast-mount` also audits what it mounts, as `make strategy-mount`
+  does: it records one verdict per model in `__forecasts__/forecasts.toml`,
+  `make forecast-requirements` freezes only repositories with a passing model, and
+  the service leaves out a model that failed. `make forecast-audit FORECAST=<name>`
+  prints the verdict alone. A repository whose `manifest.py` will not import is
+  recorded as `"manifest.py" = false` rather than as an empty table, so it is
+  not mistaken for one that publishes nothing and is not imported on every
+  start; `make forecast-check` lists what the record left out as `Left out:`.
+- **`/models` in the operator bot** lists each mounted forecast model repository
+  as a box: the build its `BUNDLE_VERSION.json` records and the models it
+  publishes, each marked as passing or failing its audit. It reads the disk, as
+  `/strategies` does, so the bot container mounts `__forecasts__/` read-only.
+- **`/forecast MODEL SYMBOL` in the operator bot** runs a model on request, with
+  its parameters written as `name=value`; `all` stands for every model or every
+  symbol, and bare, it lists the models and what each one takes.
+- **Forecasts come with one picture per symbol.** A model may describe a chart
+  in its report: turning points, levels, price zones, and up to two arrows to
+  where price could go next, each with its chance and its baseline. The service
+  draws the charts of every model on that symbol in one picture, a column per
+  model from the longest timeframe down, and sends it with the scheduled message
+  and in answer to `/forecast`. It carries the same watermark as a position
+  chart. The forecast image installs the `charts` extra for it.
+- **`QTE_TELEGRAM__ATTACH_FORECASTS`** (off by default) adds to a position's
+  private message the forecasts in force on its symbol when it was opened.
+
+### Changed
+
+- **The forecast service says what it ran, and the libraries stop flooding the
+  log.** Each scheduled run logs its model, series, line count, candle count and
+  duration at INFO, and each message logs its delivery status, so a model that
+  ran and found nothing is told apart from one that never ran. `matplotlib` and
+  `httpcore` are held at WARNING even under `QTE_LOG_LEVEL=DEBUG`; they wrote about
+  250 and ten lines per chart and request into files that are never pruned.
+
+### Fixed
+
+- Scheduled forecasts now check each Telegram delivery, isolate rejected album
+  photos and record incomplete sends without replaying confirmed parts.
+- The forecast service handles Windows shutdown signals and ignores unclosed,
+  future and expired bars. Manual replies identify the feed and flag stale data.
+- **The test suite runs again with `redis` 8.2.** `fakeredis` 2.38 could not
+  build its fake client on top of `redis` 8.2.0 and raised an `AttributeError`,
+  so every test that uses a fake Redis failed. The development dependency is
+  now `fakeredis` 2.41 or newer. Nothing a service installs has changed.
+
 ## [1.0.1] - 2026-12-18
 
 ### Added

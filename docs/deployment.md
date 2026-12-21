@@ -18,10 +18,16 @@ git clone git@github.com:you/my-private-strategies.git __strategies__/my-strateg
 make strategy-mount STRATEGY=my-strategies
 make strategies                      # confirm the engine can see them
 
+# 3b. Forecast models, only if you run any: QTE_FORECAST__ENABLED=true in .env
+git clone git@github.com:you/my-private-forecasts.git __forecasts__/my-forecasts
+make forecast-config                 # edit config/forecast.toml to select symbols and models
+make forecast-mount FORECAST=my-forecasts   # install its deps, then audit it
+
 # 4. Say what to feed and what trades it, then check the whole thing
 make tiingo                          # config/data_providers/tiingo.toml — symbols, timeframes, vendor knobs
 make strategy-mapping                # config/strategies_mapping.toml, git-ignored — edit it
 make audit-strict                    # fails on anything the runner would skip
+make forecast-check                  # review selected symbols, timeframes and feed warnings
 
 # 5. `make start-prod` freezes plugin requirements into deploy/ first,
 #    and a one-shot db-migrate container creates the schema before the services
@@ -30,9 +36,19 @@ make start-prod
 make logs
 ```
 
+On an existing deployment, pull the relevant repository. For a strategy update,
+run `make strategy-mount STRATEGY=<name>` and `make restart`. For a forecast
+repository update, run `make forecast-mount FORECAST=<name>` and `make forecast-restart`.
+
+For a [forecast symbol change](forecasts.md#choosing-symbols) alone, edit
+`config/forecast.toml`, run `make forecast-check` and then `make forecast-restart`.
+The first command lists subscriptions outside the local feed. Verify their source
+of closed candles separately. Check `/forecast` after the restart.
+
 Whatever deploys a strategy folder to the server should copy its
 `BUNDLE_VERSION.json` along with it, inside that folder — the file is how
-`/strategies` tells you afterwards which build is there.
+`/strategies` tells you afterwards which build is there. A model repository
+under `__forecasts__/` carries its own the same way, and `/models` reads it.
 
 ## Logs
 

@@ -40,14 +40,19 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from pydantic import ValidationError
+
 from qte_shared import emoji_constants
 from qte_shared.config import settings
+from qte_shared.forecasts import ForecastResult
+from qte_shared.forecasts.rendering import display_moment, finding_rows
 from qte_shared.logging_setup import get_logger
 from qte_shared.models import TERMINAL_ACTIONS, BrokerSignal, SignalAction
 from qte_shared.notifications.telegram_sink import (
     ChatTarget,
     EditOutcome,
     TelegramSink,
+    boxed,
     clipped,
     escaped,
     parse_chat_targets,
@@ -55,6 +60,7 @@ from qte_shared.notifications.telegram_sink import (
 from qte_shared.timeframes import normalize_timeframe
 from qte_strategy_engine.chart_notify import BRACKET_SOURCE, PositionChartNotifier
 from qte_strategy_engine.db.repository import TelegramCycleRecord, TelegramCycleRepository
+from qte_strategy_engine.entry_forecasts import EntryForecasts
 
 log = get_logger(__name__)
 
@@ -89,11 +95,19 @@ UNDELIVERED_ICON = emoji_constants.UNDELIVERED
 
 DIVIDER = "-----------"
 
+#: Where an entry's record keeps the forecasts in force when it was made.
+FORECASTS_KEY = "forecasts"
+
 #: The Bot API caps a message at 4096 characters and rejects a longer one
-#: whole, so the two unbounded parts of the body are bounded here: how many
-#: action blocks are rendered, and how much of the entry's raw dump.
+#: whole, so the unbounded parts of the body are bounded here: how many action
+#: blocks are rendered, and how much of the entry's raw dump and forecasts.
 MAX_ACTION_BLOCKS = 12
 MAX_RAW_CHARS = 800
+MAX_FORECAST_CHARS = 800
+#: What the limit is, and the least room worth starting a forecast block in.
+MAX_MESSAGE_CHARS = 4096
+MIN_FORECAST_CHARS = 120
+TRUNCATED_MARK = "  … truncated"
 #: A delivery detail is exception text, which nothing bounds either.
 MAX_DETAIL_CHARS = 200
 
@@ -359,7 +373,59 @@ def _raw_block(event: dict) -> str:
                 f"  {escaped(name)}: {escaped(value)}" for name, value in values.items()
             )
             parts.append(f"{title}:\n{rendered}")
-    return clipped("\n".join(parts), MAX_RAW_CHARS, marker="  … truncated")
+    return clipped("\n".join(parts), MAX_RAW_CHARS, marker=TRUNCATED_MARK)
+
+
+def _telegram_length(message_text: str) -> int:
+    """How long Telegram finds a text: it counts UTF-16 units, so an emoji is two.
+
+    Its markup is not counted by the Bot API and is here, which only ever errs
+    towards a message that fits.
+    """
+    return len(message_text.encode("utf-16-le")) // 2
+
+
+def _with_forecast_box(body: str, event: dict) -> str:
+    """*body* with the entry's forecasts below it, in what room the message has left.
+
+    The last thing to get room and the first to lose it: a body over the limit
+    is rejected whole, and the trade's own lines are what the message is for.
+    """
+
+    def extended(forecast_block: str) -> str:
+        box_lines = ["Forecasts at entry:", DIVIDER, forecast_block, DIVIDER]
+        return body + "\n</pre>\n<pre>" + "\n".join(box_lines)
+
+    reserved = _telegram_length(boxed(extended(f"\n{TRUNCATED_MARK}")))
+    available = min(MAX_FORECAST_CHARS, MAX_MESSAGE_CHARS - reserved)
+    if available < MIN_FORECAST_CHARS:
+        return body
+    forecast_block = _forecast_block(event, available)
+    if not forecast_block:
+        return body
+    with_forecasts = extended(forecast_block)
+    # A label full of emoji is longer to Telegram than the clip above counted.
+    fits = _telegram_length(boxed(with_forecasts)) <= MAX_MESSAGE_CHARS
+    return with_forecasts if fits else body
+
+
+def _forecast_block(event: dict, max_chars: int) -> str:
+    """What the models said about the symbol at the entry, or ``""``.
+
+    Part of the entry's record rather than an event of its own: the last event
+    is what the ``Delivery`` line reports, and a forecast is not an action.
+    """
+    blocks: list[str] = []
+    for stored in event.get(FORECASTS_KEY) or []:
+        try:
+            result = ForecastResult.model_validate(stored)
+        except ValidationError:
+            # Written by another build; the trade's message matters more.
+            continue
+        title = f"{escaped(result.model)} {escaped(result.timeframe)}"
+        rows = [f" {row}" for row in finding_rows(result)]
+        blocks.append("\n".join([f"{title} · {display_moment(result.as_of)}", *rows]))
+    return clipped("\n".join(blocks), max_chars, marker=TRUNCATED_MARK)
 
 
 def format_cycle(record: TelegramCycleRecord, *, audience: str, include_raw: bool = False) -> str:
@@ -427,6 +493,7 @@ def format_cycle(record: TelegramCycleRecord, *, audience: str, include_raw: boo
             if raw_block:
                 meta_lines.extend([raw_block, DIVIDER])
         body += "\n</pre>\n<pre>" + "\n".join(meta_lines)
+        body = _with_forecast_box(body, entry_event)
 
     return body
 
@@ -453,6 +520,7 @@ class TelegramLifecycleNotifier:
         sink: TelegramSink | None = None,
         cycles: TelegramCycleRepository | None = None,
         charts: PositionChartNotifier | None = None,
+        forecasts: EntryForecasts | None = None,
     ) -> None:
         self._sink = sink or TelegramSink()
         self._cycles = cycles or TelegramCycleRepository()
@@ -469,6 +537,9 @@ class TelegramLifecycleNotifier:
                 sink=self._sink, cycles=self._cycles, audiences=self._audiences
             )
         self._charts = charts
+        if forecasts is None and settings.telegram.attach_forecasts:
+            forecasts = EntryForecasts()
+        self._forecasts = forecasts
         self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=settings.telegram.queue_capacity
         )
@@ -532,6 +603,8 @@ class TelegramLifecycleNotifier:
         if self._charts is not None:
             await self._charts.stop(drain_timeout=drain_timeout)
         await self._sink.stop()
+        if self._forecasts is not None:
+            await self._forecasts.close()
 
     # ── Producing ─────────────────────────────────────────────────────
 
@@ -646,7 +719,7 @@ class TelegramLifecycleNotifier:
             strategy=strategy, symbol=symbol, signal_uxid=signal_uxid
         )
         record.timeframe = record.timeframe or str(event.get("timeframe") or "")
-        _merge_event(record, event)
+        _merge_event(record, await self._with_forecasts(record, event))
         if is_terminal_event(event):
             record.status = STATUS_CLOSED
 
@@ -674,6 +747,26 @@ class TelegramLifecycleNotifier:
                 record.signal_uxid,
             )
         return record
+
+    async def _with_forecasts(
+        self, record: TelegramCycleRecord, event: dict[str, Any]
+    ) -> dict[str, Any]:
+        """*event*, carrying the forecasts of its moment when it opens the cycle.
+
+        Read once: a retried delivery replaces the entry's record, and keeps
+        what the first attempt found.
+        """
+        if self._forecasts is None or not self._audiences[PRIVATE_AUDIENCE]:
+            return event
+        action = _event_action(event)
+        if action is None or not action.is_entry:
+            return event
+        for stored in record.events:
+            if isinstance(stored, dict) and stored.get("delivery_id") == event.get("delivery_id"):
+                return {**event, FORECASTS_KEY: stored.get(FORECASTS_KEY) or []}
+        decided_at = datetime.fromisoformat(event["timestamp"])
+        known = await self._forecasts.known_at(record.symbol, decided_at)
+        return {**event, FORECASTS_KEY: known}
 
     async def _deliver_to(
         self,

@@ -233,10 +233,15 @@ __marimo__/
 !/__strategies__/_boilerplate/
 !/__strategies__/qte-signal-simulator/
 
+/__forecasts__/*
+
 # Frozen out of the strategy repo's lockfile by `make strategy-requirements` so
 # the image build can install what the plugins need. Regenerated per deploy and
 # describing a repo this one does not track, so it stays out of history.
 /deploy/strategy-requirements.txt
+/deploy/forecast-requirements.txt
+/deploy/.engine-pins.txt
+/deploy/.forecast-requirements.txt
 
 # Which strategies trade which symbols, and at what risk. That is position
 # information and this repo is public, so the table itself stays out while the
@@ -244,6 +249,12 @@ __marimo__/
 /config/strategies_mapping.toml
 /config/strategies_mapping.*.toml
 !/config/strategies_mapping.example.toml
+
+# Which forecast model runs on what. Private for the same reason, with the same
+# tracked template beside it.
+/config/forecast.toml
+/config/forecast.*.toml
+!/config/forecast.example.toml
 
 # The market-data plan: which symbols are actually subscribed, at what size of
 # window. Same rule as the routing table — the template is tracked, the real

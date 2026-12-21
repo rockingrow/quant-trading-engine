@@ -41,6 +41,7 @@ to the chats, and fill in `.env`:
 | `QTE_TELEGRAM__BOT_TOKEN` | The bot. Empty switches the whole feature off. |
 | `QTE_TELEGRAM__BROADCAST_CHAT_IDS` | The position: side, symbol, price, levels, action timeline. |
 | `QTE_TELEGRAM__PRIVATE_CHAT_IDS` | The above plus the strategy name, the cycle id and how delivery went. |
+| `QTE_TELEGRAM__ATTACH_FORECASTS` | Adds to the private message what the [forecast models](forecasts.md) said about the symbol at the entry. Off by default. |
 | `QTE_TELEGRAM__TIMEZONE` | Display zone for the timestamps. Moves nothing about trading. |
 
 **An empty chat list sends nothing to that audience** — which is how you run
@@ -64,11 +65,15 @@ position, edited in place*.
 
 Each cycle also gets a candlestick picture, replied under its message:
 
-- **at the entry** — the bars leading up to it (M5: 1 day, M15: 3 days,
-  H1: 1 week, H4: 2 weeks, D1: 1 month, or whatever Redis holds if less), the
+- **at the entry** — the six hundred bars leading up to it, or whatever Redis
+  holds if it keeps fewer; the same count on every timeframe, and counted in bars
+  rather than in hours, so a weekend takes no room. A long window is drawn on a
+  wider picture rather than with thinner candles. Then the
   entry, stop and targets as dashed lines (blue, red, green) with their price
   above the line, and a right-hand column with every level plus the window's
-  highest and lowest price;
+  highest and lowest price. The axis prices are written at both edges, and every
+  price on the picture has two decimals, or two digits past the zeros below one
+  (`0.000012`);
 - **at the close** (`TP2`, `TP`, `SL`, `R_SL`, `FLAT`) — the exit picture replaces
   the entry picture. The left title shows the last action after the side,
   for example `XAGUSD · M15 · SHORT  ◉ TP2`. The action and dashed exit path
@@ -148,24 +153,36 @@ Uptime: 4h 12m
 2026-10-09 11:24:05 UTC
 ```
 
-Two services speak: `data-ingestion` and `strategy-runner`. Redis, Postgres,
-NATS and the Tailscale node are images this repository does not control, and
-they do not need to announce themselves — neither service finishes starting
-without them, so an UP message is itself proof that its dependencies answered.
+The engine sends lifecycle announcements for `data-ingestion`, `strategy-runner`
+and the optional `qte-forecast` service. Each UP message follows the startup
+checks for that service. Forecast startup confirms the subscriptions were
+installed. A selected series may still be waiting for candles.
 A service that dies on the way up still sends a DOWN message, marked `did not
 finish starting`, which is the case nobody is watching a terminal for.
 
-Both announcements are awaited rather than queued: there are two per process
-lifetime, and the DOWN one has to leave before the event loop does. Like
-everything else here they go to `QTE_TELEGRAM__LOG_CHAT_IDS` (falling back to
-the private chats), never to the broadcast audience, and a Telegram outage
-never stops a service from stopping.
+The service waits for these announcements within a bounded timeout. They go to
+`QTE_TELEGRAM__LOG_CHAT_IDS`, falling back to the private chats. A Telegram
+outage cannot prevent shutdown.
+
+## Forecast reports
+
+Set `QTE_FORECAST__CHAT_IDS` for scheduled reports. A topic uses
+`<chat_id>_<topic_id>`. An empty setting falls back to the private chat list.
+Manual `/forecast` replies go to the operator's requesting chat. Neither goes to a public
+channel unless an operator opted in with `/broadcast`, `/broadcast_models` and
+`/broadcast_channels` — see [broadcasting](forecasts.md#broadcasting-to-public-channels). Both paths
+respect the [forecast symbol selection](forecasts.md#choosing-symbols).
+
+One short report can be a photo caption. A larger group sends text followed
+by images. If Telegram definitively rejects an album, the service tries the
+pictures separately. See [delivery records](forecasts.md#what-comes-out) to
+check incomplete or uncertain sends before posting a report again.
 
 ---
 
 ## Steering the engine from Telegram
 
-The notifications above are one-way. The bot is the other half: thirteen commands
+The notifications above are one-way. The bot is the other half: nineteen commands
 for looking at a running engine and steering it, shaped after
 `algo-trading-broker`'s own bot so the two read alike — the same monospace
 tables, the same Prev/Next paging, the same confirmation in front of anything
@@ -187,10 +204,15 @@ because only one process may poll `getUpdates` for a token at a time.
 | `/redis` | Bars held per symbol and timeframe, and the newest one |
 | `/runner` | Every strategy, its window, and whether it can decide on the next bar |
 | `/strategies` | Each mounted strategy repository as a box: the build its `BUNDLE_VERSION.json` records and the strategies it publishes |
+| `/models` | Each mounted forecast model repository as a box: the build its `BUNDLE_VERSION.json` records and the models it publishes |
 | `/mapping` | The symbol → strategy table as the file states it, with each pair's parameters and the per-strategy defaults |
 | `/provider` | Each data provider's plan: the symbols it feeds, their market and timeframes, and the vendor's own knobs |
+| `/broadcast on \| off` | The master switch for [posting forecasts to public channels](forecasts.md#broadcasting-to-public-channels). Bare, it shows the switch, the chosen models and the channels |
+| `/broadcast_models add \| remove MODEL \| all` | Which models are posted publicly. Bare, it lists what is posted and what stays private |
+| `/broadcast_channels add \| remove CHAT_ID` | Where they are posted: `-100…`, `-100…_TOPIC` or `@channel`. Bare, it lists them |
 | `/positions` | What is open: symbol, timeframe, strategy, `signal_uxid`, opened |
 | `/closed` | Positions that are over, newest first, paged |
+| `/forecast MODEL SYMBOL` | Runs a [forecast](forecasts.md#asking-by-hand) now. Use `all` in either position for the enabled selection. Bare `/forecast` lists models, symbols and parameters. |
 | `/flat all \| SYMBOL \| STRATEGY` | Closes positions, after a confirmation |
 | `/prevent all \| SYMBOL \| STRATEGY` | Stops deciding — on closed bars and on ticks |
 | `/allow all \| SYMBOL \| STRATEGY` | Resumes deciding |
@@ -219,6 +241,16 @@ what is **on disk**, which is not always what is running: a deploy replaces file
 under a runner that keeps executing the code it already imported until it
 restarts, so after a deploy restart the runner, then check `/runner` for what it
 actually loaded.
+
+`/models` is `/strategies` for `__forecasts__/`: one box per model repository, with the
+build from its [`BUNDLE_VERSION.json`](forecasts.md#which-build-is-deployed-bundle_versionjson)
+and the models the last `make forecast-mount` recorded for it, each marked as passing or
+failing its audit; a repository whose `manifest.py` would not import says that instead of
+"none published". It reads the disk too, so after a deploy it shows the build that is
+there, and `/forecast` bare shows what the service has loaded.
+For example, `/forecast all all` requests each enabled pairing. A disabled
+symbol stays excluded even if the provider still feeds it. A model with no
+enabled symbols stays listed and idle.
 
 `/mapping` and `/provider` read the two configuration files back —
 [`config/strategies_mapping.toml`](mapping-and-sizing.md#pairing-symbols-with-strategies) and
@@ -269,6 +301,6 @@ Three things are worth knowing before you use the acting commands:
 There is no HTTP control plane and this adds none: the bot asks the running
 services over NATS request/reply — the same actions `qte-control` uses — and
 reads Redis and Postgres directly for `/redis`, `/positions` and `/closed`, so
-those three still answer when the runner is down — as do `/strategies`,
+those three still answer when the runner is down — as do `/strategies`, `/models`,
 `/mapping` and `/provider`, which read the mounted directory and the
 configuration files, and `/demo`, which drives the mounted strategies itself.

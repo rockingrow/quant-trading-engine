@@ -63,6 +63,7 @@ from qte_shared.config import settings
 from qte_shared.logging_setup import get_logger
 from qte_shared.models import TERMINAL_ACTIONS, UXID_PATTERN, SignalAction
 from qte_shared.notifications.telegram_sink import ChatTarget, EditOutcome, TelegramSink, escaped
+from qte_shared.price_column import price_decimals
 from qte_shared.timeframes import normalize_timeframe
 from qte_strategy_engine.db.repository import SignalRepository, TelegramCycleRepository
 from qte_strategy_engine.delivery_status import AMBIGUOUS, LIVE, DeliveryStatus
@@ -70,7 +71,6 @@ from qte_strategy_engine.position_chart import (
     ChartExit,
     ChartLevels,
     charts_available,
-    price_decimals,
     render_position_chart,
     select_window,
 )

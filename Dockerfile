@@ -55,15 +55,21 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 #
 # Absent that file the image still builds; the runner then fails on the first
 # import of a strategy that needs something it does not have.
-COPY deploy/ deploy/
+#
+# PLUGIN_REQUIREMENTS names the file, because the forecast image runs a
+# different set of plugins and must not inherit the strategies' dependencies, nor
+# they its own. The trailing `*` is what lets the file be absent.
+ARG PLUGIN_REQUIREMENTS="strategy-requirements.txt"
+COPY README.md deploy/${PLUGIN_REQUIREMENTS}* deploy/
 RUN --mount=type=cache,target=/root/.cache/uv \
-    if [ -f deploy/strategy-requirements.txt ]; then \
-        uv pip install --python /opt/venv/bin/python -r deploy/strategy-requirements.txt; \
+    if [ -f "deploy/${PLUGIN_REQUIREMENTS}" ]; then \
+        uv pip install --python /opt/venv/bin/python -r "deploy/${PLUGIN_REQUIREMENTS}"; \
     fi
 
-# __strategies__/ is never baked in. It is a mounted volume, so the private
-# repo can be updated (or pulled) without rebuilding the public engine.
-RUN mkdir -p /app/__strategies__ /app/config /app/data/parquet /app/data/reports /app/logs \
+# __strategies__/ and __forecasts__/ are never baked in. They are mounted
+# volumes, so a private repo can be updated (or pulled) without rebuilding the
+# public engine.
+RUN mkdir -p /app/__strategies__ /app/__forecasts__ /app/config /app/data/parquet /app/data/reports /app/logs \
     && useradd --create-home --uid 10001 qte \
     && chown -R qte:qte /app
 USER qte

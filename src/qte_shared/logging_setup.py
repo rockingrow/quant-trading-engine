@@ -55,6 +55,12 @@ from pathlib import Path
 
 _FORMAT = "%(asctime)s %(levelname)-8s [%(name)s] %(message)s"
 
+#: Libraries whose own DEBUG output drowns the service's. ``matplotlib`` writes about
+#: 250 lines per chart (one per font it scores) and ``httpcore`` about ten per request,
+#: which the daily files never prune. ``httpx`` is left alone: its one INFO line per
+#: Telegram request is what makes a failed send readable.
+QUIET_LIBRARIES = ("asyncio", "matplotlib", "httpcore")
+
 #: ``https://api.telegram.org/bot<token>/sendMessage`` — everything between
 #: ``/bot`` and the next separator is the secret. Matching the path rather than
 #: the token's own shape keeps this working if Telegram ever changes the shape.
@@ -139,7 +145,8 @@ def _configure_console(level: str) -> None:
     # module owns — the console is not always configured first.
     root.handlers[:] = [handler, *_file_handlers.values()]
     root.setLevel(level)
-    logging.getLogger("asyncio").setLevel("WARNING")
+    for library in QUIET_LIBRARIES:
+        logging.getLogger(library).setLevel("WARNING")
     _console_handler = handler
 
 

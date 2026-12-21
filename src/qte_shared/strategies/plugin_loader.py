@@ -47,14 +47,13 @@ which of the loaded strategies runs on which symbol; that is
 
 from __future__ import annotations
 
-import importlib.util
 import inspect
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from qte_shared.logging_setup import get_logger
+from qte_shared.plugin_import import import_plugin_file
 from qte_shared.strategies.mount_manifest import MOUNT_MANIFEST_FILENAME, MountManifest
 from qte_shared.strategies.strategy_base import (
     StrategyLike,
@@ -748,21 +747,7 @@ class StrategyLoader:
         The ``__strategies__.`` prefix keeps a plugin called ``utils.py`` from
         shadowing anything real in ``sys.modules``.
         """
-        relative = path.relative_to(self.directory).with_suffix("")
-        module_name = "__strategies__." + ".".join(relative.parts)
-        spec = importlib.util.spec_from_file_location(module_name, path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot build an import spec for {path}")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        try:
-            spec.loader.exec_module(module)
-        except Exception:
-            # A half-initialised module left in sys.modules would be handed to
-            # the next importer of the same path as if it had loaded cleanly.
-            sys.modules.pop(module_name, None)
-            raise
-        return module
+        return import_plugin_file(path, directory=self.directory, namespace="__strategies__")
 
     @staticmethod
     def _warn_on_duplicates(found: list[LoadedStrategy]) -> None:

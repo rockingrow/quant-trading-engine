@@ -32,6 +32,9 @@ class BotSettings(BaseSettings):
     #: A FLAT may have to emit several signals, so it gets its own, longer one.
     request_timeout: float = Field(default=5.0, gt=0)
     flat_timeout: float = Field(default=30.0, gt=0)
+    #: Seconds one forecast may take. Longer than QTE_FORECAST__MODEL_TIMEOUT,
+    #: since a request also waits for the run before it.
+    forecast_timeout: float = Field(default=45.0, gt=0)
 
     @property
     def operators(self) -> set[int]:

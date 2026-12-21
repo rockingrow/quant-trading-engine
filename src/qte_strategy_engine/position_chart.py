@@ -4,7 +4,7 @@ Two pictures per cycle, both from the candles the runner already keeps in
 Redis:
 
 * **entry** — the bars leading up to the entry, far enough back to see the
-  setup (:data:`LOOKBACK`), with the entry, stop and targets drawn as dashed
+  setup (:data:`LOOKBACK_BARS`), with the entry, stop and targets drawn as dashed
   levels that run on into an empty margin on the right.
 * **exit** — the same window carried on to the bar that closed the position,
   with a dashed path and a title showing the final action, green for a
@@ -36,38 +36,59 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 
 from qte_shared import emoji_constants
+from qte_shared.chart_watermark import draw_watermark
 from qte_shared.models import Candle
+from qte_shared.price_column import (
+    EXTREME_COLOR,
+    PriceTags,
+    draw_price_axes,
+    draw_price_column,
+    format_price,
+    spread_labels,
+)
 from qte_shared.timeframes import CLOCK_TOLERANCE, normalize_timeframe, timeframe_seconds
 
-#: How far before the entry bar a chart reaches, per timeframe: long enough to
-#: show the swing the entry came out of. The operator's choice for M5 to D1;
-#: M1 and M30 sit between their neighbours.
-LOOKBACK: dict[str, timedelta] = {
-    "M1": timedelta(hours=6),
-    "M5": timedelta(days=1),
-    "M15": timedelta(days=3),
-    "M30": timedelta(days=5),
-    "H1": timedelta(weeks=1),
-    "H4": timedelta(weeks=2),
-    "D1": timedelta(days=30),
-}
-DEFAULT_LOOKBACK_BARS = 200
+#: How far before the entry bar a chart reaches, in bars: as much of the window
+#: Redis keeps as a picture can carry at a legible candle width, so the entry is
+#: read against the trend around it and not just the session it happened in. The
+#: same count on every timeframe, and counted in bars rather than in hours, so a
+#: weekend costs the chart nothing. Fewer bars are drawn when the cache holds
+#: fewer, which is the ordinary case on a timeframe the engine has just started on.
+LOOKBACK_BARS = 600
+#: Most bars a picture draws in total. The exit picture runs from the lookback to
+#: the bar that closed the position, so a position held for weeks would otherwise
+#: draw the whole cache. Past this the window gives up its oldest bars, and a very
+#: long hold loses its entry bar the way one that scrolled out of Redis does.
+MOST_BARS = 900
 
-WATERMARK_TEXT = "@Rockingrow"
+#: Figure size in inches. The width is for :data:`CANDLES_PER_FIGURE` bars and
+#: grows with the window past that, so a long chart keeps the candle width of a
+#: short one instead of squeezing every bar into a hairline.
+FIGURE_WIDTH = 12.0
+FIGURE_HEIGHT = 6.6
+CANDLES_PER_FIGURE = 300
+#: Telegram scales a photo down to this many pixels on its longer side, so width
+#: beyond it costs bytes and buys no detail: the resolution gives way instead.
+LONGEST_SIDE = 2560
+#: Inches the left-hand price labels are given, so the axis can be read from
+#: either edge. In inches rather than a share of the figure: a label is the same
+#: size on a wide picture as on a narrow one.
+PRICE_MARGIN = 0.85
+#: Points and colour of the tick labels at both edges.
+PRICE_LABEL_SIZE = 9
+PRICE_LABEL_COLOR = "#455a64"
+#: White border the figure is saved with, on each side.
+PAD_INCHES = 0.3
+#: Widest the right-hand margin gets, in bars. It is a share of the window, so
+#: without a cap a long window would spend a sixth of itself on empty space.
+MOST_MARGIN_BARS = round(CANDLES_PER_FIGURE * 0.16)
+
 #: Points for the "SYMBOL · TF · SIDE" title.
 TITLE_FONT_SIZE = 13
-#: The watermark: centred, a little smaller than the title, black at 30%
-#: opacity and drawn beneath the candles, so it never hides a bar.
-WATERMARK_FONT_SIZE = TITLE_FONT_SIZE - 2
-WATERMARK_COLOR = "#000000"
-WATERMARK_ALPHA = 0.3
-#: Below every artist mplfinance draws (candles and wicks sit at 1 and up).
-WATERMARK_ZORDER = 0
 
 ENTRY_COLOR = "#1e63d6"
 STOP_COLOR = "#d32f2f"
 TARGET_COLOR = "#2e9d4f"
-EXTREME_COLOR = "#607d8b"
 UP_COLOR = "#26a69a"
 DOWN_COLOR = "#ef5350"
 
@@ -135,12 +156,6 @@ class ChartWindow:
     exit_index: int | None = None
 
 
-def lookback_for(timeframe: str) -> timedelta:
-    """The span shown before the entry bar on a *timeframe* chart."""
-    label = normalize_timeframe(timeframe)
-    return LOOKBACK.get(label, timedelta(seconds=timeframe_seconds(label) * DEFAULT_LOOKBACK_BARS))
-
-
 def _as_utc(moment: datetime) -> datetime:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=UTC)
@@ -174,7 +189,7 @@ def select_window(
     """Cut the cached history down to what the picture shows.
 
     It ends on the entry bar (entry picture) or the exit bar (exit picture),
-    and starts :func:`lookback_for` before the entry bar — or at the oldest
+    and starts :data:`LOOKBACK_BARS` before the entry bar — or at the oldest
     cached bar when the cache does not reach that far. ``candles`` is
     oldest-first, as :meth:`RedisState.get_candles` returns it.
     """
@@ -190,40 +205,18 @@ def select_window(
     else:
         last_bar = len(ordered) - 1 if entry_bar is None else entry_bar
 
-    anchor = (
-        _as_utc(ordered[entry_bar].open_time)
-        if entry_bar is not None
-        else _as_utc(levels.entry_time)
-    )
-    window_start = anchor - lookback_for(timeframe)
-    first_index = 0
-    while first_index < last_bar and _as_utc(ordered[first_index].open_time) < window_start:
-        first_index += 1
+    # Counted back from the entry bar; from the oldest cached bar when the entry
+    # itself has scrolled out of Redis, since everything kept is then after it.
+    # A long hold stops at MOST_BARS, counted back from the bar that closed it.
+    anchor_bar = entry_bar if entry_bar is not None else 0
+    reaches_back = max(anchor_bar - LOOKBACK_BARS, last_bar - MOST_BARS + 1, 0)
+    first_index = min(reaches_back, last_bar)
     shown_candles = ordered[first_index : last_bar + 1]
     entry_index = (
         entry_bar - first_index if entry_bar is not None and entry_bar >= first_index else None
     )
     exit_index = (last_bar - first_index) if exit_at is not None else None
     return ChartWindow(candles=shown_candles, entry_index=entry_index, exit_index=exit_index)
-
-
-def price_decimals(values: Sequence[float]) -> int:
-    """Decimals a price on this chart is written with.
-
-    The candles carry no instrument precision, so it is read off the price
-    level: five for a FX major (``1.08452``), three for a JPY cross or a stock
-    (``155.123``), two for gold and the indices (``2345.10``, ``21000.50``).
-    """
-    reference = max((abs(value) for value in values if value is not None), default=0.0)
-    if reference < 10:
-        return 5
-    if reference < 1000:
-        return 3
-    return 2
-
-
-def _format_price(value: float, decimals: int) -> str:
-    return f"{value:.{decimals}f}"
 
 
 def render_position_chart(
@@ -248,7 +241,6 @@ def render_position_chart(
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
-        import matplotlib.ticker as ticker
         import matplotlib.transforms as transforms
         import mplfinance as mpf
         import pandas as pd
@@ -281,14 +273,19 @@ def render_position_chart(
     ]
     if exit_at is not None:
         level_prices.append(exit_at.price)
-    decimals = price_decimals([*level_prices, window_high, window_low])
     span_low = min(window_low, *level_prices)
     span_high = max(window_high, *level_prices)
     margin = (span_high - span_low) * 0.07 or abs(span_high) * 0.001 or 1.0
 
     # Room on the right for the levels to run on past the last bar: wide on the
     # entry picture, where the future is the point, narrow on the exit one.
-    right_margin = max(4.0, bar_count * (0.16 if exit_at is None else 0.05))
+    right_margin = max(4.0, min(bar_count * (0.16 if exit_at is None else 0.05), MOST_MARGIN_BARS))
+    # A long window gets a wider figure rather than thinner candles.
+    figure_width = FIGURE_WIDTH * min(
+        max(bar_count / CANDLES_PER_FIGURE, 1.0), MOST_BARS / CANDLES_PER_FIGURE
+    )
+    # The saved file carries the padding too, so it is what the limit is held to.
+    image_dpi = min(dpi, LONGEST_SIDE / (figure_width + 2 * PAD_INCHES))
     market_colors = mpf.make_marketcolors(up=UP_COLOR, down=DOWN_COLOR, inherit=True)
     chart_style = mpf.make_mpf_style(
         base_mpf_style="yahoo",
@@ -297,7 +294,7 @@ def render_position_chart(
         gridcolor="#d9dee3",
         facecolor="white",
         figcolor="white",
-        y_on_right=True,
+        y_on_right=False,
         rc={"font.size": 9},
     )
     date_format = "%Y-%m-%d" if label == "D1" else "%m-%d %H:%M"
@@ -308,7 +305,7 @@ def render_position_chart(
             type="candle",
             style=chart_style,
             returnfig=True,
-            figsize=(12, 6.6),
+            figsize=(figure_width, FIGURE_HEIGHT),
             xlim=(-1.0, bar_count - 0.5 + right_margin),
             ylim=(span_low - margin, span_high + margin),
             datetime_format=date_format,
@@ -319,7 +316,7 @@ def render_position_chart(
         )
         try:
             price_axis = axes[0]
-            figure.subplots_adjust(left=0.03, right=0.9, top=0.9, bottom=0.1)
+            figure.subplots_adjust(left=PRICE_MARGIN / figure_width, right=0.9, top=0.9, bottom=0.1)
             value_transform = transforms.blended_transform_factory(
                 price_axis.transAxes, price_axis.transData
             )
@@ -329,20 +326,14 @@ def render_position_chart(
             # axis: one line of 8.5 pt text on the 6.6 inch figure.
             label_gap = (axis_high - axis_low) * 0.034
             level_labels: list[tuple[float, str, str]] = []
-            tags: list[tuple[float, str]] = []
+            tags = PriceTags()
+            price_tag = tags.add
 
             def level(price: float | None, name: str, color: str) -> None:
                 if price is None:
                     return
                 price_axis.axhline(price, color=color, linestyle="--", linewidth=1.2, zorder=3)
-                level_labels.append((price, f"{name} {_format_price(price, decimals)}", color))
-
-            def price_tag(price: float, color: str) -> None:
-                # An exit at its own level (TP2 at the TP2 price) would print
-                # the same number twice; the later tag's colour wins.
-                written = _format_price(price, decimals)
-                tags[:] = [tag for tag in tags if _format_price(tag[0], decimals) != written]
-                tags.append((price, color))
+                level_labels.append((price, f"{name} {format_price(price)}", color))
 
             level(levels.entry, "ENTRY", ENTRY_COLOR)
             level(levels.sl, "SL", STOP_COLOR)
@@ -379,7 +370,7 @@ def render_position_chart(
                 )
 
             if exit_at is not None:
-                _draw_exit(price_axis, window, levels, exit_at, decimals, price_tag)
+                _draw_exit(price_axis, window, levels, exit_at, price_tag)
 
             # Levels a few points apart would print on top of each other, so
             # each column is spread to one line per label, keeping its order.
@@ -400,34 +391,21 @@ def render_position_chart(
                     ha="left",
                     zorder=6,
                 )
-            tag_positions = spread_labels(
-                [price for price, _ in tags], label_gap, axis_low, axis_high
+            tag_positions = draw_price_column(
+                price_axis,
+                tags,
+                value_transform=value_transform,
+                gap=label_gap,
             )
-            for (price, color), position in zip(tags, tag_positions, strict=True):
-                price_axis.annotate(
-                    _format_price(price, decimals),
-                    xy=(1.0, position),
-                    xycoords=value_transform,
-                    xytext=(4, 0),
-                    textcoords="offset points",
-                    va="center",
-                    ha="left",
-                    fontsize=8,
-                    fontweight="bold",
-                    color="white",
-                    bbox={"boxstyle": "square,pad=0.28", "fc": color, "ec": color},
-                    annotation_clip=False,
-                    zorder=7,
-                )
-
-            # A tick label under a price tag would show through it half-covered;
-            # the tag already says the price, so the tick near it goes blank.
-            def tick_label(value: float, _position: int) -> str:
-                if any(abs(value - tagged) < label_gap for tagged in tag_positions):
-                    return ""
-                return f"{value:g}"
-
-            price_axis.yaxis.set_major_formatter(ticker.FuncFormatter(tick_label))
+            # Prices at both edges: every tick on the left, the right ones left
+            # blank under a tag.
+            draw_price_axes(
+                price_axis,
+                tag_positions=tag_positions,
+                gap=label_gap,
+                label_size=PRICE_LABEL_SIZE,
+                label_color=PRICE_LABEL_COLOR,
+            )
 
             side = levels.side.upper()
             left_title = price_axis.set_title(
@@ -461,26 +439,15 @@ def render_position_chart(
                 note = f"Closed {moment:%Y-%m-%d %H:%M %Z}"
             price_axis.set_title(note, loc="right", fontsize=9, color="#546e7a")
 
-            price_axis.text(
-                0.5,
-                0.5,
-                WATERMARK_TEXT,
-                transform=price_axis.transAxes,
-                ha="center",
-                va="center",
-                fontsize=WATERMARK_FONT_SIZE,
-                color=WATERMARK_COLOR,
-                alpha=WATERMARK_ALPHA,
-                zorder=WATERMARK_ZORDER,
-            )
+            draw_watermark(price_axis)
 
             buffer = io.BytesIO()
             figure.savefig(
                 buffer,
                 format="png",
-                dpi=dpi,
+                dpi=image_dpi,
                 bbox_inches="tight",
-                pad_inches=0.3,
+                pad_inches=PAD_INCHES,
                 facecolor="white",
             )
             return buffer.getvalue()
@@ -488,38 +455,7 @@ def render_position_chart(
             plt.close(figure)
 
 
-def spread_labels(
-    positions: Sequence[float], min_gap: float, lower: float, upper: float
-) -> list[float]:
-    """Move label positions apart to at least *min_gap*, in their price order.
-
-    Returns the positions in the order given. A pass upwards pushes each label
-    clear of the one below it; if that ran the top label off the axis, a pass
-    downwards pulls the stack back under *upper*. Labels already far apart do
-    not move.
-    """
-    if not positions:
-        return []
-    order = sorted(range(len(positions)), key=lambda index: positions[index])
-    placed = [positions[index] for index in order]
-    for index in range(1, len(placed)):
-        placed[index] = max(placed[index], placed[index - 1] + min_gap)
-    ceiling = upper - min_gap * 0.5
-    if placed[-1] > ceiling:
-        placed[-1] = ceiling
-        for index in range(len(placed) - 2, -1, -1):
-            placed[index] = min(placed[index], placed[index + 1] - min_gap)
-    floor = lower + min_gap * 0.5
-    if placed[0] < floor:
-        shift = floor - placed[0]
-        placed = [position + shift for position in placed]
-    result = [0.0] * len(positions)
-    for rank, index in enumerate(order):
-        result[index] = placed[rank]
-    return result
-
-
-def _draw_exit(price_axis, window, levels, exit_at, decimals, price_tag) -> None:
+def _draw_exit(price_axis, window, levels, exit_at, price_tag) -> None:
     """The dashed path from the entry (or its corner) to the exit bar."""
     color = TARGET_COLOR if exit_at.is_win(levels) else STOP_COLOR
     exit_index = window.exit_index if window.exit_index is not None else len(window.candles) - 1
@@ -543,7 +479,7 @@ def _draw_exit(price_axis, window, levels, exit_at, decimals, price_tag) -> None
     )
     price_axis.scatter([exit_index], [exit_at.price], marker="o", s=60, color=color, zorder=8)
     price_axis.annotate(
-        f"{exit_at.action.upper()} {_format_price(exit_at.price, decimals)}",
+        f"{exit_at.action.upper()} {format_price(exit_at.price)}",
         xy=(exit_index, exit_at.price),
         # Left of the marker: the exit bar is the last one drawn, so text to
         # its right would run into the price column.

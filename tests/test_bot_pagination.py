@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from qte_bot import presenters
-from qte_bot.mounts import MountedRepository
+from qte_bot.mounts import MountedForecastRepository, MountedRepository
 from qte_bot.pagination import (
     IPHONE_14_PRO,
     BoxSection,
@@ -23,6 +23,8 @@ from qte_bot.pagination import (
     TextSection,
     page_keyboard,
 )
+from qte_shared.forecasts import ForecastResult, ForecastState, ForecastTrigger
+from qte_shared.forecasts.broadcast import ForecastBroadcast
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
 from qte_shared.models import BrokerSignal, PositionBlock, SignalAction
 from qte_shared.strategies.mapping import Pairing, SymbolMapping
@@ -133,6 +135,56 @@ def every_long_listing() -> dict[str, Paginator]:
         "mapping": presenters.strategy_mapping(mapping, NAMESPACE),
         "provider": presenters.data_providers({"mt5": provider_plan}, NAMESPACE),
         "strategies": presenters.strategy_bundles([repository], NAMESPACE),
+        "broadcast": presenters.forecast_broadcast_status(
+            ForecastBroadcast(models=STRATEGIES, channels=SYMBOLS), NAMESPACE
+        ),
+        "broadcast models": presenters.broadcast_models(
+            ForecastBroadcast(models=STRATEGIES[:4]), STRATEGIES, NAMESPACE
+        ),
+        "broadcast channels": presenters.broadcast_channels(
+            ForecastBroadcast(channels=[f"-100{index:010d}" for index in range(40)]), NAMESPACE
+        ),
+        "models": presenters.forecast_bundles(
+            [
+                MountedForecastRepository(
+                    name="real-forecasts",
+                    models=dict.fromkeys(STRATEGIES, True),
+                    recorded=True,
+                )
+            ],
+            NAMESPACE,
+        ),
+        "forecast models": presenters.forecast_models(
+            [
+                {
+                    "name": "FVG",
+                    "symbols": SYMBOLS,
+                    "supported_timeframes": ["H1"],
+                    "parameters": [
+                        {"name": symbol, "type": "float", "description": "x" * 300}
+                        for symbol in SYMBOLS
+                    ],
+                }
+            ],
+            NAMESPACE,
+        ),
+        "forecast": presenters.forecast_results(
+            "FVG",
+            [
+                ForecastResult(
+                    model="FVG",
+                    symbol=symbol,
+                    timeframe="H1",
+                    trigger=ForecastTrigger.REQUEST,
+                    state=ForecastState.READY,
+                    lines=[{"label": "Gap", "detail": "x" * 400}] * 3,
+                    params=dict.fromkeys(SYMBOLS, 1),
+                )
+                for symbol in SYMBOLS
+            ],
+            [f"· {symbol}: no answer in time" for symbol in SYMBOLS],
+            NAMESPACE,
+        ),
         "demo": presenters.demo_result(
             [
                 demo_delivery(strategy_name, delivery_error="x" * 900, strategy_error="y\n" * 400)
