@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Post chosen forecasts to public Telegram channels, steered from the operator bot.**
+  Three new commands: `/broadcast on | off` is the master switch,
+  `/broadcast_models add | remove MODEL | all` chooses which models are posted,
+  and `/broadcast_channels add | remove CHAT_ID` sets where. It starts off with no
+  model and no channel, so nothing changes until an operator opts in; a model is
+  posted only while the switch is on, it is on the list and a channel is set. The
+  setting is kept in Redis and read before each scheduled message, so a change
+  applies to the next one without a restart. A channel gets the same text and
+  picture as the private chats, never a manual `/forecast`, and a message the
+  private chats receive again is not posted to the channels twice. See
+  `docs/forecasts.md`.
 - **Choose forecast symbols independently of ingestion.** The optional
   top-level `symbols` in `config/forecast.toml` accepts a list or a table of
   on/off switches. It covers schedules and `/forecast`. Per-model lists can

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 from typing import Any
 
 from qte_bot.mounts import (
@@ -50,6 +51,7 @@ from qte_shared.bus import CONTROL_ERROR_KEY, NatsBus, Subjects, is_control_fail
 from qte_shared.cache import RedisState
 from qte_shared.config import market_data_plan, provider_market_data_plan, settings
 from qte_shared.forecasts import ForecastResult, SymbolForecast
+from qte_shared.forecasts.broadcast import FORECAST_BROADCAST_FLAG, ForecastBroadcast
 from qte_shared.forecasts.mount_manifest import forecast_mount_settings
 from qte_shared.logging_setup import get_logger
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
@@ -97,6 +99,9 @@ class EngineClient:
         # the same strategies over the same synthetic bars for no extra
         # coverage and put every card into the channel twice.
         self._demo_lock = asyncio.Lock()
+        # The broadcast setting is one record read, edited and written back: two
+        # changes at once would each start from the old record and one would be lost.
+        self._broadcast_lock = asyncio.Lock()
 
     @property
     def namespace(self) -> str:
@@ -394,6 +399,59 @@ class EngineClient:
         except (KeyError, ValueError) as failure:
             log.warning("Unreadable forecast for %s %s: %s", model_name, symbol, failure)
             return "the service answered with a result this bot cannot read; deploy both together"
+
+    # ── The forecast broadcast ────────────────────────────────────────
+
+    async def read_forecast_broadcast(self) -> ForecastBroadcast | None:
+        """What the public feed is set to, or ``None`` when Redis cannot be read.
+
+        Not the bar gate's "nothing" on a failure: a change is read, edited and
+        written back, and an unreadable record answered as an empty one would be
+        written over the models and channels an operator had built.
+        """
+        try:
+            return ForecastBroadcast.from_payload(
+                await self._state.get_flag(FORECAST_BROADCAST_FLAG, None)
+            )
+        except Exception as failure:  # noqa: BLE001 - the bot reports an unreachable service
+            log.warning("Could not read the forecast broadcast setting: %s", failure)
+            return None
+
+    async def change_forecast_broadcast(
+        self, change: Callable[[ForecastBroadcast], bool]
+    ) -> tuple[ForecastBroadcast | None, bool]:
+        """Apply *change* to the stored setting; returns it and whether it changed anything.
+
+        ``(None, False)`` when it could not be read or stored, in which case nothing was
+        changed. No message is sent to the forecast service: it reads the setting again
+        before each delivery, so the change applies to the next message it posts.
+        """
+        async with self._broadcast_lock:
+            broadcast = await self.read_forecast_broadcast()
+            if broadcast is None:
+                return None, False
+            changed = change(broadcast)
+            if not changed:
+                return broadcast, False
+            try:
+                await self._state.set_flag(FORECAST_BROADCAST_FLAG, broadcast.to_payload())
+            except Exception as failure:  # noqa: BLE001 - the bot reports an unreachable service
+                log.error("Could not store the forecast broadcast setting: %s", failure)
+                return None, False
+            return broadcast, True
+
+    async def forecast_model_names(self) -> list[str]:
+        """The models that can be broadcast: those running, and those that passed the mount.
+
+        Both, because the service may be down while an operator prepares the list,
+        and a model it has not loaded yet is still one the mount published.
+        """
+        names = {
+            str(entry["name"]) for entry in await self.forecast_models() or [] if entry.get("name")
+        }
+        for repository in await self.mounted_forecasts():
+            names.update(alias for alias, passed in repository.published.items() if passed)
+        return sorted(names, key=str.lower)
 
     # ── Internals ─────────────────────────────────────────────────────
 

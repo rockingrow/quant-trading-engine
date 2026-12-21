@@ -278,7 +278,8 @@ the grouping window for daily and weekly runs.
   A run with nothing to report sends nothing, and in a daily or weekly one the quiet symbols are left
   out. A timeframe whose first bar of the day or week closes later than the others' comes in a
   message of its own. It goes to `QTE_FORECAST__CHAT_IDS`, or to the private chats when that
-  is empty, never to the broadcast one.
+  is empty, never to `QTE_TELEGRAM__BROADCAST_CHAT_IDS`, which is the runner's position audience.
+  [Public channels](#broadcasting-to-public-channels) are a separate, opt-in list.
 - **One picture per symbol.** Each model is a column, in the order `config/forecast.toml` lists
   them, and each column runs from the longest timeframe down. A scheduled message is about one
   model, so it has one column; `/forecast all` puts every model side by side. One symbol's text
@@ -305,6 +306,40 @@ the grouping window for daily and weekly runs.
 
 A model that raises, returns something unreadable or overruns its time logs an error and
 costs the others nothing. A daily or weekly model that failed is tried again after a restart.
+
+## Broadcasting to public channels
+
+A scheduled forecast can also be posted to public Telegram channels. It is off, and names no model
+and no channel, until an operator sets it from the [bot](telegram.md#steering-the-engine-from-telegram):
+
+```text
+/broadcast                         the switch, the chosen models and the channels
+/broadcast on | off                the master switch; off keeps the models and channels
+/broadcast_models                  what is posted, and what stays private
+/broadcast_models add FVG          post this model (add all: every model there is)
+/broadcast_models remove FVG       stop posting it (remove all: none)
+/broadcast_channels add -100123…   post here too; -100…_TOPIC and @channel also work
+/broadcast_channels remove -100123…
+```
+
+- **Opt-in at every level.** A forecast is posted publicly only while the switch is on, its model is
+  on the list and at least one channel is set. A model mounted later starts private. `add` takes only
+  a name the mount or the running service knows, so a typo never reaches the list. `remove` takes any
+  name on it, an unmounted model included.
+- **The same message.** A channel gets what the private chats get — the text, and the picture — in
+  the same shape and with the same resending. Manual `/forecast` replies stay with the operator that
+  asked, and the position message never carries forecasts.
+- **Kept in Redis**, as the flag `forecast_broadcast`, so a restart keeps the audience. The service
+  reads it again before each message instead of being told: a change applies to the next message, and
+  one already sent stays. A record that cannot be read or makes no sense is read as off.
+- **Never repeated.** The flag `forecast:broadcast:<model>:<symbol>:<timeframe>` holds the latest
+  occurrence a channel received. A private message Telegram refused is run again at the next close;
+  its public twin is not sent a second time. A channel send that arrived nowhere is unmarked and is
+  tried again with the next run, but one that failed after the private message arrived is not: the
+  private record has closed that occurrence. Check the log line `broadcast to N channel(s)`.
+- **The bot posting must be allowed there.** Posting uses `QTE_TELEGRAM__BOT_TOKEN`, the same bot as
+  the private forecasts, so add it to each channel as an administrator that may post. A channel it
+  cannot post to is logged as an error and costs the others nothing.
 
 ## Asking by hand
 

@@ -141,7 +141,7 @@ package; never scan from the repository root.
 | Outbox statuses and the transitions `mark_delivery` allows | `src/qte_strategy_engine/delivery_status.py`, `tests/test_delivery_status.py` |
 | `make status` / `qte-control status`: read-only probes of Redis, Postgres, NATS, runner, ingestion, forecast service, MT5 ingester, broker | `src/qte_strategy_engine/connectivity.py`, `tests/test_connectivity.py` |
 | `make demo-signal` / `qte-control demo-signal`: one open cycle per mounted strategy on the broker's demo subject (Telegram only, never a worker) | `src/qte_strategy_engine/demo_signal.py`, `tests/test_demo_signal.py` |
-| Operator's Telegram bot: the fifteen commands, tables | `src/qte_bot/`, `QTE_BOT__*` |
+| Operator's Telegram bot: the nineteen commands, tables | `src/qte_bot/`, `QTE_BOT__*` |
 | The bot's one pagination pattern: screen-sized pages, Prev/Next, for every listing | `src/qte_bot/pagination.py`, `tests/test_bot_pagination.py` |
 | `/demo`, `/mapping`, `/provider`: the drill run from the chat, and the two configuration files read back | `fire_demo`/`show_mapping`/`show_providers` in `src/qte_bot/handlers.py`, `tests/test_bot_demo.py`, `tests/test_bot_config.py` |
 | `/models`: the forecast mount scanned on disk, each folder's `BUNDLE_VERSION.json` and recorded models, one box per folder | `scan_mounted_forecasts` in `src/qte_bot/mounts.py`, `presenters.forecast_bundles`, `tests/test_bot_models.py` |

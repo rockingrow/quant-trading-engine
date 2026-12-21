@@ -69,7 +69,12 @@ class ForecastDelivery:
 
 
 class ForecastNotifier:
-    """Posts results to the forecast chats, and never to the broadcast audience."""
+    """Posts results to the forecast chats.
+
+    Never to ``QTE_TELEGRAM__BROADCAST_CHAT_IDS``, which is the runner's position
+    audience. The public forecast channels an operator manages with ``/broadcast``
+    are passed to :meth:`send` per delivery, because they change while this runs.
+    """
 
     def __init__(self, chat_ids: str, sink: TelegramSink | None = None) -> None:
         self._sink = sink or TelegramSink()
@@ -81,13 +86,22 @@ class ForecastNotifier:
     def active(self) -> bool:
         return bool(self._sink.configured and self._targets)
 
+    @property
+    def can_send(self) -> bool:
+        """Whether there is a bot token, whichever chats a delivery names."""
+        return self._sink.configured
+
     def describe(self) -> str:
         if self.active:
             return f"posting to {[target.label for target in self._targets]}"
         return "off (no token or no chat)"
 
     async def send(
-        self, forecasts: Sequence[SymbolForecast], *, stopping: asyncio.Event | None = None
+        self,
+        forecasts: Sequence[SymbolForecast],
+        *,
+        stopping: asyncio.Event | None = None,
+        targets: Sequence[ChatTarget] | None = None,
     ) -> ForecastDelivery:
         """Post *forecasts* and report the outcome of every part, per destination.
 
@@ -98,10 +112,14 @@ class ForecastNotifier:
         no other. *stopping* cuts the pauses short. The same message is sent, not a new
         run's: a model that reports a pattern at the close confirming it has nothing to
         say about it at the next one.
+
+        *targets* replace the configured chats for this one delivery: that is how the
+        same message reaches the public channels.
         """
+        chats = list(self._targets if targets is None else targets)
         results = [result for forecast in forecasts for result in forecast.results]
         bodies = format_results(results)
-        if not bodies or not self.active:
+        if not bodies or not (self._sink.configured and chats):
             return ForecastDelivery("quiet" if not bodies else "disabled")
         stopping = stopping or asyncio.Event()
         pictures = [
@@ -109,7 +127,7 @@ class ForecastNotifier:
             for forecast in forecasts
             if forecast.image_png is not None
         ]
-        messages = [_ChatMessage(target, bodies, pictures) for target in self._targets]
+        messages = [_ChatMessage(target, bodies, pictures) for target in chats]
         for pause_seconds in (*RESEND_PAUSES, None):
             for message in messages:
                 await message.advance(self._sink)
