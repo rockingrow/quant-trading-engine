@@ -678,48 +678,46 @@ finished line, which keeps the per-request lines useful, covers a traceback
 that quotes the same URL, and does not depend on an operator picking a log
 level.
 
-## Why only two services announce themselves
+## Which services announce themselves
 
-`make start` brings up Redis, Postgres, NATS, ingestion, the runner and
-sometimes a Tailscale node, and the chat hears from exactly two of them. The
-other four are images this repository does not control: adding a sidecar whose
-only job is to watch containers and post about them would be a second health
-system to maintain, running beside the one Docker already has.
+Ingestion, the runner and the optional forecast service send UP and DOWN
+messages. Docker tracks the infrastructure containers separately.
 
-It is also unnecessary, because of the order things start in. Neither service
-finishes starting until the infrastructure it depends on has answered — the
-runner's announcement comes after Redis gave up the ownership claim, after
-Postgres reconciled the outbox, after NATS accepted the subscriptions and after
-the strategies loaded. "🟢 strategy-runner UP" is therefore not a claim about
-the runner alone; it is the only line in the chat that is evidence about the
-whole stack. Its absence says the same thing in reverse, which is why a service
-that dies on the way up still sends a DOWN message rather than going quiet.
+The runner announces startup after acquiring its Redis claim, reconciling
+the outbox, subscribing to NATS and loading strategies. Forecasts announce
+startup after connecting to Redis and NATS, subscribing to the selected
+series and checking the latest stored closes. An UP message cannot guarantee
+that every selected symbol has enough recent candles.
 
-These two sends are the only ones on the Telegram path that are **awaited**
-rather than queued. Everything else here is deliberately fire-and-forget, so
-that a throttled `api.telegram.org` can never stand in front of a bar or an
-order. The stop message is the one case where that reasoning inverts: a queued
-message would sit in a worker that is about to be cancelled, and the event loop
-it needs is seconds from ending. So it is sent in line, bounded by the HTTP
-timeout and wrapped so a dead Bot API cannot stop a service from stopping —
-which the container's 60-second stop grace period leaves ample room for.
+Each service awaits its lifecycle messages with a bounded HTTP timeout so
+the stop message can leave before the event loop ends. Scheduled forecast
+delivery collects its own receipts in the forecast process. Telegram delays
+there do not hold up the strategy runner.
+
+## Why forecast symbols have their own selection
+
+Ingestion chooses which bars to produce. The [forecast plan](forecasts.md#choosing-symbols)
+chooses which closes to subscribe to and which manual requests to accept.
+A forecast symbol switch changes neither the provider plan nor the strategy
+mapping. Models share one subscription per selected symbol and timeframe.
+They read closed candles in the current Redis namespace. An explicitly selected
+series can wait for data even if it is absent from the local provider file.
 
 ## Why the bot talks over NATS and not to an HTTP API
 
 The broker's bot calls the broker's HTTP API, and copying that here would mean
 bringing back the control-plane service this repository deliberately removed
 (see `qte_strategy_engine.control`). The actions an operator needs already
-exist as NATS request/reply on the two services' control subjects, because that
+exist as NATS request/reply on the services' control subjects, because that
 is how `qte-control` has always reached a running runner: a subject, an
 `action`, and a reply. The bot is one more client of exactly those.
 
-What that buys is that a command cannot do more than the CLI can. There is no
-second code path into the runner to keep correct, no endpoint to authenticate
-separately, and nothing listening on a port that was not already there. The
-bot's own authorisation is the operator id list, checked before a handler runs.
+The bot uses the runner's existing commands. It asks the forecast service
+for the active model list and manual runs over `forecast.control` in the same
+namespace. The operator ID list is checked before a handler runs.
 
-Three commands deliberately do *not* go through NATS. `/redis`, `/positions`
-and `/closed` read Redis and Postgres directly, because the moment an operator
+The commands `/redis`, `/positions` and `/closed` read Redis and Postgres
+directly, because the moment an operator
 most wants to know what the book holds is the moment the runner is not
 answering. The ones that must reach a live process — `/runner`, which reports
 in-memory window state, and everything that changes something — have nowhere

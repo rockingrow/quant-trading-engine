@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Choose forecast symbols independently of ingestion.** The optional
+  top-level `symbols` in `config/forecast.toml` accepts a list or a table of
+  on/off switches. It covers schedules and `/forecast`. Per-model lists can
+  narrow it. An empty selection pauses forecasts while the control service
+  stays available. Omit the key to keep provider-based selection. Run
+  `make forecast-check` to inspect subscriptions, then `make forecast-restart`
+  to apply them. Series outside the local feed still need closed candles.
 - **A forecast service, `qte-forecast`, that runs private models the way the
   runner runs strategies.** Repositories are mounted in the git-ignored
   `__forecasts__/` and publish models through `manifest.py`'s `load_all()`. A
@@ -57,6 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Scheduled forecasts now check each Telegram delivery, isolate rejected album
+  photos and record incomplete sends without replaying confirmed parts.
+- The forecast service handles Windows shutdown signals and ignores unclosed,
+  future and expired bars. Manual replies identify the feed and flag stale data.
 - **The test suite runs again with `redis` 8.2.** `fakeredis` 2.38 could not
   build its fake client on top of `redis` 8.2.0 and raised an `AttributeError`,
   so every test that uses a fake Redis failed. The development dependency is

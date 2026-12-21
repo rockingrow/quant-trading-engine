@@ -26,7 +26,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from qte_shared.timeframes import normalize_timeframe, timeframe_seconds
+from qte_shared.timeframes import CLOCK_TOLERANCE, normalize_timeframe, timeframe_seconds
 
 CANDLE_CLOSE = "candle_close"
 DAILY = "daily"
@@ -121,12 +121,11 @@ class ForecastSchedule:
         say has been superseded. That keeps a backlog — ingestion reconnecting
         after an outage — from turning into one message per missed bar.
         """
-        allowance = (
-            timedelta(seconds=timeframe_seconds(timeframe))
-            if self.trigger == CANDLE_CLOSE
-            else self.grace
-        )
-        return now - occurrence <= allowance
+        if occurrence > now + CLOCK_TOLERANCE:
+            return False
+        if self.trigger == CANDLE_CLOSE:
+            return now < self.valid_until(occurrence, timeframe)
+        return now - occurrence <= self.grace
 
     def valid_until(self, occurrence: datetime, timeframe: str) -> datetime:
         """When the run after *occurrence* is expected, in UTC."""

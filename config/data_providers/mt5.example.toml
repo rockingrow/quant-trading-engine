@@ -151,8 +151,9 @@ points = { XAUUSD = 0.001, USOIL = 0.001 }
 market = "fx"
 # Must be timeframes the ingester publishes (MT5_TIMEFRAMES). A timeframe the
 # ingester does not send never closes, and the runner waits on it forever.
-# A forecast model needs its timeframes here too, e.g. ["M15", "H1", "H4"]: add
-# them to the ingester first. Strategies do not listen to the extra ones.
+# To supply forecast candles from MT5, add the timeframes to the ingester first
+# and then here, e.g. ["M15", "H1", "H4"]. Select which symbols run forecasts
+# separately under [symbols] in config/forecast.toml.
 timeframes = ["M15"]
 
 [symbols.USOIL]

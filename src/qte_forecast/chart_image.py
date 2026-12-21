@@ -151,7 +151,13 @@ def _draw_cell(
         color=INK,
     )
     moment = (result.as_of or shown[-1].open_time).astimezone(display_zone)
-    parts = (f"{moment:%Y-%m-%d %H:%M %Z}", model_name, result.note)
+    parts = (
+        "STALE DATA" if result.stale else "",
+        f"{moment:%Y-%m-%d %H:%M %Z}",
+        result.provider,
+        model_name,
+        result.note,
+    )
     figure.text(
         left + 0.075 * width,
         bottom + 0.925 * height,
@@ -263,7 +269,7 @@ class _Drawing:
         axes.set_xticks(
             ticks,
             [
-                f"{moment.astimezone(self._zone):%d %b %H:%M}" + (" (now)" if at == last else "")
+                f"{moment.astimezone(self._zone):%d %b %H:%M}" + (" (as of)" if at == last else "")
                 for at, moment in zip(ticks, moments, strict=True)
             ],
         )

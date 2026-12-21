@@ -47,6 +47,20 @@ that is down. Every probe is read-only. It runs inside a service container
 (`qte-control status`), because that is where the stack's real namespace and,
 with Tailscale on, the relay to the broker both live.
 
+## Checking forecast coverage
+
+Run `make forecast-check` to inspect the file on disk. Compare it with `/forecast`
+for the running plan and `/models` for the mounted build. After changing
+[forecast symbols](forecasts.md#choosing-symbols), use `make forecast-restart`.
+The provider and strategy configuration can stay as they are.
+
+If a selected symbol is quiet, ask `/forecast MODEL SYMBOL`. A disabled symbol
+returns a refusal. `WARMING_UP` means the stored window is short. `STALE DATA`
+means a close is overdue. Check the source and the state namespace before
+changing a provider. A ready model can also have no finding on the latest bar.
+For missing charts, inspect the service log and the private
+[`forecast:delivery` record](forecasts.md#what-comes-out) before retrying.
+
 ## Coming back from an outage
 
 Open positions survive a restart by design.

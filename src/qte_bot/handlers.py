@@ -323,6 +323,9 @@ async def run_forecast(
         if wanted_symbol.lower() == "all"
         else [wanted_symbol.upper()]
     )
+    if not symbols:
+        await show_models(chosen, "No forecast symbols are enabled for this selection.")
+        return
     announced = await message.answer(f"Running <code>{presenters.escaped(title)}</code>…")
     answered: list[SymbolForecast] = []
     problems: list[str] = []
@@ -359,16 +362,26 @@ async def _send_pictures(message: Message, forecasts: list[SymbolForecast]) -> N
         for forecast in forecasts
         if forecast.image_png is not None
     ]
-    try:
-        for begins in range(0, len(pictures), ALBUM_LIMIT):
-            album = pictures[begins : begins + ALBUM_LIMIT]
-            if len(album) > 1:
-                await message.answer_media_group(album)
+    for begins in range(0, len(pictures), ALBUM_LIMIT):
+        album = pictures[begins : begins + ALBUM_LIMIT]
+        if len(album) > 1:
+            try:
+                received = await message.answer_media_group(album)
+            except TelegramBadRequest:
+                # A definite rejection lets us isolate an invalid photo below.
+                log.warning("Forecast album rejected, trying its photos separately")
+            except TelegramAPIError as refusal:
+                log.error("Forecast album delivery uncertain: %s", refusal)
+                continue
             else:
-                await message.answer_photo(album[0].media, caption=album[0].caption)
-    except TelegramAPIError as refusal:
-        # The text is already in the chat, and it says everything the charts do.
-        log.warning("Could not send the forecast charts: %s", refusal)
+                if len(received) != len(album):
+                    log.error("Incomplete forecast album receipt, skipping duplicate upload")
+                continue
+        for picture in album:
+            try:
+                await message.answer_photo(picture.media, caption=picture.caption)
+            except TelegramAPIError as refusal:
+                log.error("Could not send forecast chart for %s: %s", picture.caption, refusal)
 
 
 # ── Scope parsing ─────────────────────────────────────────────────────────

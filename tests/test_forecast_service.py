@@ -19,7 +19,7 @@ from qte_forecast.forecast_loader import ForecastModel
 from qte_forecast.forecast_plan import load_forecast_plan
 from qte_forecast.service import ForecastService
 from qte_forecast.settings import ForecastSettings
-from qte_forecast.telegram import ForecastNotifier, format_results
+from qte_forecast.telegram import ForecastDelivery, ForecastNotifier, format_results
 from qte_shared.cache import RedisState
 from qte_shared.config import REPO_ROOT, settings
 from qte_shared.forecasts import (
@@ -32,7 +32,7 @@ from qte_shared.forecasts import (
 from qte_shared.market_data_plan import SymbolFeed
 from qte_shared.models import Candle, CandleClosedEvent
 from qte_shared.notifications import SendReceipt, SendVerdict
-from qte_shared.state_scope import MarketDataOrigin
+from qte_shared.state_scope import MarketDataOrigin, StateScope
 
 EXAMPLE_SETTINGS = ForecastSettings(
     forecasts_dir=REPO_ROOT / "examples" / "__forecasts__",
@@ -89,7 +89,7 @@ class FakeNotifier(ForecastNotifier):
     async def send(self, forecasts, *, stopping=None):
         self.groups.append([result for forecast in forecasts for result in forecast.results])
         self.pictures += [forecast.image_png for forecast in forecasts]
-        return self.delivers
+        return ForecastDelivery("confirmed" if self.delivers else "failed")
 
     async def aclose(self):
         return None
@@ -276,10 +276,7 @@ async def test_a_backlog_of_old_closes_is_not_answered_one_by_one(state):
     service = ClockedService(state, private_model, now=MONDAY + 5 * HOUR)
     for hours in range(6):
         await service.on_candle(bar(MONDAY + hours * HOUR))
-    assert [run.context.as_of for run in private_model.runs] == [
-        MONDAY + 4 * HOUR,
-        MONDAY + 5 * HOUR,
-    ]
+    assert [run.context.as_of for run in private_model.runs] == [MONDAY + 5 * HOUR]
 
 
 async def test_a_foreign_candle_is_ignored(state):
@@ -390,12 +387,52 @@ async def test_one_slow_symbol_does_not_cost_the_others_their_week(state):
     assert result.symbol == "US500"
 
 
-async def test_an_announced_close_is_used_even_on_a_lagging_clock(state):
+async def test_an_announced_close_obeys_clock_tolerance(state):
     private_model = model_class()
     await store(state, MONDAY - HOUR)
     service = ClockedService(state, private_model, now=MONDAY - timedelta(seconds=30))
     await service.close_bar(bar(MONDAY))
+    assert private_model.runs == []
+    service.now = MONDAY - timedelta(seconds=5)
+    await service.close_bar(bar(MONDAY))
     assert private_model.runs[0].context.as_of == MONDAY
+
+
+async def test_unclosed_bars_cannot_trigger_a_run_or_displace_a_closed_revision(state):
+    private_model = model_class()
+    await store(state, MONDAY)
+    service = ClockedService(state, private_model, now=MONDAY + HOUR)
+    for moment in (MONDAY, MONDAY + HOUR):
+        await service.close_bar(bar(moment, close=999).model_copy(update={"is_closed": False}))
+    assert private_model.runs == []
+    await service.ask(action="run", model="FVG", symbol="XAUUSD")
+    assert private_model.runs[0].context.as_of == MONDAY
+    assert private_model.runs[0].candles["close"].iloc[-1] == 200
+    await service.catch_up()
+    await service.settled()
+    assert private_model.runs[-1].context.as_of == MONDAY
+
+
+async def test_future_close_with_current_weekly_occurrence_is_ignored(state):
+    private_model = model_class()
+    await store(state, MONDAY)
+    service = ClockedService(state, private_model)
+    await service.close_bar(bar(MONDAY + HOUR))
+    assert not private_model.runs
+
+
+async def test_simulator_can_announce_a_close_ahead_of_wall_time(state):
+    simulator = StateScope("dev", "dev", "simulator")
+    state._scope = simulator
+    private_model = model_class(schedule={"trigger": "candle_close"})
+    service = ClockedService(state, private_model)
+    service._scope = simulator
+    for offset in (-1, 0, 1):
+        candle = bar(MONDAY + offset * HOUR).model_copy(update={"origin": simulator.origin()})
+        await state.push_candle(candle)
+    await service.catch_up()
+    await service.settled()
+    assert private_model.runs[0].context.as_of == MONDAY + HOUR
 
 
 async def test_a_ping_answers_while_a_manual_run_computes(state):
@@ -425,6 +462,63 @@ def test_the_feed_is_resolved_with_ingestions_market_overrides(state, monkeypatc
     monkeypatch.setattr(settings.market_stream, "market_overrides", {"XAUUSD": "fx"})
     service = ForecastService(state=state, bus=FakeBus())
     assert [feed.symbol for feed in service.feeds] == ["XAUUSD"]
+
+
+async def test_independent_symbols_control_subscriptions_catch_up_and_manual_runs(
+    state, tmp_path, caplog
+):
+    config_file = tmp_path / "forecast.toml"
+    config_file.write_text(
+        "[symbols]\nEURUSD = true\nXAUUSD = false\n[models.FVG]", encoding="utf-8"
+    )
+    private_model = model_class()
+    service = ClockedService(state, private_model)
+    service.planned = load_forecast_plan(config_file, {"FVG": service.planned[0].model}, FEEDS)
+    await store(state, MONDAY, "XAUUSD")
+    await service.start()
+    try:
+        assert set(service.bus.handlers) == {
+            service.subjects.forecast_control(),
+            service.subjects.candle_closed("EURUSD", "H1"),
+        }
+        assert "outside the local feed: EURUSD H1" in caplog.text
+        assert not private_model.runs
+        await service.close_bar(bar(MONDAY, "XAUUSD"))
+        assert not private_model.runs
+        for requested in ("all", "FVG"):
+            reply = await service.ask(action="run", model=requested, symbol="XAUUSD")
+            assert "not enabled for FVG" in reply["error"]
+        reply = await service.ask(action="run", model="FVG", symbol="EURUSD")
+        assert reply["results"][0]["state"] == "WARMING_UP"
+        await store(state, MONDAY, "EURUSD")
+        await service.catch_up()
+        await service.settled()
+        assert len(service.notifier.groups) == 1
+        assert private_model.runs[0].context.symbol == "EURUSD"
+        service.now += 2 * HOUR
+        reply = await service.ask(action="run", model="all", symbol="eurusd")
+        [result] = map(ForecastResult.model_validate, reply["results"])
+        assert result.state is ForecastState.READY and result.stale
+        assert result.provider == settings.state_scope.origin().provider
+    finally:
+        await service.stop()
+
+
+async def test_explicit_empty_selection_keeps_control_available_without_candle_subscriptions(
+    state, tmp_path
+):
+    config_file = tmp_path / "forecast.toml"
+    config_file.write_text("symbols = []\n[models.FVG]", encoding="utf-8")
+    service = ClockedService(state, model_class())
+    service.planned = load_forecast_plan(config_file, {"FVG": service.planned[0].model}, FEEDS)
+    await service.start()
+    try:
+        assert list(service.bus.handlers) == [service.subjects.forecast_control()]
+        assert (await service.ask(action="models"))["models"][0]["symbols"] == []
+        answer = await service.ask(action="run", model="FVG", symbol="XAUUSD")
+        assert "enabled: none" in answer["error"]
+    finally:
+        await service.stop()
 
 
 # ── What is sent and kept ─────────────────────────────────────────────────
@@ -495,7 +589,7 @@ async def test_two_closes_at_once_leave_the_newer_one_marked(state):
             if not self.groups:
                 self.groups.append([result for sent in forecasts for result in sent.results])
                 await asyncio.sleep(0.05)
-                return True
+                return ForecastDelivery("confirmed")
             return await super().send(forecasts)
 
     private_model = model_class(schedule={"trigger": "candle_close"})
@@ -504,6 +598,7 @@ async def test_two_closes_at_once_leave_the_newer_one_marked(state):
         state, private_model, notifier=SlowFirstNotifier(), now=MONDAY + HOUR, group_seconds=0.01
     )
     for closed in (bar(MONDAY), newest):
+        service.now = closed.open_time + HOUR
         await service.on_candle(closed)
     await service.settled()
     assert [group[0].as_of for group in service.notifier.groups] == [MONDAY, MONDAY + HOUR]
@@ -767,6 +862,21 @@ async def test_a_manual_run_never_reads_a_bar_still_forming(state):
 
 
 @pytest.mark.parametrize(
+    ("market", "elapsed", "stale"),
+    [("fx", 24, False), ("crypto", 24, True), ("fx", 49, False), ("fx", 50, True)],
+)
+async def test_manual_freshness_tracks_expected_market_closes(state, market, elapsed, stale):
+    friday = MONDAY - 50 * HOUR
+    await store(state, friday)
+    configured = [SymbolFeed(symbol="XAUUSD", market=market, timeframes=("H1",))]
+    service = ClockedService(state, model_class(), feeds=configured, now=friday + elapsed * HOUR)
+    reply = await service.ask(action="run", model="FVG", symbol="XAUUSD")
+    [result] = map(ForecastResult.model_validate, reply["results"])
+    assert result.as_of == friday and result.stale is stale
+    assert result.provider == settings.state_scope.origin().provider
+
+
+@pytest.mark.parametrize(
     ("command", "reason"),
     [
         ({"model": "NOPE", "symbol": "XAUUSD"}, "available: FVG"),
@@ -786,6 +896,33 @@ async def test_a_request_that_cannot_be_made_is_refused_in_words(state, command,
 
 
 # ── Lifecycle ─────────────────────────────────────────────────────────────
+
+
+async def test_windows_signal_fallback_requests_stop_and_restores_handlers(monkeypatch):
+    event_loop = asyncio.get_running_loop()
+    previous = {main.signal.SIGINT: object(), main.signal.SIGTERM: object()}
+    handlers = previous.copy()
+    stopped = asyncio.Event()
+
+    def unsupported(*arguments):
+        raise NotImplementedError
+
+    def install(signal_number, handler):
+        original = handlers[signal_number]
+        handlers[signal_number] = handler
+        return original
+
+    async def run_service():
+        handlers[main.signal.SIGINT](main.signal.SIGINT, None)
+        await asyncio.wait_for(stopped.wait(), timeout=1)
+
+    monkeypatch.setattr(event_loop, "add_signal_handler", unsupported)
+    monkeypatch.setattr(main.signal, "signal", install)
+    monkeypatch.setattr(main, "configure_logging", lambda **options: None)
+    service = SimpleNamespace(request_stop=stopped.set, run_forever=run_service)
+    monkeypatch.setattr(main, "ForecastService", lambda: service)
+    await main.main()
+    assert handlers == previous
 
 
 async def test_start_listens_to_every_series_and_stop_is_idempotent(state):
@@ -992,7 +1129,9 @@ async def test_one_picture_carries_its_text_as_the_caption():
     ],
 )
 async def test_a_picture_that_cannot_carry_the_text_does_not_cost_it(sink, detail, kinds):
-    assert await ForecastNotifier("7", sink).send([drawn("XAUUSD", detail)])
+    delivery = await ForecastNotifier("7", sink).send([drawn("XAUUSD", detail)])
+    assert delivery.suppress_replay
+    assert delivery.status == ("partial" if kinds[0] == "photo" else "confirmed")
     assert sink.kinds == kinds
 
 
@@ -1021,7 +1160,8 @@ async def test_a_picture_put_off_is_sent_again_as_a_picture(chat_pauses):
 
 async def test_a_message_whose_answer_was_lost_is_not_shown_twice(chat_pauses):
     sink = FakeSink(UNKNOWN)
-    assert await ForecastNotifier("7", sink).send([drawn("XAUUSD")])
+    delivery = await ForecastNotifier("7", sink).send([drawn("XAUUSD")])
+    assert not delivery and delivery.suppress_replay and delivery.status == "unknown"
     assert sink.kinds == ["photo"]
     assert chat_pauses == []
 
@@ -1030,6 +1170,79 @@ async def test_only_the_chat_that_lacks_it_is_sent_it_again(chat_pauses):
     sink = FakeSink(TAKEN, POSTPONED)
     assert await ForecastNotifier("7,8", sink).send([drawn("XAUUSD")])
     assert [chat_id for _, _, chat_id in sink.sent] == ["7", "8", "8"]
+
+
+async def test_a_refused_album_falls_back_to_individual_pictures(chat_pauses):
+    recorder = FakeSink(TAKEN, REFUSED, TAKEN, POSTPONED, TAKEN)
+    delivery = await ForecastNotifier("7", recorder).send([drawn("US500"), drawn("XAUUSD")])
+    assert delivery.status == "confirmed"
+    assert [posted[1] for posted in recorder.sent[1:]] == [
+        ["US500", "XAUUSD"],
+        ["US500"],
+        ["XAUUSD"],
+        ["XAUUSD"],
+    ]
+    assert all(posted[2] == "11" for posted in recorder.sent[1:])
+    assert recorder.kinds.count("text") == 1
+    assert delivery.receipts["7"]["media:XAUUSD"]["message_ids"] == ["11"]
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "status", "attempts"),
+    [
+        ((TAKEN, UNKNOWN), "unknown", 2),
+        ((TAKEN, REFUSED, REFUSED, TAKEN), "partial", 4),
+        ((TAKEN, POSTPONED, POSTPONED, POSTPONED, POSTPONED), "partial", 5),
+    ],
+)
+async def test_incomplete_album_is_recorded_without_replaying_the_text(
+    state, boards, chat_pauses, outcomes, status, attempts, caplog
+):
+    recorder = FakeSink(*outcomes)
+    notifier = ForecastNotifier("7", recorder)
+    private_model = model_class(answer=with_chart, timeframes=BOTH)
+    service = ClockedService(
+        state, private_model, notifier=notifier, feeds=TWO_TIMEFRAMES, group_seconds=600
+    )
+    for candle in await monday_closes(state):
+        await service.on_candle(candle)
+    await service._digest.close()
+    assert len(recorder.sent) == attempts
+    assert recorder.kinds.count("text") == 1
+    assert "Forecast delivery" in caplog.text
+    for symbol in ("XAUUSD", "US500"):
+        for timeframe in BOTH:
+            series = f"FVG:{symbol}:{timeframe}"
+            assert await state.get_flag(f"forecast:answered:{series}") is None
+            stored = await state.get_flag(f"forecast:delivery:{series}")
+            assert stored["status"] == status
+            assert stored["receipts"]["7"]["text:1"]["message_ids"] == ["11"]
+    restarted = ClockedService(state, private_model, notifier=notifier, feeds=TWO_TIMEFRAMES)
+    await restarted.catch_up()
+    await restarted.settled()
+    assert len(recorder.sent) == attempts
+
+
+async def test_a_failed_second_destination_cannot_be_hidden_by_the_first():
+    recorder = FakeSink(TAKEN, REFUSED, REFUSED)
+    delivery = await ForecastNotifier("7,8_22", recorder).send([drawn("XAUUSD")])
+    assert not delivery and delivery.status == "partial" and delivery.suppress_replay
+    assert delivery.receipts["7"]["photo:XAUUSD"]["verdict"] == "TAKEN"
+    assert delivery.receipts["8_22"]["text:1"]["verdict"] == "REFUSED"
+
+
+async def test_a_missing_rendered_chart_is_reported(state, monkeypatch):
+    monkeypatch.setattr("qte_forecast.service.charts_available", lambda: False)
+    recorder = FakeSink()
+    service = ClockedService(
+        state, model_class(answer=with_chart), notifier=ForecastNotifier("7", recorder)
+    )
+    await store(state, MONDAY - HOUR)
+    await service.close_bar(bar(MONDAY))
+    stored = await state.get_flag("forecast:delivery:FVG:XAUUSD:H1")
+    assert recorder.kinds == ["text"]
+    assert stored["status"] == "partial" and stored["missing_charts"] == ["XAUUSD"]
+    assert await state.get_flag("forecast:answered:FVG:XAUUSD:H1") is None
 
 
 async def test_only_the_part_that_is_missing_is_sent_again(chat_pauses):
@@ -1047,7 +1260,8 @@ async def test_only_the_part_that_is_missing_is_sent_again(chat_pauses):
 
 async def test_what_telegram_will_never_take_is_given_up_at_once(chat_pauses):
     sink = FakeSink(REFUSED, REFUSED)
-    assert not await ForecastNotifier("7", sink).send([drawn("XAUUSD")])
+    delivery = await ForecastNotifier("7", sink).send([drawn("XAUUSD")])
+    assert not delivery and delivery.status == "refused" and delivery.suppress_replay
     assert sink.kinds == ["photo", "text"]
     assert chat_pauses == []
 
@@ -1067,15 +1281,35 @@ def test_the_check_prints_what_would_run(monkeypatch, capsys):
     monkeypatch.setattr(
         main,
         "configured_feeds",
-        lambda: [SymbolFeed(symbol="XAUUSD", market="fx", timeframes=("M15",))],
+        lambda config_file: [SymbolFeed(symbol="XAUUSD", market="fx", timeframes=("M15",))],
     )
     assert main.check() == 0
     assert "QTE_EXAMPLE_INSIDE_BAR: M15 on XAUUSD; every candle close" in capsys.readouterr().out
 
 
-def test_the_check_fails_on_what_would_not_run(monkeypatch, capsys, tmp_path):
-    monkeypatch.setattr(main, "configured_feeds", lambda: FEEDS)
+def test_check_warns_but_accepts_explicit_symbols_without_ingestion_metadata(
+    monkeypatch, capsys, tmp_path
+):
+    def unavailable(*arguments):
+        raise ValueError("Missing market metadata")
+
+    monkeypatch.setattr(type(settings.engine), "resolve_subscriptions", unavailable)
     monkeypatch.setattr(main, "forecast_settings", EXAMPLE_SETTINGS)
+    assert main.check() == 0
+    assert "outside the local feed: XAUUSD M15" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="Missing market metadata"):
+        main.configured_feeds(tmp_path / "absent.toml")
+
+
+def test_the_check_fails_on_what_would_not_run(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(main, "configured_feeds", lambda config_file: FEEDS)
+    config_file = tmp_path / "forecast.toml"
+    config_file.write_text(
+        '[models.QTE_EXAMPLE_INSIDE_BAR]\ntimeframes = ["M15"]', encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        main, "forecast_settings", EXAMPLE_SETTINGS.model_copy(update={"config_file": config_file})
+    )
     assert main.check() == 1
     assert "would not start" in capsys.readouterr().out
     empty = ForecastSettings(forecasts_dir=tmp_path, config_file=tmp_path / "absent.toml")

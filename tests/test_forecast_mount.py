@@ -294,7 +294,7 @@ def test_the_check_lists_what_the_mount_left_out_without_failing(monkeypatch, ca
     mount_repository(tmp_path, "mixed", publishing("{'GOOD': Model, 'BAD': Model}"))
     ForecastMountManifest().with_repository("mixed", {"GOOD": True, "BAD": False}).write(tmp_path)
     settings = ForecastSettings(forecasts_dir=tmp_path, config_file=tmp_path / "absent.toml")
-    monkeypatch.setattr(forecast_main, "configured_feeds", lambda: FED_SYMBOLS)
+    monkeypatch.setattr(forecast_main, "configured_feeds", lambda config_file: FED_SYMBOLS)
     monkeypatch.setattr(forecast_main, "forecast_settings", settings)
     assert forecast_main.check() == 0
     printed = capsys.readouterr().out

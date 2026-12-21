@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Literal, TypedDict
 
 from qte_shared import emoji_constants
 from qte_shared.config import settings
@@ -43,6 +45,29 @@ RESEND_PAUSES = (20.0, 40.0, 60.0)
 LONGEST_PAUSE_SECONDS = 60.0
 
 
+class PartReceipt(TypedDict):
+    """Final Telegram response for one text, captioned photo or group of photos."""
+
+    verdict: str
+    message_ids: list[str]
+
+
+@dataclass(frozen=True)
+class ForecastDelivery:
+    """An incomplete delivery may still be unsafe to replay as a whole."""
+
+    status: Literal["confirmed", "quiet", "disabled", "partial", "unknown", "failed", "refused"]
+    receipts: dict[str, dict[str, PartReceipt]] = field(default_factory=dict)
+    missing_charts: tuple[str, ...] = ()
+
+    @property
+    def suppress_replay(self) -> bool:
+        return self.status != "failed"
+
+    def __bool__(self) -> bool:
+        return self.status in {"confirmed", "quiet", "disabled"}
+
+
 class ForecastNotifier:
     """Posts results to the forecast chats, and never to the broadcast audience."""
 
@@ -63,8 +88,8 @@ class ForecastNotifier:
 
     async def send(
         self, forecasts: Sequence[SymbolForecast], *, stopping: asyncio.Event | None = None
-    ) -> bool:
-        """Post *forecasts* as one message; ``False`` when no chat received any of it.
+    ) -> ForecastDelivery:
+        """Post *forecasts* and report the outcome of every part, per destination.
 
         Symbols with nothing to report are left out, and where none has anything
         nothing is sent: that counts as delivered, as does a deployment with no chat.
@@ -74,9 +99,10 @@ class ForecastNotifier:
         run's: a model that reports a pattern at the close confirming it has nothing to
         say about it at the next one.
         """
-        bodies = format_results([result for forecast in forecasts for result in forecast.results])
+        results = [result for forecast in forecasts for result in forecast.results]
+        bodies = format_results(results)
         if not bodies or not self.active:
-            return True
+            return ForecastDelivery("quiet" if not bodies else "disabled")
         stopping = stopping or asyncio.Event()
         pictures = [
             (escaped(forecast.symbol), forecast.image_png)
@@ -95,10 +121,33 @@ class ForecastNotifier:
                 await asyncio.wait_for(
                     stopping.wait(), min(max(pause_seconds, asked_seconds), LONGEST_PAUSE_SECONDS)
                 )
-        for message in messages:
-            if message.is_unfinished:
-                log.error("Gave up on part of a forecast for %s", message.target.label)
-        return any(message.has_arrived for message in messages)
+        missing = tuple(
+            forecast.symbol
+            for forecast in forecasts
+            if forecast.image_png is None and any(result.chart for result in forecast.results)
+        )
+        if not missing and all(message.complete for message in messages):
+            status = "confirmed"
+        elif any(message.unknown for message in messages):
+            status = "unknown"
+        elif any(message.has_arrived for message in messages):
+            status = "partial"
+        elif any(message.refused for message in messages):
+            status = "refused"
+        else:
+            status = "failed"
+        delivery = ForecastDelivery(
+            status, {message.target.stored_key: message.receipts for message in messages}, missing
+        )
+        if not delivery:
+            log.error(
+                "Forecast delivery %s for %s, incomplete chats=%d, missing charts=%s",
+                status,
+                results[0].model,
+                sum(not message.complete for message in messages),
+                missing,
+            )
+        return delivery
 
     async def aclose(self) -> None:
         await self._sink.stop()
@@ -113,6 +162,10 @@ class _ChatMessage:
         self.target = target
         #: Whether any of it is in the chat, as far as anyone can tell.
         self.has_arrived = False
+        self.unknown = False
+        self.receipts: dict[str, PartReceipt] = {}
+        self.refused = False
+        self._text_number = 1
         #: The longest Telegram asked to wait at the last attempt.
         self.asked_seconds = 0.0
         self._bodies = list(bodies)
@@ -129,13 +182,17 @@ class _ChatMessage:
     def is_unfinished(self) -> bool:
         return bool(self._bodies or self._albums)
 
+    @property
+    def complete(self) -> bool:
+        return not (self.refused or self.unknown or self.is_unfinished)
+
     async def advance(self, sink: TelegramSink) -> None:
         """Send what is left, in order, up to the first part Telegram puts off."""
         self.asked_seconds = 0.0
         if self._fits_a_caption and self._bodies:
-            [[(_, image_png)]] = self._albums
+            [[(symbol, image_png)]] = self._albums
             receipt = await sink.post_photo(self.target, image_png, boxed(self._bodies[0]))
-            if self._is_put_off(receipt):
+            if self._record(f"photo:{symbol}", receipt):
                 return
             self._albums = []
             if receipt.has_arrived:
@@ -144,23 +201,40 @@ class _ChatMessage:
             self._fits_a_caption = False
         while self._bodies:
             receipt = await sink.post_message(self.target, self._bodies[0])
-            if self._is_put_off(receipt):
+            if self._record(f"text:{self._text_number}", receipt):
                 return
+            self._text_number += 1
             self._first_message_id = self._first_message_id or receipt.message_id
             del self._bodies[0]
         if not self.has_arrived:
             # Pictures without their text would say nothing.
             self._albums = []
         while self._albums:
+            pictures = self._albums[0]
             receipt = await sink.post_album(
-                self.target, self._albums[0], reply_to_message_id=self._first_message_id
+                self.target, pictures, reply_to_message_id=self._first_message_id
             )
-            if self._is_put_off(receipt):
+            symbols = ",".join(symbol for symbol, _ in pictures)
+            split_album = len(pictures) > 1 and receipt.verdict is SendVerdict.REFUSED
+            if self._record(f"media:{symbols}", receipt, replaced=split_album):
                 return
             del self._albums[0]
+            if split_album:
+                # Telegram definitively rejected the group. Isolate a bad picture
+                # without reissuing the text or any accepted or ambiguous upload.
+                self._albums[:0] = [[picture] for picture in pictures]
 
-    def _is_put_off(self, receipt: SendReceipt) -> bool:
+    def _record(self, part_name: str, receipt: SendReceipt, *, replaced: bool = False) -> bool:
+        """Keep only the latest attempt for this part. Return whether to pause."""
+        self.receipts[part_name] = {
+            "verdict": receipt.verdict.value,
+            "message_ids": [receipt.message_id] if receipt.message_id else list(receipt.album_ids),
+        }
         self.has_arrived = self.has_arrived or receipt.has_arrived
+        if receipt.verdict is SendVerdict.UNKNOWN:
+            self.unknown = True
+        if receipt.verdict is SendVerdict.REFUSED and not replaced:
+            self.refused = True
         if receipt.verdict is not SendVerdict.POSTPONED:
             return False
         self.asked_seconds = receipt.wait_seconds or 0.0
@@ -216,4 +290,4 @@ def _section(result: ForecastResult, *, names_timeframe: bool) -> str:
     return "\n".join([title, *(f" {row}" for row in finding_rows(result))])
 
 
-__all__ = ["ForecastNotifier", "format_results"]
+__all__ = ["ForecastDelivery", "ForecastNotifier", "format_results"]
