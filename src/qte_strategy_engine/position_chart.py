@@ -38,6 +38,15 @@ from datetime import UTC, datetime, timedelta, tzinfo
 from qte_shared import emoji_constants
 from qte_shared.chart_watermark import draw_watermark
 from qte_shared.models import Candle
+from qte_shared.price_column import (
+    EXTREME_COLOR,
+    PriceTags,
+    draw_price_column,
+    format_price,
+    price_decimals,
+    spread_labels,
+    ticks_clear_of,
+)
 from qte_shared.timeframes import CLOCK_TOLERANCE, normalize_timeframe, timeframe_seconds
 
 #: How far before the entry bar a chart reaches, in bars: as much of the window
@@ -74,7 +83,6 @@ TITLE_FONT_SIZE = 13
 ENTRY_COLOR = "#1e63d6"
 STOP_COLOR = "#d32f2f"
 TARGET_COLOR = "#2e9d4f"
-EXTREME_COLOR = "#607d8b"
 UP_COLOR = "#26a69a"
 DOWN_COLOR = "#ef5350"
 
@@ -205,25 +213,6 @@ def select_window(
     return ChartWindow(candles=shown_candles, entry_index=entry_index, exit_index=exit_index)
 
 
-def price_decimals(values: Sequence[float]) -> int:
-    """Decimals a price on this chart is written with.
-
-    The candles carry no instrument precision, so it is read off the price
-    level: five for a FX major (``1.08452``), three for a JPY cross or a stock
-    (``155.123``), two for gold and the indices (``2345.10``, ``21000.50``).
-    """
-    reference = max((abs(value) for value in values if value is not None), default=0.0)
-    if reference < 10:
-        return 5
-    if reference < 1000:
-        return 3
-    return 2
-
-
-def _format_price(value: float, decimals: int) -> str:
-    return f"{value:.{decimals}f}"
-
-
 def render_position_chart(
     window: ChartWindow,
     *,
@@ -333,20 +322,14 @@ def render_position_chart(
             # axis: one line of 8.5 pt text on the 6.6 inch figure.
             label_gap = (axis_high - axis_low) * 0.034
             level_labels: list[tuple[float, str, str]] = []
-            tags: list[tuple[float, str]] = []
+            tags = PriceTags(decimals)
+            price_tag = tags.add
 
             def level(price: float | None, name: str, color: str) -> None:
                 if price is None:
                     return
                 price_axis.axhline(price, color=color, linestyle="--", linewidth=1.2, zorder=3)
-                level_labels.append((price, f"{name} {_format_price(price, decimals)}", color))
-
-            def price_tag(price: float, color: str) -> None:
-                # An exit at its own level (TP2 at the TP2 price) would print
-                # the same number twice; the later tag's colour wins.
-                written = _format_price(price, decimals)
-                tags[:] = [tag for tag in tags if _format_price(tag[0], decimals) != written]
-                tags.append((price, color))
+                level_labels.append((price, f"{name} {format_price(price, decimals)}", color))
 
             level(levels.entry, "ENTRY", ENTRY_COLOR)
             level(levels.sl, "SL", STOP_COLOR)
@@ -404,34 +387,18 @@ def render_position_chart(
                     ha="left",
                     zorder=6,
                 )
-            tag_positions = spread_labels(
-                [price for price, _ in tags], label_gap, axis_low, axis_high
+            tag_positions = draw_price_column(
+                price_axis,
+                tags,
+                decimals=decimals,
+                value_transform=value_transform,
+                gap=label_gap,
             )
-            for (price, color), position in zip(tags, tag_positions, strict=True):
-                price_axis.annotate(
-                    _format_price(price, decimals),
-                    xy=(1.0, position),
-                    xycoords=value_transform,
-                    xytext=(4, 0),
-                    textcoords="offset points",
-                    va="center",
-                    ha="left",
-                    fontsize=8,
-                    fontweight="bold",
-                    color="white",
-                    bbox={"boxstyle": "square,pad=0.28", "fc": color, "ec": color},
-                    annotation_clip=False,
-                    zorder=7,
+            price_axis.yaxis.set_major_formatter(
+                ticker.FuncFormatter(
+                    ticks_clear_of(tag_positions, label_gap, lambda value: f"{value:g}")
                 )
-
-            # A tick label under a price tag would show through it half-covered;
-            # the tag already says the price, so the tick near it goes blank.
-            def tick_label(value: float, _position: int) -> str:
-                if any(abs(value - tagged) < label_gap for tagged in tag_positions):
-                    return ""
-                return f"{value:g}"
-
-            price_axis.yaxis.set_major_formatter(ticker.FuncFormatter(tick_label))
+            )
 
             side = levels.side.upper()
             left_title = price_axis.set_title(
@@ -479,39 +446,6 @@ def render_position_chart(
             return buffer.getvalue()
         finally:
             plt.close(figure)
-
-
-def spread_labels(
-    positions: Sequence[float], min_gap: float, lower: float, upper: float
-) -> list[float]:
-    """Move label positions apart to at least *min_gap*, in their price order.
-
-    Returns the positions in the order given. A pass upwards pushes each label
-    clear of the one below it; if that ran the top label off the axis, a pass
-    downwards pulls the stack back under *upper*. Labels already far apart do
-    not move.
-    """
-    if not positions:
-        return []
-    order = sorted(range(len(positions)), key=lambda index: positions[index])
-    placed = [positions[index] for index in order]
-    for index in range(1, len(placed)):
-        placed[index] = max(placed[index], placed[index - 1] + min_gap)
-    ceiling = upper - min_gap * 0.5
-    if placed[-1] > ceiling:
-        placed[-1] = ceiling
-        for index in range(len(placed) - 2, -1, -1):
-            placed[index] = min(placed[index], placed[index + 1] - min_gap)
-    floor = lower + min_gap * 0.5
-    if placed[0] < floor:
-        shift = floor - placed[0]
-        placed = [position + shift for position in placed]
-    result = [0.0] * len(positions)
-    for rank, index in enumerate(order):
-        result[index] = placed[rank]
-    return result
-
-
 def _draw_exit(price_axis, window, levels, exit_at, decimals, price_tag) -> None:
     """The dashed path from the entry (or its corner) to the exit bar."""
     color = TARGET_COLOR if exit_at.is_win(levels) else STOP_COLOR
@@ -536,7 +470,7 @@ def _draw_exit(price_axis, window, levels, exit_at, decimals, price_tag) -> None
     )
     price_axis.scatter([exit_index], [exit_at.price], marker="o", s=60, color=color, zorder=8)
     price_axis.annotate(
-        f"{exit_at.action.upper()} {_format_price(exit_at.price, decimals)}",
+        f"{exit_at.action.upper()} {format_price(exit_at.price, decimals)}",
         xy=(exit_index, exit_at.price),
         # Left of the marker: the exit bar is the last one drawn, so text to
         # its right would run into the price column.

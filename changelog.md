@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A forecast chart now carries the price column a position chart has.** Its
+  prices moved from the left-hand edge to the right, and over them sit the same
+  coloured tags: the drawn window's highest and lowest price in grey, the last
+  close in black, then every level the model named — a zone's near edge, a flat
+  line, and the price each arrow points to — in the colour it was drawn in. A
+  tick the column would print over goes blank, and levels a few points apart are
+  spread to a row each. The column itself is now one piece of shared code in
+  `qte_shared.price_column`, which both pictures call, so the two cannot drift
+  into looking like two products. See `docs/forecasts.md`.
 - **Position and forecast charts reach back over far more of the cached
   history.** A position chart now shows the six hundred bars before the entry on
   every timeframe, counted in bars rather than in wall-clock hours, so a weekend

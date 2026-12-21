@@ -174,6 +174,16 @@ Only a zone with a `label` is named on the picture. A model drawing many of them
 leave the label empty on the ones it is not reporting a number for: forty names stacked
 against the right-hand edge hide the one the reader was meant to see.
 
+**The price column.** Down the right-hand edge, the same column a position picture carries:
+the prices of the axis, and over them a coloured tag for every level the chart drew. The
+window's highest and lowest price go in grey, the last close in black, and then each level
+in the colour it was drawn in — a `zone` the model named at its near edge, a one-point
+`line`, and every `scenario` at the price its arrow points to. An arrow pointing at a band
+takes that tag, because the arrow is what the picture is about. A band with no `label` is
+not in the column, so the whole book of open levels can be drawn without filling it. A tick
+the column would print over goes blank, and two levels a few points apart are spread to one
+row each, so nothing is written twice over.
+
 ## When a model runs
 
 Every schedule is driven by a closing candle, never by a timer.

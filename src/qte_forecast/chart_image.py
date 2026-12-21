@@ -30,6 +30,14 @@ from qte_shared.forecasts import (
     ForecastResult,
 )
 from qte_shared.models import Candle
+from qte_shared.price_column import (
+    EXTREME_COLOR,
+    PriceTags,
+    draw_price_column,
+    label_gap,
+    price_decimals,
+    ticks_clear_of,
+)
 from qte_shared.timeframes import timeframe_seconds
 
 #: Candles shown: enough to see a move in, few enough to tell them apart.
@@ -66,6 +74,13 @@ HEADING_HEIGHT = 0.55
 #: Telegram scales a photo down to this many pixels on its longer side.
 LONGEST_SIDE = 2560
 SHARPEST_DPI = 125
+#: Inches kept to the right of the candles for the price column: the tick labels
+#: and the tags over them, as the position picture carries them. A fixed width
+#: rather than a share of the cell, because a price tag is the same size whether
+#: the chart beside it is a tall one of its own or one column of a board.
+PRICE_COLUMN = 0.66
+#: Most of a cell the column may take, so a narrow cell still shows candles.
+MOST_PRICE_COLUMN = 0.13
 
 Window = Sequence[Candle]
 
@@ -107,6 +122,7 @@ def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo =
     ]
     widest = max(max(column) for column in shown_counts)
     cell_width *= min(max(widest / CANDLES_PER_CELL, 1.0), MOST_CANDLES / CANDLES_PER_CELL)
+    price_column = min(PRICE_COLUMN / cell_width, MOST_PRICE_COLUMN)
     heading = HEADING_HEIGHT if len(columns) > 1 else 0.0
     width = cell_width * len(columns)
     height = cell_height * max(map(len, columns)) + heading
@@ -132,6 +148,7 @@ def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo =
                 answer,
                 display_zone,
                 shown_count=shown_counts[across][down],
+                price_column=price_column,
                 # The heading has said it already.
                 model_name="" if heading else answer.result.model,
                 caption_length=round(14.4 * cell_width),
@@ -148,6 +165,7 @@ def _draw_cell(
     display_zone: tzinfo,
     *,
     shown_count: int,
+    price_column: float,
     model_name: str,
     caption_length: int,
 ) -> None:
@@ -157,7 +175,12 @@ def _draw_cell(
     assert chart is not None
     shown = answer.candles[-shown_count:]
     axes = figure.add_axes(
-        (left + 0.075 * width, bottom + 0.075 * height, 0.905 * width, 0.775 * height)
+        (
+            left + 0.075 * width,
+            bottom + 0.075 * height,
+            (0.905 - price_column) * width,
+            0.775 * height,
+        )
     )
     _Drawing(axes, chart, answer.candles, shown_count, display_zone).draw(result)
     figure.text(
@@ -240,6 +263,10 @@ class _Drawing:
         self._edge = self._last + room
         #: Where an arrow ends when its model does not mind.
         self._reach = round(room * 0.4)
+        #: Levels to write against the price axis, in the order they were drawn.
+        #: A later one wins the number it shares with an earlier one, so an arrow
+        #: takes the colour from the band it points at.
+        self._tagged: list[tuple[float, str]] = []
 
     def draw(self, result: ForecastResult) -> None:
         self._frame(result.as_of)
@@ -251,6 +278,7 @@ class _Drawing:
         self._path()
         for scenario, color in zip(self._chart.scenarios, SCENARIO_COLORS, strict=False):
             self._scenario(scenario, color)
+        self._price_column()
 
     def _place_of(self, moment: datetime) -> int:
         """Where the candle open at *moment* is on the axis; negative left of the chart.
@@ -291,6 +319,9 @@ class _Drawing:
         for spine in axes.spines.values():
             spine.set_visible(False)
         axes.tick_params(length=0, labelsize=9.5, labelcolor=SECONDARY_INK)
+        # Prices on the right, where the position picture keeps them and where a
+        # reader's eye already is: beside the last candle, not behind the first.
+        axes.yaxis.tick_right()
         axes.yaxis.set_major_formatter("{x:,g}")
 
         ticks = sorted({0, last // 3, 2 * last // 3, last})
@@ -356,6 +387,11 @@ class _Drawing:
             self._axes.plot(
                 [since, self._edge], [near_edge] * 2, color=color, linewidth=1, zorder=1.3
             )
+            # Only a band the model named: a whole book of open levels would put
+            # forty tags down the column, and the ones with something to say
+            # about them would be lost among the rest.
+            if zone.label:
+                self._tagged.append((near_edge, color))
             self._level_label(zone.label, near_edge, is_above=is_above)
 
     def _level_label(self, written: str, price: float, *, is_above: bool) -> None:
@@ -387,6 +423,9 @@ class _Drawing:
         self._axes.plot(ends, prices, color=SECONDARY_INK, linewidth=1.3, dashes=(7, 4), zorder=2.5)
         is_above = prices[-1] >= self._close
         if len(line.points) == 1:
+            # A flat line is a level, so it belongs in the column; a sloped one is
+            # a trend, and the number it happens to end on is not a level at all.
+            self._tagged.append((prices[-1], SECONDARY_INK))
             self._level_label(line.label, prices[-1], is_above=is_above)
             return
         # Over the pattern, where the right-hand side stays free for the arrows.
@@ -456,6 +495,9 @@ class _Drawing:
 
     def _scenario(self, scenario: ChartScenario, color: str) -> None:
         tip = self._tip(scenario)
+        # Last, so where an arrow points at a band the column takes the arrow's
+        # colour: that is the level the picture is actually about.
+        self._tagged.append((scenario.price, color))
         self._axes.annotate(
             "",
             xy=tip,
@@ -488,6 +530,41 @@ class _Drawing:
                 fontsize=size,
                 fontweight=weight,
             )
+
+    # ── The price column ──────────────────────────────────────────────
+
+    def _price_column(self) -> None:
+        """Every level the chart drew, written again against the price axis.
+
+        The same column the position picture carries: the window's two extremes in
+        grey, the last close, then each level the model named, each in the colour
+        it was drawn in. A tick label the column would print over goes blank.
+        """
+        from matplotlib import ticker, transforms
+
+        axes = self._axes
+        highest = max(candle.high for candle in self._shown)
+        lowest = min(candle.low for candle in self._shown)
+        decimals = price_decimals([highest, lowest, *(price for price, _ in self._tagged)])
+        tags = PriceTags(decimals)
+        # The window's reach first, so a level the model named overwrites it where
+        # the two round to the same number: the named one has more to say.
+        tags.add(highest, EXTREME_COLOR)
+        tags.add(lowest, EXTREME_COLOR)
+        tags.add(self._close, INK)
+        for price, color in self._tagged:
+            tags.add(price, color)
+        gap = label_gap(axes)
+        positions = draw_price_column(
+            axes,
+            tags,
+            decimals=decimals,
+            value_transform=transforms.blended_transform_factory(axes.transAxes, axes.transData),
+            gap=gap,
+        )
+        axes.yaxis.set_major_formatter(
+            ticker.FuncFormatter(ticks_clear_of(positions, gap, lambda value: f"{value:,g}"))
+        )
 
     def _text(
         self, written: str, at: tuple[float, float], offset: tuple[float, float], **style: Any

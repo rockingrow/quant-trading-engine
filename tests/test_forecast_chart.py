@@ -6,15 +6,18 @@ import io
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from matplotlib.colors import to_rgba
 from matplotlib.figure import Figure
 from PIL import Image
 from pydantic import ValidationError
 
+from qte_forecast import chart_image
 from qte_forecast.chart_image import (
     LEAD_CANDLES,
     LONGEST_SIDE,
     MOST_CANDLES,
     MOST_ZONE_REACH,
+    SCENARIO_COLORS,
     _candles_to_show,
     _Drawing,
     _position,
@@ -24,6 +27,8 @@ from qte_forecast.chart_image import (
 from qte_forecast.model_runner import ModelAnswer
 from qte_shared.forecasts import ForecastChart, ForecastResult, ForecastState, ForecastTrigger
 from qte_shared.models import Candle
+from qte_shared.price_column import EXTREME_COLOR, draw_price_column
+from qte_strategy_engine import position_chart
 
 FIRST_OPEN = datetime(2026, 12, 1, tzinfo=UTC)
 HOUR = timedelta(hours=1)
@@ -254,6 +259,41 @@ def test_a_far_zone_does_not_flatten_the_candles_it_is_drawn_among():
     # The far band is drawn and clipped, not left holding the axis open.
     assert lowest > 11
     assert highest > 107 + room / 2
+
+
+def tags_of(chart: dict, bars: list[Candle]) -> dict[str, str]:
+    """The price column as written price to the colour it was written in."""
+    forecast = result(chart, bars)
+    assert forecast.chart is not None
+    drawing = _Drawing(Figure().add_subplot(), forecast.chart, bars, 90, UTC)
+    drawing.draw(forecast)
+    return {
+        written.get_text(): written.get_bbox_patch().get_facecolor()
+        for written in drawing._axes.texts
+        if written.get_bbox_patch() is not None
+    }
+
+
+def test_the_price_column_states_the_window_the_close_and_every_named_level():
+    bars = candles(200)
+    # The saw-tooth runs 99 to 107 and ends on a close of 104.
+    named = {"since": bars[-40].open_time, "price_low": 110, "price_high": 111, "label": "gap"}
+    unnamed = {"since": bars[-40].open_time, "price_low": 101, "price_high": 102.5}
+    chart = {"zones": [named, unnamed], "scenarios": [arrow(110)]}
+
+    tags = tags_of(chart, bars)
+
+    assert set(tags) == {"107.000", "99.000", "104.000", "110.000"}
+    # The arrow is drawn last, so the level it points at takes its colour, and a
+    # band the model did not name stays off the column.
+    assert tags["110.000"] == to_rgba(SCENARIO_COLORS[0])
+    assert tags["107.000"] == tags["99.000"] == to_rgba(EXTREME_COLOR)
+
+
+def test_the_price_column_is_the_same_one_the_position_picture_carries():
+    # Both charts call into qte_shared for it, so neither can drift on its own.
+    assert chart_image.draw_price_column is draw_price_column
+    assert position_chart.draw_price_column is draw_price_column
 
 
 def test_a_long_window_is_drawn_wider_rather_than_thinner():
