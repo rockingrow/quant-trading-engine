@@ -3,23 +3,34 @@
 A symbol has one picture in a message. With a single picture the text is its caption.
 With more, the text comes first and the pictures follow as an album replying to it: an
 album shows its captions one at a time, and eight of them would be eight notifications.
+
+Once a forecast has its answer, the same messages are edited: the picture is replaced,
+and the text shrinks to what each level did. Nobody is notified twice.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 from qte_shared import emoji_constants
 from qte_shared.config import settings
-from qte_shared.forecasts import ForecastResult, SymbolForecast
+from qte_shared.db.forecasts import StoredForecast, StoredMessage
+from qte_shared.forecasts import (
+    ForecastLine,
+    ForecastOutcome,
+    ForecastResult,
+    OutcomeState,
+    SymbolForecast,
+)
 from qte_shared.forecasts.rendering import display_moment, finding_rows
 from qte_shared.logging_setup import get_logger
 from qte_shared.notifications import (
     ChatTarget,
+    EditOutcome,
     SendReceipt,
     SendVerdict,
     TelegramSink,
@@ -167,6 +178,74 @@ class ForecastNotifier:
             )
         return delivery
 
+    async def refresh(
+        self, message: StoredMessage, pictures: Mapping[str, bytes | None]
+    ) -> tuple[dict[str, dict[str, Any]], bool]:
+        """Bring *message* up to date in every chat that has it.
+
+        *pictures* are the redrawn ones, by symbol; ``None`` leaves the one in the chat,
+        and a symbol that is not there could not be drawn this time. Returns the parts the
+        chats still hold, since a deleted one is not edited again, and whether nothing is
+        left to do.
+        """
+        said = [[message.forecasts[forecast_id] for forecast_id in body] for body in message.layout]
+        bodies = [format_review(forecasts) for forecasts in said]
+        caption = boxed(format_review(said[0], MAX_CAPTION_CHARS))
+        changed_bodies = {
+            place
+            for place, body in enumerate(message.layout)
+            if not set(body).isdisjoint(message.unshown)
+        }
+        redrawn = {escaped(symbol): image_png for symbol, image_png in pictures.items()}
+        changed_symbols = {
+            escaped(message.forecasts[forecast_id].result.symbol) for forecast_id in message.unshown
+        }
+        remaining: dict[str, dict[str, Any]] = {}
+        done = True
+        for chat, parts in message.receipts.items():
+            # ``<audience>:<chat>``, as the repository spells it.
+            [target] = parse_chat_targets(chat.partition(":")[2])
+            remaining[chat] = {}
+            for part_name, receipt in parts.items():
+                kind, _, named = part_name.partition(":")
+                message_ids = list(receipt["message_ids"])
+                symbols = named.split(",") if kind != "text" else [named]
+                if len(symbols) != len(message_ids):
+                    # Which of them arrived is unknown, so none can be told apart.
+                    continue
+                kept: list[str | None] = []
+                for symbol, message_id in zip(symbols, message_ids, strict=True):
+                    if message_id is None:
+                        outcome = None
+                    elif kind == "text":
+                        place = int(named) - 1
+                        if place not in changed_bodies:
+                            outcome = EditOutcome.OK
+                        else:
+                            outcome = await self._sink.edit_message(
+                                target, message_id, bodies[place]
+                            )
+                    elif symbol not in changed_symbols:
+                        outcome = EditOutcome.OK
+                    elif symbol not in redrawn:
+                        outcome = EditOutcome.FAILED
+                    elif (image_png := redrawn[symbol]) is not None:
+                        outcome = await self._sink.edit_photo(
+                            target,
+                            message_id,
+                            image_png,
+                            caption if kind == "photo" else symbol,
+                        )
+                    elif kind == "photo":
+                        outcome = await self._sink.edit_caption(target, message_id, caption)
+                    else:
+                        outcome = EditOutcome.OK
+                    done = done and outcome is not EditOutcome.FAILED
+                    is_gone = outcome is None or outcome is EditOutcome.MISSING
+                    kept.append(None if is_gone else message_id)
+                remaining[chat][part_name] = {**receipt, "message_ids": kept}
+        return remaining, done
+
     async def aclose(self) -> None:
         await self._sink.stop()
 
@@ -260,7 +339,16 @@ class _ChatMessage:
 
 
 def format_results(results: Sequence[ForecastResult]) -> list[str]:
+    """The texts of :func:`arranged_results`."""
+    return [body for body, _ in arranged_results(results)]
+
+
+def arranged_results(
+    results: Sequence[ForecastResult],
+) -> list[tuple[str, list[ForecastResult]]]:
     """One message of one model, split where it would be too long.
+
+    Each text comes with the results it is about, in the order it says them.
 
     A note every symbol carries word for word is about the model, so it is said once at
     the end of each message instead of under each symbol.
@@ -287,18 +375,78 @@ def format_results(results: Sequence[ForecastResult]) -> list[str]:
     room = MAX_BODY_CHARS - len(footer)
     title = f"{escaped(spoken[0].model)} · {escaped('/'.join(notes))}"
     header = f"{emoji_constants.BAR_CHART} {title}\n{DIVIDER}"
-    bodies: list[str] = []
+    bodies: list[tuple[str, list[ForecastResult]]] = []
     pending = ""
-    for result in spoken:
+    said_here: list[ForecastResult] = []
+    for answer in spoken:
+        result = answer
         if result.timeframe in shared_notes:
             result = result.model_copy(update={"note": ""})
         section = clipped(_section(result, names_timeframe=not is_one_timeframe), room)
         if pending and len(pending) + len(section) > room:
-            bodies.append(pending)
-            pending = ""
+            bodies.append((pending, said_here))
+            pending, said_here = "", []
+        said_here.append(answer)
         pending = f"{pending}\n\n{section}" if pending else section
-    bodies.append(pending)
-    return [f"{header}\n{body}{footer}" for body in bodies]
+    bodies.append((pending, said_here))
+    return [(f"{header}\n{body}{footer}", said) for body, said in bodies]
+
+
+_OUTCOME_MARKS = {
+    OutcomeState.REACHED: emoji_constants.FORECAST_REACHED,
+    OutcomeState.INVALIDATED: emoji_constants.FORECAST_INVALIDATED,
+    OutcomeState.EXPIRED: emoji_constants.FORECAST_EXPIRED,
+    OutcomeState.LOST: emoji_constants.FORECAST_LOST,
+}
+_OUTCOME_WORDS = {
+    OutcomeState.REACHED: "reached",
+    OutcomeState.INVALIDATED: "broken",
+    OutcomeState.EXPIRED: "expired",
+    OutcomeState.LOST: "no candles to tell",
+}
+
+
+def format_review(forecasts: Sequence[StoredForecast], limit: int = MAX_BODY_CHARS) -> str:
+    """One text of a message, once some of its forecasts have their answer.
+
+    The picture says what happened, so an answered forecast is one short row for each
+    level: no chance, no baseline, no note. One still open keeps its findings, but not
+    its note: the first message said a shared one once, and under every symbol it would
+    push the last of them out of the text.
+    """
+    timeframes = list(dict.fromkeys(entry.result.timeframe for entry in forecasts))
+    title = f"{forecasts[0].result.model} · {'/'.join(timeframes)}"
+    sections = [
+        _reviewed_section(entry, names_timeframe=len(timeframes) > 1)
+        if entry.is_answered
+        else _section(
+            entry.result.model_copy(update={"note": ""}), names_timeframe=len(timeframes) > 1
+        )
+        for entry in forecasts
+    ]
+    body = "\n\n".join(sections)
+    return clipped(f"{emoji_constants.BAR_CHART} {escaped(title)}\n{DIVIDER}\n{body}", limit)
+
+
+def _reviewed_section(forecast: StoredForecast, *, names_timeframe: bool) -> str:
+    result = forecast.result
+    title = f"{result.symbol} {result.timeframe}" if names_timeframe else result.symbol
+    rows = [
+        f" {_reviewed_row(line, outcome)}"
+        for line, outcome in zip(result.lines, forecast.outcomes, strict=True)
+        if line.target is not None
+    ]
+    return "\n".join([f"{escaped(title)} · {display_moment(result.as_of)}", *rows])
+
+
+def _reviewed_row(line: ForecastLine, outcome: ForecastOutcome | None) -> str:
+    label = escaped(line.label)
+    if outcome is None:
+        return f"{emoji_constants.FORECAST_OPEN} {label} · open"
+    said = _OUTCOME_WORDS[outcome.state]
+    if outcome.bars:
+        said += f" · {outcome.bars} bar{'' if outcome.bars == 1 else 's'}"
+    return f"{_OUTCOME_MARKS[outcome.state]} {label} · {said}"
 
 
 def _section(result: ForecastResult, *, names_timeframe: bool) -> str:
@@ -308,4 +456,10 @@ def _section(result: ForecastResult, *, names_timeframe: bool) -> str:
     return "\n".join([title, *(f" {row}" for row in finding_rows(result))])
 
 
-__all__ = ["ForecastDelivery", "ForecastNotifier", "format_results"]
+__all__ = [
+    "ForecastDelivery",
+    "ForecastNotifier",
+    "arranged_results",
+    "format_results",
+    "format_review",
+]

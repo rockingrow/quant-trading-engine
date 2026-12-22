@@ -3,7 +3,8 @@
 Only lifecycle breadcrumbs live here — every engine writes them, none of them
 owns the table. Tables that belong to one engine live with that engine:
 ``qte_strategy_engine.db`` owns ``signals``, ``qte_backtest.db`` owns the
-backtest tables.
+backtest tables. The forecasts are in :mod:`qte_shared.db.forecasts`: one service
+writes them and another reads them.
 """
 
 from __future__ import annotations

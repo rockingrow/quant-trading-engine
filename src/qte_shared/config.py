@@ -639,6 +639,9 @@ class ChartSettings(BaseSettings):
     export_png: bool = True
     png_dir: Path = REPO_ROOT / "data" / "chart_png"
     publish_to_broker: bool = True
+    #: Draw the forecasts alive on the symbol faintly behind the candles. What leaves
+    #: for a public chat carries only the models ``/broadcast`` makes public.
+    show_forecasts: bool = True
     reply_retry_seconds: float = Field(default=600.0, gt=0)
     queue_capacity: int = Field(default=200, gt=0)
     #: How long Redis keeps entry levels and photo ids. The signal audit can

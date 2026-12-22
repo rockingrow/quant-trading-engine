@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **A forecast is kept and followed until the market has answered it.** Every
+  scheduled forecast is stored in Postgres, graded at each close of its timeframe
+  and marked with how each of its lines ended: reached, invalidated or expired,
+  after how many bars, and how far price went both ways. The rule is the one the
+  model states in the new optional `target` of a line, so an outcome is the label
+  its training would have given it; `features` keeps what the model read. See
+  `docs/forecasts.md`.
+- **The message of a forecast shows what happened.** Once a level has its answer
+  the picture is replaced, in the private chats and the public channels, by one
+  that runs on past the forecast with the outcome marked, and the text shrinks to
+  a row for each level. Nothing new is posted.
+- **A position chart shows the forecasts alive on its symbol**, faintly behind the
+  candles and only as far as they were known at its last bar. The broker and the
+  broadcast chats get a picture with only the models `/broadcast` makes public.
+  `QTE_CHART__SHOW_FORECASTS=false` switches it off.
+
+### Changed
+
+- **The forecast container now holds the engine's Postgres login** and waits for
+  the migrations. Run `make db-upgrade`, then rebuild every service together: a
+  runner or a bot from before this version refuses a result that has a `target`.
+
 ## [1.1.0] - 2026-12-22
 
 ### Changed

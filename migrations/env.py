@@ -29,6 +29,7 @@ import qte_backtest.db.models  # noqa: F401,E402  (backtest_runs, backtest_trade
 
 # ── Model registration ────────────────────────────────────────────────
 # Imported for the side effect of registering tables on Base.metadata.
+import qte_shared.db.forecasts  # noqa: F401,E402  (shared: forecasts, forecast_messages)
 import qte_shared.db.models  # noqa: F401,E402  (shared: engine_events)
 import qte_strategy_engine.db.models  # noqa: F401,E402  (signals, open_positions)
 from qte_shared.config import settings

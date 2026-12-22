@@ -37,6 +37,8 @@ from datetime import UTC, datetime, timedelta, tzinfo
 
 from qte_shared import emoji_constants
 from qte_shared.chart_watermark import draw_watermark
+from qte_shared.forecasts.outcome import OutcomeState
+from qte_shared.forecasts.overlay import ForecastOverlay
 from qte_shared.models import Candle
 from qte_shared.price_column import (
     EXTREME_COLOR,
@@ -91,6 +93,19 @@ STOP_COLOR = "#d32f2f"
 TARGET_COLOR = "#2e9d4f"
 UP_COLOR = "#26a69a"
 DOWN_COLOR = "#ef5350"
+
+#: Forecasts are background: a colour no level of the trade uses, and little of it.
+FORECAST_COLOR = "#7e57c2"
+FORECAST_ALPHA = 0.45
+#: Small type needs a little more of it to be read at all.
+FORECAST_TEXT_ALPHA = 0.65
+#: Under the candles and the levels, over the grid.
+FORECAST_ZORDER = 0.6
+FORECAST_MARKS = {
+    OutcomeState.REACHED: "✓",
+    OutcomeState.INVALIDATED: "✗",
+    OutcomeState.EXPIRED: "–",
+}
 
 EXIT_MARKS = {
     "TP": emoji_constants.CHART_TARGET,
@@ -226,6 +241,7 @@ def render_position_chart(
     timeframe: str,
     levels: ChartLevels,
     exit_at: ChartExit | None = None,
+    forecasts: Sequence[ForecastOverlay] = (),
     display_zone: tzinfo = UTC,
     dpi: int = 110,
 ) -> bytes:
@@ -320,6 +336,8 @@ def render_position_chart(
             value_transform = transforms.blended_transform_factory(
                 price_axis.transAxes, price_axis.transData
             )
+
+            _draw_forecasts(price_axis, forecasts)
 
             axis_low, axis_high = price_axis.get_ylim()
             # The smallest gap two labels may sit apart, as a share of the price
@@ -453,6 +471,43 @@ def render_position_chart(
             return buffer.getvalue()
         finally:
             plt.close(figure)
+
+
+def _draw_forecasts(price_axis, forecasts: Sequence[ForecastOverlay]) -> None:
+    """Each forecast as a faint line, from where it was made to where it was settled.
+
+    They change nothing else on the picture: no tag in the price column, and the axis
+    keeps the range the trade gave it.
+    """
+    left_edge, right_edge = price_axis.get_xlim()
+    for overlay in forecasts:
+        starts = max(float(overlay.starts_bar), left_edge)
+        ends = right_edge if overlay.ends_bar is None else max(float(overlay.ends_bar), starts)
+        style = {"color": FORECAST_COLOR, "alpha": FORECAST_ALPHA, "zorder": FORECAST_ZORDER}
+        price_axis.plot(
+            [starts, ends],
+            [overlay.price_at(starts), overlay.price_at(ends)],
+            linewidth=1.1,
+            scalex=False,
+            scaley=False,
+            **style,
+        )
+        name = f"{overlay.model[:24]} {overlay.timeframe} {'↑' if overlay.is_up else '↓'}"
+        if overlay.state is not None:
+            name += FORECAST_MARKS.get(overlay.state, "")
+            price_axis.scatter([ends], [overlay.price_at(ends)], s=22, **style)
+        price_axis.annotate(
+            name,
+            xy=(ends, overlay.price_at(ends)),
+            xytext=(-3, 2),
+            textcoords="offset points",
+            ha="right",
+            va="bottom",
+            fontfamily="DejaVu Sans",
+            fontsize=7,
+            annotation_clip=True,
+            **{**style, "alpha": FORECAST_TEXT_ALPHA},
+        )
 
 
 def _draw_exit(price_axis, window, levels, exit_at, price_tag) -> None:
