@@ -94,7 +94,9 @@ holds the newest bar each pair was fed. Closes published while the runner was
 down or still starting are the bars newer than it, and the runner replays them
 once subscribed — deciding only on those that closed within
 `QTE_RUNNER__CATCH_UP_MAX_AGE`, because a late entry trades a price the backtest
-never saw. `qte:<namespace>:history:provider` names the feed that wrote the candle state:
+never saw. An entry is held to the shorter `QTE_RUNNER__ENTRY_MAX_AGE` as well,
+right before it is sent, because the broker refuses a late one without saying so.
+`qte:<namespace>:history:provider` names the feed that wrote the candle state:
 before anything reads it back, ingestion discards candle lists, open bars and
 staged closes that another provider wrote, that no provider was recorded for,
 or that are dated after now. Positions are never part of that discard.

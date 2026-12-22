@@ -201,6 +201,38 @@ seconds by default) measured against this field. A signal stamped with its bar's
 open time is already one whole timeframe old when it is published, so on M15 or
 slower it could never be replayed.
 
+### How old an entry may be
+
+The broker holds a new `LONG`/`SHORT` to a limit measured on this field. When it
+first handles one, a `timestamp` more than `SIGNAL_MAX_AGE_SECONDS` (60 by
+default, `0` off) from its own clock, in either direction, gets the signal stored
+as `REJECTED`. No worker sees it. The broker's operator channel is told, **the
+producer is not**: on the NATS transport the publish was already acked, so QTE
+would record `sent` and open a cycle no account holds.
+
+| | Held to the limit |
+| --- | --- |
+| Entry published on `SIGNALS.<strategy>` (the `nats` transport) | always |
+| Entry through `POST /secret/webhook` (the `http` transport) | only with the broker's `SIGNAL_MAX_AGE_GATES_WEBHOOK=true` |
+| Any close | never for its age, but refused when its cycle's entry was `REJECTED` |
+| `SIGNALS_DEMO.<strategy>` | never |
+
+So QTE refuses a late entry itself. `QTE_RUNNER__ENTRY_MAX_AGE` (45 seconds by
+default, `0` off) is checked right before the send, on both transports and in the
+paper book, whichever way the entry got there: a bar caught up after a restart, a
+delayed tick, or a `prepared` outbox row recovered later. A refused entry is a
+`failed` row whose error names its age, it opens no cycle, and the pair trades
+again on its next bar. A close is sent at any age.
+
+It is QTE's **copy of a number it cannot read**: keep it below the broker's limit,
+with room for the publish and the broker's queue, and change the two together.
+An ambiguous entry past it is not resent even inside
+`QTE_RUNNER__DELIVERY_RETRY_MAX_AGE`; its pair stays blocked for reconciliation,
+because the first attempt may have been taken.
+
+A replay decides every bar at its close and has no such delay, so an entry
+refused here is a trade the backtest took and live did not.
+
 ## The trade cycle
 
 **As many cycles per (strategy, symbol) as the strategy opens.** Nothing caps

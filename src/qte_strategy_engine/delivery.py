@@ -159,11 +159,19 @@ class DeliveryPipeline:
     async def send_staged_signal(
         self, signal: BrokerSignal, delivery_id: str, *, shadow: bool
     ) -> DeliveryResult | None:
-        """Record uncertainty before crossing the broker boundary."""
+        """Record uncertainty before crossing the broker boundary.
+
+        Every route to the broker passes here (a bar, a tick, a row the outbox
+        recovers), so this is where an entry too old to send is refused. The
+        paper book refuses it too, or it would hold cycles the live one does not.
+        """
         await self._hooks.check_ownership()
         await self._hooks.refresh_shadow_mode()
         if shadow != self._context.scope.is_paper:
             raise ValueError("Outbox execution mode does not match the state namespace")
+        refusal = self._refuse_late_entry(signal)
+        if refusal is not None:
+            return refusal
         if shadow:
             return DeliveryResult(
                 status=DeliveryStatus.SHADOW, transport=self._context.sink.transport
@@ -188,6 +196,35 @@ class DeliveryPipeline:
             return DeliveryResult(
                 status=DeliveryStatus.UNKNOWN, transport=self._context.sink.transport
             )
+
+    def _refuse_late_entry(self, signal: BrokerSignal) -> DeliveryResult | None:
+        """``failed`` for an entry past ``QTE_RUNNER__ENTRY_MAX_AGE``, else ``None``.
+
+        The broker drops such an entry without telling the producer, and then
+        drops the closes of its cycle. Sent anyway, it would be recorded as
+        ``sent`` and leave the runner managing a position no account holds.
+        Closes are never held to an age: they still have something to close.
+        """
+        longest_age = self._settings.entry_max_age
+        if longest_age <= 0 or not signal.position.action.is_entry:
+            return None
+        entry_age = (datetime.now(UTC) - signal.timestamp).total_seconds()
+        if entry_age <= longest_age:
+            return None
+        detail = (
+            f"entry is {entry_age:.1f}s old, past the {longest_age:g}s of QTE_RUNNER__ENTRY_MAX_AGE"
+        )
+        log.warning(
+            "Refused %s for %s %s uxid=%s: %s",
+            signal.position.action.value,
+            signal.strategy,
+            signal.symbol,
+            signal.signal_uxid,
+            detail,
+        )
+        return DeliveryResult(
+            status=DeliveryStatus.FAILED, transport=self._context.sink.transport, detail=detail
+        )
 
     async def finish_delivery(
         self,
