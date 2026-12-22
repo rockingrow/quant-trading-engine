@@ -34,7 +34,6 @@ import logging
 import random
 from collections.abc import Callable
 
-import nats.errors
 from nats.aio.msg import Msg
 from nats.js import api as js_api
 from nats.js.errors import NotFoundError
@@ -226,7 +225,11 @@ class IngesterBarFeed(LiveFeed):
                 messages = await subscription.fetch(
                     min(self._config.fetch_batch, room), timeout=self._config.fetch_timeout
                 )
-            except nats.errors.TimeoutError:
+            except TimeoutError:
+                # An idle window, not a failure. The built-in class on purpose:
+                # nats-py 2.15 and 2.16 raise it bare when the server's answer
+                # lands as the window ends, and it is the base of the library's
+                # own TimeoutError, so this covers every version.
                 continue
             for message in messages:
                 # Held first, acknowledged second: an ack that fails leaves a

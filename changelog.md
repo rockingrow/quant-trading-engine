@@ -37,6 +37,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the migrations. Run `make db-upgrade`, then rebuild every service together: a
   runner or a bot from before this version refuses a result that has a `target`.
 
+### Fixed
+
+- **An entry too old for the broker is no longer recorded as sent.** The broker
+  refuses a `LONG`/`SHORT` stamped more than 60 seconds from its clock and does
+  not tell the producer, while the runner could still send one decided up to 120
+  seconds after its bar closed, on a delayed tick, or from an outbox row recovered
+  later. It then managed a position no account held. An entry older than the new
+  `QTE_RUNNER__ENTRY_MAX_AGE` (45 seconds by default, `0` off) is now recorded as
+  `failed` with its age and opens no cycle, on both transports and in the paper
+  book. Closes go out at any age, and backtests are unchanged. If you changed the
+  broker's `SIGNAL_MAX_AGE_SECONDS`, keep this below it. See
+  `docs/broker-contract.md`.
+- **A quiet market no longer drops the MT5 ingester feed under older nats-py.**
+  Versions 2.15 and 2.16 end some idle fetches with Python's own `TimeoutError`,
+  which the feed took for a lost connection and reconnected, logging a drop with
+  no reason. The locked 2.17.0 no longer does this; the feed now accepts either.
+
 ## [1.1.0] - 2026-12-22
 
 ### Changed

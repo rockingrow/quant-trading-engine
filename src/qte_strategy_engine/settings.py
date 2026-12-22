@@ -61,7 +61,16 @@ class RunnerSettings(BaseSettings):
     #: Retry ambiguous live sends only inside a verified broker deduplication
     #: horizon. Zero requires operator reconciliation; never assume that an
     #: HTTP Idempotency-Key or a NATS message id is retained indefinitely.
+    #: An entry stops being resent at ``entry_max_age`` below, however long this is.
     delivery_retry_max_age: float = Field(default=0.0, ge=0)
+    #: Seconds after the moment an entry is stamped with (its bar's close, or its
+    #: tick) within which it may still be sent. An older one is recorded as
+    #: ``failed`` and opens no cycle; a close goes out at any age. It is QTE's
+    #: copy of a number it cannot read: the broker refuses an entry more than
+    #: ``SIGNAL_MAX_AGE_SECONDS`` (60 by default) from its clock and does not
+    #: tell the producer, so keep this below that limit, with room for the
+    #: publish and the broker's own queue. Zero turns the check off.
+    entry_max_age: float = Field(default=45.0, ge=0)
     #: Reconcile Redis history even if the last NATS close was lost entirely.
     history_sync_interval: float = Field(default=5.0, gt=0)
     #: Level for the ``numba`` logger tree, independent of QTE_LOG_LEVEL. JIT
@@ -71,7 +80,8 @@ class RunnerSettings(BaseSettings):
     #: Seconds after a bar closed within which the runner still decides on a
     #: close it missed — one published while it was down or still starting. An
     #: older missed bar joins the window as history only: an entry decided
-    #: minutes late would go out at a price the backtest never traded.
+    #: minutes late would go out at a price the backtest never traded. Longer
+    #: than ``entry_max_age`` on purpose: a close decided late is still sent.
     catch_up_max_age: float = Field(default=120.0, ge=0)
     #: Seconds between sweeps that flatten an open position whose strategy's
     #: declared weekend window has opened, with no candle close to trigger it.

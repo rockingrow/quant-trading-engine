@@ -35,6 +35,9 @@ def pytest_configure(config):
     # starts a Telegram notifier, and write PNGs into data/chart_png.
     isolated.setenv("QTE_CHART__ENABLED", "false")
     isolated.setenv("QTE_CHART__EXPORT_PNG", "false")
+    # Most delivery tests stamp their signals with a fixed calendar date, which
+    # the age limit on entries would refuse. tests/test_late_entries.py turns it on.
+    isolated.setenv("QTE_RUNNER__ENTRY_MAX_AGE", "0")
     isolated.setenv("QTE_MARKET_DATA__CONFIG_FILE", str(Path(directory.name) / "missing.toml"))
     isolated.setenv("QTE_ENGINE__MAPPING_FILE", str(Path(directory.name) / "mapping.toml"))
     isolated.setattr("dotenv.load_dotenv", lambda *arguments, **keywords: False)

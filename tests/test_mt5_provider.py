@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 import nats.errors
 import pytest
 from ingestion_support import bare_ingestion_service
-from nats.js.errors import NotFoundError
+from nats.js.errors import FetchTimeoutError, NotFoundError
 from pydantic import ValidationError
 
 from qte_ingestion.service import IngestionService
@@ -420,15 +420,20 @@ class FakeMessage:
 
 
 class FakePullSubscription:
-    def __init__(self, messages: list[FakeMessage]) -> None:
+    def __init__(
+        self,
+        messages: list[FakeMessage],
+        idle_error: type[Exception] = nats.errors.TimeoutError,
+    ) -> None:
         self.pending = list(messages)
+        self.idle_error = idle_error
         self.batches: list[int] = []
 
     async def fetch(self, batch: int = 1, timeout: float | None = 5) -> list[FakeMessage]:
         self.batches.append(batch)
         if not self.pending:
             await asyncio.sleep(0.01)
-            raise nats.errors.TimeoutError
+            raise self.idle_error
         taken, self.pending = self.pending[:batch], self.pending[batch:]
         return taken
 
@@ -560,6 +565,37 @@ async def test_a_full_queue_stops_the_pull_instead_of_refusing_what_it_took():
         await wait_until(lambda: feed.bars_delivered == 5)
     finally:
         await feed.stop()
+
+
+@pytest.mark.parametrize("idle_error", [TimeoutError, nats.errors.TimeoutError, FetchTimeoutError])
+async def test_an_idle_window_keeps_the_connection_whichever_timeout_it_raises(idle_error):
+    """nats-py 2.15 and 2.16 raise the bare built-in class on some idle windows.
+
+    It is not a subclass of the library's own, so it used to reach the reconnect
+    loop: a drop logged with no reason, and a new connection for a quiet market.
+    """
+    subscription = FakePullSubscription([], idle_error)
+    shared_bus = FakeBus(FakeJetStream(subscription))
+    connections: list[FakeBus] = []
+
+    def connect_once_more() -> FakeBus:
+        connections.append(shared_bus)
+        return shared_bus
+
+    async def engine(candle: Candle) -> None:
+        return None
+
+    bar_feed = IngesterBarFeed(
+        {"XAUUSD": ("M15",)}, engine, Mt5Settings(), bus_factory=connect_once_more
+    )
+    bar_feed.start()
+    try:
+        await wait_until(lambda: len(subscription.batches) >= 3)
+        subscription.pending.extend(bars(1))
+        await wait_until(lambda: bar_feed.bars_delivered == 1)
+        assert len(connections) == 1 and not shared_bus.closed
+    finally:
+        await bar_feed.stop()
 
 
 async def test_a_missing_stream_is_reported_not_created():
