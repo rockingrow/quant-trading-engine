@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The instructions for coding agents cost about half as many tokens.**
+  `AGENTS.md` and `CLAUDE.md` are loaded on every request, so they now hold only
+  what an agent would otherwise get wrong, with one list of the actions that need
+  the user's word. The table of which file owns what moved to the new
+  `docs/code-map.md`, which is searched when it is needed. No rule in `AUDIT.md`
+  changed, and an operator has nothing to do.
 - **The forecast container now holds the engine's Postgres login** and waits for
   the migrations. Run `make db-upgrade`, then rebuild every service together: a
   runner or a bot from before this version refuses a result that has a `target`.

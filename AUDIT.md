@@ -1,6 +1,6 @@
 # AUDIT.md — Engineering rules
 
-Binding on every contributor, human or agent. [CLAUDE.md](CLAUDE.md) carries a
+Binding on every contributor, human or agent. [AGENTS.md](AGENTS.md) carries a
 digest of these rules into every session; this file is the authority. Read the
 relevant rule before you commit, open a PR, or write out a report.
 

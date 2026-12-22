@@ -209,7 +209,8 @@ Everything beyond the quick start lives under [`docs/`](docs/).
 
 | Document | What is inside |
 | --- | --- |
-| [Architecture notes](docs/architecture.md) | Twenty "Why X" sections on decisions that are easy to reverse by accident |
+| [Architecture notes](docs/architecture.md) | "Why X" sections on decisions that are easy to reverse by accident |
+| [Code map](docs/code-map.md) | Which file owns each concept, command and setting |
 | [Broker contract](docs/broker-contract.md) | Every `WebhookPayload` field, sizing, the trade cycle, the two transports |
 | [Backtest report](docs/backtest-report.md) | The JSON schema, R-multiples, MAE/MFE and the diagnostics rule table |
 | [State isolation](docs/state-isolation.md) | Paper, live and dev namespaces, and moving an existing deployment between them |
