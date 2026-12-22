@@ -21,6 +21,11 @@ The same image goes three ways, each independently switchable
 3. **disk** — a copy in ``data/chart_png/`` named
    ``<symbol>_<timeframe>_<signal_uxid>_<timestamp>.png``.
 
+Behind the candles sit the forecasts alive on the symbol
+(``QTE_CHART__SHOW_FORECASTS``). The broker and the broadcast chats are public, and a
+model is private until ``/broadcast`` names it, so they get a picture of their own
+whenever the two would differ.
+
 **Nothing here is on the trade path.** :meth:`PositionChartNotifier.note` is
 synchronous and cannot block or raise; one worker drains a bounded queue, the
 render runs in a thread, and a full queue drops the chart, never the signal.
@@ -60,16 +65,20 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 from qte_shared.bus import NatsBus, Subjects
 from qte_shared.cache.redis_state import RedisState
 from qte_shared.config import settings
+from qte_shared.db.forecasts import ForecastRepository
+from qte_shared.forecasts.broadcast import FORECAST_BROADCAST_FLAG, ForecastBroadcast
+from qte_shared.forecasts.overlay import ForecastOverlay, limited, place_forecasts
 from qte_shared.logging_setup import get_logger
-from qte_shared.models import TERMINAL_ACTIONS, UXID_PATTERN, SignalAction
+from qte_shared.models import TERMINAL_ACTIONS, UXID_PATTERN, Candle, SignalAction
 from qte_shared.notifications.telegram_sink import ChatTarget, EditOutcome, TelegramSink, escaped
 from qte_shared.price_column import price_decimals
-from qte_shared.timeframes import normalize_timeframe
+from qte_shared.timeframes import bucket_close, normalize_timeframe
 from qte_strategy_engine.db.repository import SignalRepository, TelegramCycleRepository
 from qte_strategy_engine.delivery_status import AMBIGUOUS, LIVE, DeliveryStatus
 from qte_strategy_engine.position_chart import (
     ChartExit,
     ChartLevels,
+    ChartWindow,
     charts_available,
     render_position_chart,
     select_window,
@@ -83,6 +92,10 @@ CHART_KIND_EXIT = "exit"
 BRACKET_SOURCE = "bracket"
 #: Version of the ``CHARTS.<strategy>`` envelope. The broker refuses others.
 CHART_SCHEMA_VERSION = 1
+#: The audience of the lifecycle message that anyone may be reading.
+PUBLIC_AUDIENCE = "broadcast"
+#: Seconds a chart waits for the forecasts before it is drawn without them.
+FORECAST_TIMEOUT = 2.0
 #: Back-off between attempts to reply, in seconds; the last value repeats.
 RETRY_DELAYS: tuple[float, ...] = (2.0, 4.0, 8.0, 15.0, 30.0)
 
@@ -165,7 +178,7 @@ def broker_chart_envelope(delivery: ChartDelivery, *, demo: bool = False) -> dic
         # it did not write.
         "caption": plain_caption(delivery.caption),
         "demo": demo,
-        "image_png": base64.b64encode(delivery.image_png).decode("ascii"),
+        "image_png": base64.b64encode(delivery.image_for(PUBLIC_AUDIENCE)).decode("ascii"),
     }
     if delivery.exit_at:
         envelope["exit_at"] = delivery.exit_at.exit_time.astimezone(UTC).isoformat()
@@ -189,6 +202,13 @@ class ChartDelivery:
     exit_at: ChartExit | None = None
     #: ``(audience, chat)`` pairs not served yet; a retry only touches these.
     pending: set[tuple[str, ChatTarget]] = field(default_factory=set)
+    #: The picture for anyone outside, when it may not show what ``image_png`` does.
+    public_png: bytes | None = None
+
+    def image_for(self, audience: str) -> bytes:
+        if audience == PUBLIC_AUDIENCE and self.public_png is not None:
+            return self.public_png
+        return self.image_png
 
     @property
     def cycle_key(self) -> tuple[str, str, str]:
@@ -220,6 +240,7 @@ class PositionChartNotifier:
         state: RedisState | None = None,
         signals: SignalRepository | None = None,
         broker_bus: NatsBus | None = None,
+        forecasts: ForecastRepository | None = None,
         renderer: Callable[..., bytes] = render_position_chart,
         retry_delays: tuple[float, ...] = RETRY_DELAYS,
     ) -> None:
@@ -229,6 +250,7 @@ class PositionChartNotifier:
         self._state = state or RedisState()
         self._signals = signals or SignalRepository()
         self._broker_bus = broker_bus
+        self._forecasts = forecasts
         self._broker_lock = asyncio.Lock()
         self._listening = False
         self._renderer = renderer
@@ -409,16 +431,23 @@ class PositionChartNotifier:
                 log.warning("No cached bars at the chart close for %s %s", symbol, timeframe)
                 return None
         window = select_window(candles, timeframe, levels, exit_at)
-        image_png = await asyncio.to_thread(
-            self._renderer,
-            window,
-            symbol=symbol,
-            timeframe=timeframe,
-            levels=levels,
-            exit_at=exit_at,
-            display_zone=settings.telegram.display_zone,
-            dpi=settings.chart.dpi,
-        )
+        shown, public = await self._overlays(symbol, timeframe, candles, window)
+
+        async def drawn(overlays: tuple[ForecastOverlay, ...]) -> bytes:
+            return await asyncio.to_thread(
+                self._renderer,
+                window,
+                symbol=symbol,
+                timeframe=timeframe,
+                levels=levels,
+                exit_at=exit_at,
+                forecasts=overlays,
+                display_zone=settings.telegram.display_zone,
+                dpi=settings.chart.dpi,
+            )
+
+        image_png = await drawn(shown)
+        public_png = None if public == shown else await drawn(public)
         return ChartDelivery(
             strategy=chart_event["strategy"],
             symbol=symbol,
@@ -427,10 +456,52 @@ class PositionChartNotifier:
             kind=CHART_KIND_EXIT if exit_at else CHART_KIND_ENTRY,
             action=str(chart_event.get("action")),
             image_png=image_png,
+            public_png=public_png,
             caption=chart_caption(symbol, timeframe, levels, exit_at),
             created_at=datetime.now(UTC),
             exit_at=exit_at,
         )
+
+    async def _overlays(
+        self, symbol: str, timeframe: str, candles: list[Candle], window: ChartWindow
+    ) -> tuple[tuple[ForecastOverlay, ...], tuple[ForecastOverlay, ...]]:
+        """The forecasts to draw for the operator, and those anyone may see.
+
+        Neither when they cannot be read: the trade is what the picture is about.
+        """
+        if not settings.chart.show_forecasts:
+            return (), ()
+        try:
+            async with asyncio.timeout(FORECAST_TIMEOUT):
+                if self._forecasts is None:
+                    self._forecasts = ForecastRepository()
+                shown = window.candles
+                stored = await self._forecasts.visible(
+                    symbol,
+                    shown[0].open_time,
+                    bucket_close(shown[-1].open_time, timeframe),
+                )
+                if not stored:
+                    return (), ()
+                ordered = sorted(candles, key=lambda candle: candle.open_time)
+                first_shown = ordered.index(shown[0])
+                placed = place_forecasts(
+                    stored,
+                    ordered,
+                    timeframe,
+                    first_shown=first_shown,
+                    last_shown=first_shown + len(shown) - 1,
+                    price_low=min(candle.low for candle in shown),
+                    price_high=max(candle.high for candle in shown),
+                )
+                broadcast = ForecastBroadcast.from_payload(
+                    await self._state.get_flag(FORECAST_BROADCAST_FLAG, None)
+                )
+        except Exception as failure:  # noqa: BLE001 - the chart is drawn without them
+            log.warning("Could not read the forecasts for the %s chart: %r", symbol, failure)
+            return (), ()
+        public_models = {entry.model for entry in placed if broadcast.allows(entry.model)}
+        return limited(placed), limited(placed, public_models)
 
     # ── Broker ────────────────────────────────────────────────────────
 
@@ -606,7 +677,7 @@ class PositionChartNotifier:
                 photo_id = await self._state.client.hget(photos_key, stored_key)
                 if photo_id:
                     outcome = await self._sink.edit_photo(
-                        target, str(photo_id), delivery.image_png, delivery.caption
+                        target, str(photo_id), delivery.image_for(audience), delivery.caption
                     )
                     if outcome is EditOutcome.OK:
                         delivery.pending.discard((audience, target))
@@ -614,7 +685,7 @@ class PositionChartNotifier:
                     if outcome is EditOutcome.FAILED:
                         continue
             sent_id = await self._sink.send_photo(
-                target, delivery.image_png, delivery.caption, reply_to_message_id=text_id
+                target, delivery.image_for(audience), delivery.caption, reply_to_message_id=text_id
             )
             if sent_id is None:
                 continue

@@ -3,8 +3,9 @@
 `qte-forecast` runs private forecast models the way the strategy runner runs
 private strategies: they are mounted in the git-ignored `__forecasts__/`, loaded
 by path, and fed closed candles. It sends messages and never orders — it has no
-path to the broker, owns no table and holds no position, so it can be stopped
-and started at any moment.
+path to the broker and holds no position, so it can be stopped and started at any
+moment. What it forecast, and [how each one ended](#what-becomes-of-a-forecast), it
+keeps in Postgres.
 
 ## Switching it on
 
@@ -81,9 +82,10 @@ because of it. [`examples/__forecasts__/inside_bar`](../examples/__forecasts__/i
 carries an example.
 
 The container runs somebody's model beside a live book, so it gets 512 MB, one CPU, a
-read-only mount and no credential it does not use: the broker, the bot, the vendor and
-Postgres are blanked in `docker-compose.yml`. It does hold the NATS token and the
-notification bot's, so mount only repositories you trust, as with strategies.
+read-only mount and no credential it does not use: the broker, the bot and the vendor are
+blanked in `docker-compose.yml`. It does hold the NATS token, the notification bot's and
+**the engine's own Postgres login**, which can read and write the trade tables as well as
+the forecasts. So mount only repositories you trust, as with strategies.
 
 `make status` shows a line for it while it is switched on: a warning when it does not
 answer, never a failure.
@@ -127,6 +129,7 @@ class WeeklyGap(ForecastBase):
   the easy way, and a class of the same shape works without importing the engine.
 - A line that states a `probability` must state its `baseline`: the same number for
   any price level at the same distance. One without the other is refused.
+- A line may state its `target`, which is how it gets [graded](#what-becomes-of-a-forecast).
 - A report may carry a `chart`, described below. The service draws it.
 - Do not name the repository's own package `qte_forecast`. That is this service.
 
@@ -337,6 +340,101 @@ the grouping window for daily and weekly runs.
 
 A model that raises, returns something unreadable or overruns its time logs an error and
 costs the others nothing. A daily or weekly model that failed is tried again after a restart.
+
+## What becomes of a forecast
+
+Every scheduled forecast with something to say is stored in the table `forecasts` before it
+is sent. From then on each close of its timeframe grades it, until every line has an answer.
+A `/forecast` asked by hand is not stored: its parameters are anybody's, and asking twice
+would count twice.
+
+### Saying what would make it true
+
+Only the model knows the question it was trained on, so it states it with the line:
+
+```python
+{
+    "label": "Double top",
+    "direction": "DOWN",
+    "probability": 0.60, "baseline": 0.58,
+    "target": {
+        "price": 3615.94,        # the level at the as_of bar
+        "slope_per_bar": 0.0,    # what it gains with every later bar
+        "basis": "close",        # "close" beyond it, or "touch" it
+        "limit": 3704.78,        # traded beyond first: the answer is no
+        "horizon_bars": 200,     # after this many bars: the answer is no
+    },
+    "features": {"log_neckline": -0.21},  # optional: what the model read
+}
+```
+
+| Outcome | Meaning | Label |
+| --- | --- | --- |
+| `REACHED` | the target was met | 1 |
+| `INVALIDATED` | the limit was traded beyond first; a bar that did both counts here, and is marked `is_ambiguous` | 0 |
+| `EXPIRED` | neither, in `horizon_bars` | 0 |
+| `LOST` | the candles that would tell are gone | none: leave it out |
+
+Each line is graded on its own, so a forecast of two levels is `COMPLETED` when both have an
+answer. A line with no `target` is never graded, and a forecast with none is `UNSCORED`. A
+grade is worked out from the first bar after the forecast every time, so a restart, a repeated
+close and a backfill all give the same one. Keep `QTE_REDIS__CANDLE_HISTORY` above the longest
+horizon plus the window a chart shows. A forecast stays followed when its model is unmounted.
+
+An answer is final, so it waits up to a day when bars before it look missing: the market traded
+at that hour a week earlier, and the vendor may still fill the gap. After that the bars there
+are decide, which is also how a holiday is graded.
+
+### In the chat
+
+When a line gets its answer the message that made it is edited, in the private chats and the
+public channels alike. Nothing new is posted.
+
+- The picture is drawn again with the candles that followed. The old arrows fade, a dot marks
+  where each level was settled and a word says how.
+- The text shrinks to a row for each level. The chances, the baselines and the note go. In a
+  message about several symbols, those still open keep their findings.
+- When Redis no longer holds the candle a forecast was made on, the picture stays as it was
+  and only the text changes.
+
+An edit Telegram puts off is tried again at a later close, at least ten minutes on and twelve
+times at most; a deleted
+message is left alone. With the database down forecasts still go out, and one that could not
+be stored is logged as an error and never graded.
+
+### On a trade's chart
+
+The [position chart](telegram.md) draws the forecasts alive on its symbol faintly behind the
+candles, whatever their timeframe: a level from the bar it was made on to the bar it was
+settled on, or to the edge while it is open. The same level forecast day after day is one
+line, and six are drawn at most, the newest first. Only what was known at the last bar of the
+picture is on it. `QTE_CHART__SHOW_FORECASTS=false` switches it off.
+
+That picture also goes to the broker and the broadcast chats. There it carries only the models
+`/broadcast` posts publicly, and none while the switch is off.
+
+### Training on it
+
+```sql
+SELECT model, symbol, timeframe, as_of,
+       line ->> 'direction'                       AS direction,
+       (line ->> 'probability')::float            AS probability,
+       line -> 'features'                         AS features,
+       (outcome ->> 'state' = 'REACHED')::int     AS answer,
+       (outcome ->> 'settled_at')::timestamptz    AS settled_at,
+       (outcome ->> 'bars')::int                  AS bars,
+       (outcome ->> 'favourable')::float          AS favourable,
+       (outcome ->> 'adverse')::float             AS adverse
+FROM forecasts,
+     jsonb_array_elements(result -> 'lines') WITH ORDINALITY AS lines (line, place),
+     LATERAL (SELECT outcomes -> (place::int - 1) AS outcome) AS answers
+WHERE namespace = 'prod:live:mt5'
+  AND outcome ->> 'state' IN ('REACHED', 'INVALIDATED', 'EXPIRED');
+```
+
+Split by `settled_at`, not by `as_of`, or a fold is trained on answers it could not have had.
+Two things to remember: a level forecast every day is several rows about one event, and a model
+that reports only above a threshold (`min_probability`) leaves the rest out of the table.
 
 ## Broadcasting to public channels
 

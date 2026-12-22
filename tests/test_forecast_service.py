@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from fakeredis.aioredis import FakeRedis
+from test_database_namespaces import MemoryDatabase
 
 from qte_forecast import main
 from qte_forecast.forecast_loader import ForecastModel
@@ -23,6 +24,7 @@ from qte_forecast.settings import ForecastSettings
 from qte_forecast.telegram import ForecastDelivery, ForecastNotifier, format_results
 from qte_shared.cache import RedisState
 from qte_shared.config import REPO_ROOT, settings
+from qte_shared.db.forecasts import ForecastRepository
 from qte_shared.forecasts import (
     ForecastLine,
     ForecastResult,
@@ -149,7 +151,15 @@ class ClockedService(ForecastService):
     """A service on a clock the test moves, and no waiting for other symbols."""
 
     def __init__(
-        self, state, private_models, *, notifier=None, now=MONDAY, feeds=FEEDS, **overrides
+        self,
+        state,
+        private_models,
+        *,
+        notifier=None,
+        now=MONDAY,
+        feeds=FEEDS,
+        database=None,
+        **overrides,
     ):
         self.now = now
         overrides = {"group_seconds": 0.0, "model_timeout": 5.0, **overrides}
@@ -166,6 +176,7 @@ class ClockedService(ForecastService):
             state=state,
             notifier=notifier or FakeNotifier(),
             service_settings=ForecastSettings(**overrides),
+            repository=ForecastRepository(database or MemoryDatabase()),
             clock=lambda: self.now,
         )
 

@@ -104,6 +104,10 @@ that is ready before its message waits and retries
 (`QTE_CHART__REPLY_RETRY_SECONDS`). The runner image needs the `charts` extra
 (mplfinance). Settings: `QTE_CHART__*` in `.env.example`.
 
+The forecasts alive on the symbol are drawn faintly behind the candles
+(`QTE_CHART__SHOW_FORECASTS`); the broadcast chats and the broker see only the models
+`/broadcast` makes public. See [forecasts](forecasts.md#on-a-trades-chart).
+
 `make demo-chart` fakes a position over synthetic bars and sends both charts
 everywhere a real cycle's go — the PNGs, a DEMO card in QTE's chats with the
 entry chart replied and then replaced, and the cycle on the broker's

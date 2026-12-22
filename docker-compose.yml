@@ -323,12 +323,14 @@ services:
   #
   # Opt in with QTE_FORECAST__ENABLED=true in .env, which puts the `forecast`
   # profile on the compose calls the Makefile builds. Nothing depends on this
-  # service, and it waits for neither Postgres nor the migrations: it reads
-  # candles from Redis and NATS and owns no table.
+  # service. It waits for the migrations, because every forecast it makes is
+  # kept in Postgres with how it ended.
   #
   # It runs somebody's model beside a live book, so it is fenced in twice. The
   # credentials it has no use for are blanked here, because env_file would
-  # otherwise hand it the whole .env -- the broker's first of all. And it has a
+  # otherwise hand it the whole .env -- the broker's first of all. The database
+  # login is the engine's own, so a model could read the trades with it: mount
+  # only repositories you trust. And it has a
   # memory and CPU ceiling, so a model that runs away is killed on its own
   # instead of starving the runner.
   #
@@ -347,8 +349,7 @@ services:
       QTE_BOT__TELEGRAM_TOKEN: ""
       QTE_DATA_PROVIDER_API_KEY: ""
       QTE_MT5__NATS_TOKEN: ""
-      QTE_POSTGRES__DSN: ""
-      QTE_POSTGRES__PASSWORD: ""
+      # The database login it does use reaches it as QTE_POSTGRES__*, set above.
       POSTGRES_PASSWORD: ""
       QTE_CONTAINER_POSTGRES_DSN: ""
       TAILSCALE_AUTHKEY: ""
@@ -367,6 +368,8 @@ services:
     depends_on:
       redis-cache: {condition: service_healthy}
       nats: {condition: service_started}
+      postgres-audit: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
     mem_limit: 512m
     cpus: 1.0
 

@@ -187,6 +187,8 @@ def _event(action: str, price: float, bar_index: int, *, delivery_status: str = 
 def chart_settings(monkeypatch, tmp_path):
     monkeypatch.setattr(settings.chart, "enabled", True)
     monkeypatch.setattr(settings.chart, "export_png", False)
+    # The tests about them switch it on, with a repository of their own.
+    monkeypatch.setattr(settings.chart, "show_forecasts", False)
     monkeypatch.setattr(settings.chart, "publish_to_broker", True)
     monkeypatch.setattr(settings.chart, "png_dir", tmp_path)
     monkeypatch.setattr(settings.chart, "reply_retry_seconds", 5.0)
@@ -634,6 +636,7 @@ async def test_sink_uploads_a_reply_and_replaces_media(monkeypatch):
 
     photo_id = await sink.send_photo(PRIVATE_CHAT, FAKE_PNG, "<b>c</b>", reply_to_message_id="77")
     outcome = await sink.edit_photo(PRIVATE_CHAT, "901", FAKE_PNG, "closed")
+    recaptioned = await sink.edit_caption(PRIVATE_CHAT, "901", "<b>done</b>")
     await sink.stop()
 
     assert photo_id == "901"
@@ -644,6 +647,14 @@ async def test_sink_uploads_a_reply_and_replaces_media(monkeypatch):
     assert b"924584" in body  # the forum topic
     assert requests[1].url.path.endswith("/editMessageMedia")
     assert b"attach://chart" in requests[1].content
+    assert recaptioned is EditOutcome.OK
+    assert requests[2].url.path.endswith("/editMessageCaption")
+    assert json.loads(requests[2].content) == {
+        "chat_id": PRIVATE_CHAT.chat_id,
+        "message_id": "901",
+        "caption": "<b>done</b>",
+        "parse_mode": "HTML",
+    }
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@ from qte_forecast.forecast_loader import ForecastModel
 from qte_forecast.forecast_plan import ForecastSeries
 from qte_shared.forecasts import (
     ForecastContext,
+    ForecastOutcome,
     ForecastReport,
     ForecastResult,
     ForecastState,
@@ -33,6 +34,9 @@ class ModelAnswer(NamedTuple):
 
     result: ForecastResult
     candles: Sequence[Candle]
+    #: How each line ended, once a forecast is looked at again. The candles then run on
+    #: past ``result.as_of``; empty, they end there.
+    outcomes: Sequence[ForecastOutcome | None] = ()
 
 
 class ModelRunner:

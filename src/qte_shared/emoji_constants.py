@@ -86,6 +86,14 @@ PACKAGE: str = _glyph("package")
 PAUSED: str = _glyph("pause_button")
 RESUMED: str = _glyph("play_button")
 
+# ── Forecast outcomes ─────────────────────────────────────────────────────
+# How a line of a forecast ended, in the message that made it.
+FORECAST_REACHED: str = _glyph("check_mark_button")
+FORECAST_INVALIDATED: str = _glyph("cross_mark")
+FORECAST_EXPIRED: str = _glyph("alarm_clock")
+FORECAST_LOST: str = _glyph("warning")
+FORECAST_OPEN: str = _glyph("hourglass_not_done")
+
 # ── Backtest report badges ────────────────────────────────────────────────
 # Diagnostic severities in the HTML dashboard, read at a glance down a column.
 BADGE_CRITICAL: str = _glyph("red_circle")

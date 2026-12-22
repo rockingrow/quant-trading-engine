@@ -1,17 +1,20 @@
 """The ``qte-forecast`` service: closed candles in, forecasts out.
 
-    NATS candle.closed → due? → model.forecast(window from Redis) → Telegram
+    NATS candle.closed → open forecasts graded → Postgres → Telegram (edited)
+                       → due? → model.forecast(window from Redis) → Postgres, Telegram
                                                                   → Redis (latest)
 
-Three things differ from the strategy runner, each because nothing here trades:
+Two things differ from the strategy runner, each because nothing here trades:
 
 * **No candle buffer.** Ingestion stores a close in Redis before publishing it,
   so the window is read there at the moment it is needed. A backfill or a repair
   is picked up by the next run with nothing to merge.
 * **No ownership claim.** Two processes would send a message twice, which is not
   worth a claim an operator has to clear after a crash.
-* **No Postgres.** A scheduled run leaves its latest result and a mark of which
-  occurrence it answered in Redis; any older one can be recomputed from candles.
+
+Postgres holds every scheduled forecast and how it ended (:mod:`qte_forecast.review`).
+It is a record and not a gate: with the database down a forecast still goes out, and
+which occurrence was answered is a mark in Redis.
 
 The mark is written once the message has gone out. A crash in between repeats a
 message; the other order would lose one.
@@ -42,13 +45,15 @@ from qte_forecast.forecast_plan import (
 )
 from qte_forecast.model_runner import ModelAnswer, ModelRunner
 from qte_forecast.parameters import resolve_parameters
+from qte_forecast.review import ForecastReview
 from qte_forecast.schedule import CANDLE_CLOSE
 from qte_forecast.settings import ForecastSettings, forecast_settings
-from qte_forecast.telegram import ForecastNotifier
+from qte_forecast.telegram import ForecastDelivery, ForecastNotifier, arranged_results
 from qte_shared.bus import NatsBus, Subjects
 from qte_shared.bus.control_router import ControlRouter
 from qte_shared.cache import RedisState
 from qte_shared.config import market_data_plan, settings
+from qte_shared.db.forecasts import ForecastRepository
 from qte_shared.forecasts import (
     ForecastState,
     ForecastTrigger,
@@ -134,6 +139,7 @@ class ForecastService:
         state: RedisState | None = None,
         notifier: ForecastNotifier | None = None,
         service_settings: ForecastSettings | None = None,
+        repository: ForecastRepository | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._settings = service_settings or forecast_settings
@@ -150,6 +156,13 @@ class ForecastService:
         self._scope = settings.state_scope
         self._runner = ModelRunner(self._settings.model_timeout)
         self._digest = ForecastDigest(self._deliver, group_seconds=self._settings.group_seconds)
+        self.review = ForecastReview(
+            repository or ForecastRepository(),
+            self.notifier,
+            read_candles=self._candles_since,
+            draw=self._drawn,
+            clock=clock,
+        )
         self._router = self._build_router()
         #: One model at a time, scheduled or asked for: forecasts share a small
         #: host with the process that trades.
@@ -159,6 +172,8 @@ class ForecastService:
         self._answered: dict[RunKey, datetime] = {}
         #: Control requests being answered.
         self._requests: set[asyncio.Task[None]] = set()
+        #: Series followed only because a forecast on them is still open.
+        self._reviewed_only: list[ForecastSeries] = []
         self._started_at = clock()
         self._stopping = asyncio.Event()
         self._cleaned = False
@@ -188,7 +203,14 @@ class ForecastService:
         await self.bus.connect()
         self.bus.on_reconnect(self.catch_up)
         await self.bus.subscribe(self.subjects.forecast_control(), self._on_control_message)
-        for series in self._series_in_use():
+        # A forecast outlives the configuration it was made under: a series no model
+        # runs on any more is still followed until its forecasts have their answer.
+        self._reviewed_only = [
+            series
+            for series in await self.review.open_series()
+            if series not in self._series_in_use()
+        ]
+        for series in [*self._series_in_use(), *self._reviewed_only]:
             await self.bus.subscribe(
                 self.subjects.candle_closed(series.symbol, series.timeframe),
                 self._on_candle_message,
@@ -242,6 +264,7 @@ class ForecastService:
             # and marked in Redis, before either of those goes away.
             self.bus.close,
             self._digest.close,
+            self.review.close,
             self.status.announce_stopped,
             self.status.aclose,
             self.notifier.aclose,
@@ -290,11 +313,12 @@ class ForecastService:
         await self.on_candle(event.candle)
 
     async def on_candle(self, candle: Candle) -> None:
-        """Run every model that is due on this close."""
+        """Grade what this close may have settled, then run every model due on it."""
         series = ForecastSeries(candle.symbol, normalize_timeframe(candle.timeframe))
         if not _has_closed(candle, series.timeframe, self._clock() + CLOCK_TOLERANCE):
             log.warning("Ignored an ineligible close for %s", series)
             return
+        await self.review.look(series, candle)
         for planned in self.planned:
             if series in planned.series and not self._stopping.is_set():
                 try:
@@ -315,7 +339,7 @@ class ForecastService:
         NATS drop not cost the close published meanwhile. An occurrence already
         answered, or too old to matter, is left alone.
         """
-        for series in self._series_in_use():
+        for series in [*self._series_in_use(), *self._reviewed_only]:
             try:
                 for newest in await self._closed_candles(series, 1):
                     await self.on_candle(newest)
@@ -391,6 +415,9 @@ class ForecastService:
             answers,
             key=lambda entry: (entry.result.symbol, -timeframe_seconds(entry.result.timeframe)),
         )
+        # Before it is sent, so that a crash in the middle cannot lose the forecast.
+        layout = [said for _, said in arranged_results([answer.result for answer in answers])]
+        message_id = await self.review.remember(layout)
         by_symbol: dict[str, list[ModelAnswer]] = {}
         for answer in answers:
             by_symbol.setdefault(answer.result.symbol, []).append(answer)
@@ -408,11 +435,19 @@ class ForecastService:
         if broadcast_targets:
             # Side by side: a private chat that is still being retried must not hold
             # the public channels back. The broadcast never raises.
-            delivery, _ = await asyncio.gather(
+            delivery, public_delivery = await asyncio.gather(
                 private_send, self._broadcast(key, answers, forecasts, broadcast_targets)
             )
         else:
-            delivery = await private_send
+            delivery, public_delivery = await private_send, None
+        if message_id is None:
+            # The one other try: a database that was restarting is back by now.
+            message_id = await self.review.remember(layout)
+        await self.review.delivered(
+            message_id,
+            private=delivery.receipts,
+            broadcast=public_delivery.receipts if public_delivery else {},
+        )
         record = {
             "occurrence": key.occurrence.isoformat(),
             "suppress_replay": delivery.suppress_replay,
@@ -426,7 +461,7 @@ class ForecastService:
             sum(1 for answer in answers if answer.result.lines or answer.result.note),
             delivery.status,
         )
-        for result, _ in answers:
+        for result, *_ in answers:
             run_key = (key.model_name, result.symbol, result.timeframe)
             if not delivery.suppress_replay and self._answered.get(run_key) == key.occurrence:
                 # Telegram took nothing. While the occurrence is still due, the
@@ -485,13 +520,13 @@ class ForecastService:
         answers: Sequence[ModelAnswer],
         forecasts: Sequence[SymbolForecast],
         targets: Sequence[ChatTarget],
-    ) -> None:
+    ) -> ForecastDelivery | None:
         """Send the message to the public channels. Never raises: the private one is done."""
         try:
             delivery = await self.notifier.send(forecasts, stopping=self._stopping, targets=targets)
         except Exception:  # noqa: BLE001 - the private delivery is already recorded
             log.exception("%s forecast could not be broadcast", key.model_name)
-            return
+            return None
         log.info(
             "%s forecast of %s broadcast to %d channel(s): %s",
             key.model_name,
@@ -502,13 +537,14 @@ class ForecastService:
         if not delivery:
             # Failed or partial, so it is unmarked: a run repeated for the private chats
             # tries the channels again. Only confirmed, quiet and disabled are final.
-            return
+            return delivery
         for answer in answers:
             run_key = (key.model_name, answer.result.symbol, answer.result.timeframe)
             try:
                 await self.state.set_flag(_broadcast_flag(run_key), key.occurrence.isoformat())
             except Exception:  # noqa: BLE001 - keep marking the other series
                 log.exception("Could not record the broadcast of %s", run_key)
+        return delivery
 
     async def _drawn(self, answers: Sequence[ModelAnswer]) -> bytes | None:
         """One picture of every chart among *answers*, which are about one symbol.
@@ -537,6 +573,10 @@ class ForecastService:
                 if delivery and delivery["suppress_replay"]:
                     answered = datetime.fromisoformat(delivery["occurrence"])
         return answered is not None and answered >= occurrence
+
+    async def _candles_since(self, series: ForecastSeries, up_to: Candle | None) -> list[Candle]:
+        """Every closed bar Redis holds, for grading: a forecast may be weeks old."""
+        return await self._closed_candles(series, settings.redis.candle_history, up_to=up_to)
 
     async def _closed_candles(
         self, series: ForecastSeries, count: int, *, up_to: Candle | None = None

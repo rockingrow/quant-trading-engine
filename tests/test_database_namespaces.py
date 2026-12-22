@@ -47,6 +47,9 @@ class MemoryDatabase:
         self.engine = create_engine("sqlite://")
         Base.metadata.create_all(self.engine)
 
+    async def close(self):
+        """What it holds is in memory, so a second service can still read it."""
+
     @asynccontextmanager
     async def session(self):
         with Session(self.engine, expire_on_commit=False) as transaction:

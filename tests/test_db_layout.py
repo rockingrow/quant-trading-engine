@@ -47,6 +47,8 @@ def test_the_metadata_holds_exactly_the_tables_we_expect():
         "signals",
         "open_positions",
         "telegram_cycle_messages",
+        "forecasts",
+        "forecast_messages",
         "backtest_runs",
         "backtest_trades",
     }
@@ -95,6 +97,7 @@ def test_env_imports_the_models_of_every_engine_that_owns_tables():
     imports = _env_imports()
     for module in (
         "qte_shared.db.models",
+        "qte_shared.db.forecasts",
         "qte_strategy_engine.db.models",
         "qte_backtest.db.models",
     ):
