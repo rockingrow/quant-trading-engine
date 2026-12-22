@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Coding agents can read an optional knowledge vault kept outside this
+  repository.** `AGENTS.md` now says when to consult it and that code, `docs/`
+  and the repository's own rules win over it. Its path comes from the
+  `QTE_KNOWLEDGE_DIR` environment variable of the person running the agent; when
+  that is unset nothing changes. No service reads the variable, so it does not
+  belong in `.env` and an operator has nothing to do.
 - **A forecast is kept and followed until the market has answered it.** Every
   scheduled forecast is stored in Postgres, graded at each close of its timeframe
   and marked with how each of its lines ended: reached, invalidated or expired,
