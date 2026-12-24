@@ -62,6 +62,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A position opened before a restart can be managed again by its strategy.**
+  After a restart the runner told a strategy only the ids of its open cycles, so
+  one that keeps its own record of a trade no longer closed on its own conditions;
+  the broker's stop and target were all that was left. `StrategyContext` now
+  carries `open_positions` (levels and sizes, on every decision, live and in a
+  backtest) and `recent_exits` (what ended inside the window, on the first live
+  decision). Both are additive: a strategy that ignores them behaves as before,
+  and one that keeps its own record has to read them to benefit.
+- **A restart no longer loses a position that only one store kept.** The runner
+  read Postgres only when Redis was completely empty, so a cache that had lost one
+  of several cycles went unnoticed. It now reads both, settles every difference and
+  writes the result back. It refuses to start when Postgres cannot be read.
+- **Redis and Postgres are kept equal to the running book.** A new check compares
+  them every `QTE_RUNNER__BOOK_CHECK_INTERVAL` seconds (300; 0 turns it off) and
+  rewrites the one where a write had failed.
+- **A backtest reports the stop a first target moved.** The strategy and the signal
+  factory were still holding the original one.
 - **The dashboard no longer understates max drawdown.** The percentage under the
   headline figure was taken of the highest equity of the whole run instead of the
   peak the fall started from, so an early drawdown shrank with every later profit.

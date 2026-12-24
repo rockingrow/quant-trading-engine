@@ -65,10 +65,29 @@ For missing charts, inspect the service log and the private
 
 Open positions survive a restart by design.
 Every transition is written to Redis *and* to the Postgres `open_positions`
-table, so the runner reloads the cycle on start — from the cache, or from the
-table when the cache came up empty — and the strategy carries on deciding on
-it. Redis runs with AOF on its own volume and the cycle record has no TTL, so a
-container restart, a lost cache or a re-provisioned Redis all keep the book.
+table, so the runner reloads every cycle on start. It reads both and settles a
+difference: the copy further along wins, a cycle only one of them holds is
+restored unless the audit trail shows it ended, and the other store is rewritten.
+Each such repair is a WARNING. Redis runs with AOF on its own volume and the
+cycle record has no TTL, so a container restart, a lost cache or a re-provisioned
+Redis all keep the book. If Postgres cannot be read the runner refuses to start:
+it could deliver nothing, and it could not tell "flat" from "unknown".
+
+While it runs, the book in memory is the one that counts. Every
+`QTE_RUNNER__BOOK_CHECK_INTERVAL` seconds (300; 0 turns it off) both stores are
+compared with it and rewritten where a write had failed, again with a WARNING.
+
+The strategy is given its open cycles, levels and sizes included, with every bar
+it decides on, and on its first bar the cycles that ended inside its window.
+Managing a restored cycle is then the strategy's own work: one that keeps its own
+record of a trade has to rebuild it from `context.open_positions`, and one that
+reads only `context.open_uxids` knows that a cycle exists and nothing more. See
+[strategies](strategies.md#surviving-a-restart). A cycle whose record holds no
+entry price, stop or size is an ERROR line on start, because no strategy can rebuild
+it; its broker bracket or a `FLAT` is what closes it.
+
+This is QTE's book and not the broker's. An order the broker refused, or a
+position closed by hand in the terminal, is not in it.
 
 Age does not close anything unless you ask it to:
 `QTE_RUNNER__FLUSH_STALE_POSITIONS` is `off` by default, because a strategy

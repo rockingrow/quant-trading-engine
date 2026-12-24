@@ -15,8 +15,9 @@ from qte_shared.config import settings
 from qte_shared.db.models import EngineEvent
 from qte_shared.db.session import Database, get_database
 from qte_shared.logging_setup import get_logger
-from qte_shared.models import BrokerSignal, OpenPosition, SignalAction
+from qte_shared.models import TERMINAL_ACTIONS, BrokerSignal, OpenPosition, SignalAction
 from qte_shared.strategies.signal_serialization import signal_record
+from qte_shared.strategies.strategy_base import EndedCycle
 from qte_strategy_engine.db.models import (
     OpenPositionRow,
     SignalAudit,
@@ -30,6 +31,11 @@ OUTBOX_CONTEXT_KEY = "__qte_outbox__"
 #: The engine event :mod:`qte_strategy_engine.bracket_watch` writes for each
 #: fill it books — the only record of a close QTE did not send.
 BRACKET_FILLED_EVENT = "bracket_filled"
+
+#: Final statuses of a signal that took effect, live or on the paper book.
+_DELIVERED = (DeliveryStatus.SENT.value, DeliveryStatus.SHADOW.value)
+_ENTRY_ACTIONS = tuple(action.value for action in (SignalAction.LONG, SignalAction.SHORT))
+_TERMINAL_ACTIONS = tuple(sorted(action.value for action in TERMINAL_ACTIONS))
 
 
 class SignalRepository:
@@ -282,6 +288,108 @@ class SignalRepository:
             return {}
         return {uxid: staged for uxid, staged in rows if staged is not None}
 
+    async def ended_cycles(self, cycle_ids: Sequence[str]) -> set[str]:
+        """Which of the named cycles the audit trail proves are over.
+
+        Proof is a terminal action that was delivered *and* settled, or a
+        terminal bracket fill the runner booked. A close still being reconciled
+        proves nothing yet: the outbox finishes it after the book is restored.
+
+        Raises when the tables cannot be read. "Could not look" read as "still
+        open" would put a finished cycle back in the book.
+        """
+        if not cycle_ids:
+            return set()
+        named = tuple(cycle_ids)
+        bracket_uxid = EngineEvent.payload["signal_uxid"].astext
+        closes = select(SignalAudit.signal_uxid).where(
+            SignalAudit.namespace == self._namespace,
+            SignalAudit.signal_uxid.in_(named),
+            SignalAudit.action.in_(_TERMINAL_ACTIONS),
+            SignalAudit.delivery_status.in_(_DELIVERED),
+        )
+        fills = select(bracket_uxid).where(
+            EngineEvent.namespace == self._namespace,
+            EngineEvent.event == BRACKET_FILLED_EVENT,
+            EngineEvent.payload["terminal"].astext == "true",
+            bracket_uxid.in_(named),
+        )
+        async with self._db.session() as session:
+            closed = (await session.execute(closes)).scalars().all()
+            filled = (await session.execute(fills)).scalars().all()
+        return {*closed, *filled}
+
+    async def recent_exits(
+        self, strategy: str, symbol: str, *, since: datetime
+    ) -> list[EndedCycle]:
+        """The pair's cycles that ended at or after *since*, oldest first.
+
+        What a strategy starting on a restored book needs to know about the ones
+        that are gone. A close QTE sent is a ``signals`` row and a fill of the
+        broker's resting bracket an event; each is dated by the close of the bar
+        it was decided or inferred on. Raises when the tables cannot be read.
+        """
+        closes = (
+            select(SignalAudit.signal_uxid, SignalAudit.action, SignalAudit.signal_time)
+            .where(
+                SignalAudit.namespace == self._namespace,
+                SignalAudit.strategy == strategy,
+                SignalAudit.symbol == symbol.upper(),
+                SignalAudit.action.not_in(_ENTRY_ACTIONS),
+                SignalAudit.delivery_status.in_(_DELIVERED),
+                SignalAudit.signal_time >= since,
+            )
+            .order_by(SignalAudit.created_at.asc())
+        )
+        filled_at = cast(EngineEvent.payload["filled_by"].astext, DateTime(timezone=True))
+        fills = (
+            select(EngineEvent.payload)
+            .where(
+                EngineEvent.namespace == self._namespace,
+                EngineEvent.event == BRACKET_FILLED_EVENT,
+                EngineEvent.payload["strategy"].astext == strategy,
+                EngineEvent.payload["symbol"].astext == symbol.upper(),
+                EngineEvent.payload["terminal"].astext == "true",
+                filled_at >= since,
+            )
+            .order_by(EngineEvent.created_at.asc())
+        )
+        async with self._db.session() as session:
+            closing_rows = (await session.execute(closes)).all()
+            fill_payloads = (await session.execute(fills)).scalars().all()
+            named = {row.signal_uxid for row in closing_rows}
+            named |= {str(payload["signal_uxid"]) for payload in fill_payloads}
+            if not named:
+                return []
+            still_open = set(
+                (
+                    await session.execute(
+                        select(OpenPositionRow.signal_uxid).where(
+                            OpenPositionRow.namespace == self._namespace,
+                            OpenPositionRow.signal_uxid.in_(named),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            entries = (
+                await session.execute(
+                    select(SignalAudit.signal_uxid, SignalAudit.signal_time).where(
+                        SignalAudit.namespace == self._namespace,
+                        SignalAudit.signal_uxid.in_(named),
+                        SignalAudit.action.in_(_ENTRY_ACTIONS),
+                        SignalAudit.delivery_status.in_(_DELIVERED),
+                    )
+                )
+            ).all()
+        return _as_ended_cycles(
+            closing_rows=[tuple(row) for row in closing_rows],
+            fill_payloads=fill_payloads,
+            opened_at={row.signal_uxid: row.signal_time for row in entries},
+            still_open=still_open,
+        )
+
     async def closed_cycles(
         self, *, limit: int = 10, offset: int = 0
     ) -> tuple[list[ClosedCycle], int]:
@@ -522,8 +630,12 @@ class OpenPositionRepository:
         positions = await self.list_for(strategy, symbol)
         return positions[-1] if positions else None
 
-    async def list_for(self, strategy: str, symbol: str) -> list[OpenPosition]:
-        """Every cycle the pair holds, oldest first."""
+    async def read_for(self, strategy: str, symbol: str) -> list[OpenPosition]:
+        """Every cycle the pair holds, oldest first; raises when it cannot be read.
+
+        For a caller about to act on the answer. :meth:`list_for` reports an
+        unreadable table as an empty one, which reads as "flat".
+        """
         statement = (
             select(OpenPositionRow)
             .where(
@@ -533,13 +645,20 @@ class OpenPositionRepository:
             )
             .order_by(OpenPositionRow.opened_at.asc())
         )
+        async with self._db.session() as session:
+            rows = (await session.execute(statement)).scalars().all()
+        return [position for position in map(_as_position, rows) if position is not None]
+
+    async def list_for(self, strategy: str, symbol: str) -> list[OpenPosition]:
+        """:meth:`read_for`, with an unreadable table logged and answered as empty."""
         try:
-            async with self._db.session() as session:
-                rows = (await session.execute(statement)).scalars().all()
+            return await self.read_for(strategy, symbol)
+        except ValueError:
+            # A row of another state scope: a refusal, not a read that failed.
+            raise
         except Exception as exc:  # noqa: BLE001 - logged at ERROR; the read answers empty
             log.error("Could not read open positions %s %s: %s", strategy, symbol, exc)
             return []
-        return [position for position in map(_as_position, rows) if position is not None]
 
     async def list_open(self, strategy: str | None = None) -> list[OpenPosition]:
         statement = (
@@ -614,6 +733,40 @@ def _as_closed_cycle(
         quantity=entry.quantity,
         actions=len(rows) + len(fills),
     )
+
+
+def _as_ended_cycles(
+    *,
+    closing_rows: Sequence[tuple[str, str, datetime]],
+    fill_payloads: Sequence[dict],
+    opened_at: dict[str, datetime],
+    still_open: set[str],
+) -> list[EndedCycle]:
+    """One :class:`EndedCycle` per cycle that is over, oldest close first.
+
+    A ``TP1`` ends a cycle only when it took the whole entry, which the row does
+    not say; the absence of an open row does. A cycle still held is left out
+    whatever its rows look like: the strategy is told about it as open.
+    """
+    endings: dict[str, tuple[datetime, str]] = {}
+    for signal_uxid, action, signal_time in closing_rows:
+        endings[signal_uxid] = (signal_time, action)
+    for payload in fill_payloads:
+        endings[str(payload["signal_uxid"])] = (
+            datetime.fromisoformat(str(payload["filled_by"])),
+            str(payload["action"]),
+        )
+    ended = [
+        EndedCycle(
+            signal_uxid=signal_uxid,
+            closed_at=closed_at,
+            reason=reason,
+            opened_at=opened_at.get(signal_uxid),
+        )
+        for signal_uxid, (closed_at, reason) in endings.items()
+        if signal_uxid not in still_open
+    ]
+    return sorted(ended, key=lambda cycle: cycle.closed_at)
 
 
 def _as_position(row: OpenPositionRow | None) -> OpenPosition | None:

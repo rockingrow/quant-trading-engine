@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from qte_shared.config import settings
-from qte_shared.models import OpenPosition, SignalAction
+from qte_shared.models import TERMINAL_ACTIONS, OpenPosition, SignalAction
 from qte_shared.strategies.signal_factory import SignalFactory
 from qte_shared.strategies.signal_serialization import signal_record
 from qte_shared.strategies.sizing import PositionSizer
@@ -103,6 +103,19 @@ class RecordingSignals:
             if (record.delivery_status in statuses or str(record.id) in include_ids)
             and (after_cursor is None or (record.created_at, record.id) > after_cursor)
         ][:page_limit]
+
+    async def ended_cycles(self, cycle_ids):
+        """Which of them a delivered terminal close is on record for."""
+        return {
+            signal.signal_uxid
+            for signal, metadata in self.rows
+            if signal.signal_uxid in cycle_ids
+            and signal.position.action in TERMINAL_ACTIONS
+            and metadata["delivery_status"] in ("sent", "shadow")
+        }
+
+    async def recent_exits(self, strategy, symbol, *, since):
+        return []
 
     @staticmethod
     def recovery_context(row):
@@ -249,6 +262,9 @@ class FakePositions:
     async def list_for(self, strategy, symbol):
         held = self.held.get((strategy, symbol))
         return [held] if held is not None else []
+
+    async def read_for(self, strategy, symbol):
+        return await self.list_for(strategy, symbol)
 
     async def upsert(self, position):
         self.held[(position.strategy, position.symbol)] = position

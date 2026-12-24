@@ -37,14 +37,21 @@ from __future__ import annotations
 
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
 
-from qte_shared.models import Candle, PositionBlock, Scaling, SignalAction, Tick
+from qte_shared.models import (
+    Candle,
+    OpenPosition,
+    PositionBlock,
+    Scaling,
+    SignalAction,
+    Tick,
+)
 
 
 @dataclass(slots=True)
@@ -110,13 +117,61 @@ class SignalIntent:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class HeldCycle:
+    """One of the strategy's own open cycles, as the engine's book holds it.
+
+    Read-only, and in the **strategy's** units: ``quantity`` and ``remaining``
+    are divided by :attr:`~qte_shared.models.OpenPosition.scale`, so they are the
+    size the strategy proposed rather than the one the account was sized to, and
+    a close it sizes from them is rescaled like any other.
+
+    ``sl`` is the stop as it stands, after a first target moved it. ``price`` or
+    ``sl`` is ``None`` only for a cycle restored from a record that held nothing
+    but its id.
+    """
+
+    signal_uxid: str
+    #: ``1`` for a long, ``-1`` for a short.
+    direction: int
+    #: When the entry was decided: the close of its bar.
+    opened_at: datetime
+    price: float | None = None
+    quantity: float | None = None
+    remaining: float | None = None
+    sl: float | None = None
+    tp1: float | None = None
+    tp2: float | None = None
+    tp: float | None = None
+    tp1_percent: float | None = None
+    tp1_filled: bool = False
+    move_sl_to_be: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EndedCycle:
+    """One of the strategy's own cycles that is over, and why it ended."""
+
+    signal_uxid: str
+    #: The close of the bar that ended it.
+    closed_at: datetime
+    #: The action that ended it: ``SL``, ``R_SL``, ``TP``, ``TP2``, ``FLAT``, or
+    #: the ``TP1`` that took the whole entry.
+    reason: str
+    #: When its entry was decided; ``None`` when the audit trail does not say.
+    opened_at: datetime | None = None
+
+
 @dataclass(slots=True)
 class StrategyContext:
     """Everything a strategy is allowed to know about the world around it.
 
-    Deliberately small. A strategy that needs an account balance or an open-
-    position list is reaching past the boundary that keeps backtest and live
-    identical — put that state in the runner instead.
+    Deliberately small. The strategy's own cycles are here because the engine's
+    book is the one that survives a restart: a strategy that keeps a copy has to
+    be able to check it, or a cycle opened by the previous process is never
+    managed again. An account balance, or a cycle another strategy holds, is
+    still past the boundary that keeps backtest and live identical — put that
+    state in the runner instead.
     """
 
     symbol: str
@@ -131,6 +186,15 @@ class StrategyContext:
     #: Every cycle open on this pair, oldest first. Empty when flat. Nothing
     #: caps its length: a strategy may stack as many cycles as it fires.
     open_uxids: tuple[str, ...] = ()
+    #: The same cycles in the same order, with the levels and sizes the engine
+    #: holds them at. Both drivers fill it on every decision. Additive: a plugin
+    #: that restated an older context simply does not read it.
+    open_positions: tuple[HeldCycle, ...] = ()
+    #: The pair's cycles that ended inside the window the strategy is shown,
+    #: oldest first. Filled by the live runner on its **first** decision only,
+    #: so a strategy can rebuild what its previous process knew about them;
+    #: afterwards, and in a backtest, which never restarts, it is empty.
+    recent_exits: tuple[EndedCycle, ...] = ()
 
     @property
     def is_live(self) -> bool:
@@ -244,6 +308,35 @@ class StrategyBase(ABC):
             "history_window": self.history_window(),
             "params": self.params,
         }
+
+
+def held_cycles(positions: Iterable[OpenPosition]) -> tuple[HeldCycle, ...]:
+    """What :attr:`StrategyContext.open_positions` says about *positions*.
+
+    One function for both drivers, so a replay and the runner describe the same
+    book in the same words.
+    """
+    described = []
+    for position in positions:
+        scale = position.scale or 1.0
+        described.append(
+            HeldCycle(
+                signal_uxid=position.signal_uxid,
+                direction=-1 if position.action is SignalAction.SHORT else 1,
+                opened_at=position.opened_at,
+                price=position.price,
+                quantity=None if position.quantity is None else position.quantity / scale,
+                remaining=None if position.remaining is None else position.remaining / scale,
+                sl=position.sl,
+                tp1=position.tp1,
+                tp2=position.tp2,
+                tp=position.tp,
+                tp1_percent=position.tp1_percent,
+                tp1_filled=position.tp1_filled,
+                move_sl_to_be=bool(position.move_sl_to_be),
+            )
+        )
+    return tuple(described)
 
 
 def candles_to_frame(candles: Sequence[Candle]) -> pd.DataFrame:
