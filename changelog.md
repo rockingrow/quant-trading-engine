@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Every section and tab of the backtest dashboard explains its own numbers.** A
+  footer says what each figure measures, whether higher or lower is better, and
+  what a high and a low value mean. One button folds all of them.
+- **The dashboard scores how strong a strategy is.** A new "Strategy strength"
+  section holds 24 figures, among them daily Sharpe and Sortino, Calmar, Ulcer
+  index, SQN, expected shortfall and probabilistic Sharpe. 21 of them carry a
+  verdict and its threshold. Its Robustness tab redraws the trades at random to show the
+  drawdown bad luck could bring, and follows expectancy through the run. There is
+  also a year-by-month return grid, and results by weekday and entry hour. The
+  JSON is unchanged: `qte-backtest chart <file>.json` adds all of it to an old
+  report. See `docs/backtest-report.md`.
 - **Coding agents can read an optional knowledge vault kept outside this
   repository.** `AGENTS.md` now says when to consult it and that code, `docs/`
   and the repository's own rules win over it. Its path comes from the
@@ -43,8 +54,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the migrations. Run `make db-upgrade`, then rebuild every service together: a
   runner or a bot from before this version refuses a result that has a `target`.
 
+### Removed
+
+- **The unused `orjson` dependency is gone.** No code imported it, and releases up
+  to 3.13.0, the newest, have four open security advisories without a fix.
+  Rebuild the images to drop it from them.
+
 ### Fixed
 
+- **The dashboard no longer understates max drawdown.** The percentage under the
+  headline figure was taken of the highest equity of the whole run instead of the
+  peak the fall started from, so an early drawdown shrank with every later profit.
+  It now matches `metrics.max_drawdown_pct`. Re-render a kept page to correct it.
+- **Smaller dashboard faults**: the equity area no longer slopes to zero after the
+  last trade, a direction without winners no longer shows a loss as its largest
+  profit, charts no longer block scrolling on a phone, and printing includes every
+  tab and the whole trade list.
 - **An entry too old for the broker is no longer recorded as sent.** The broker
   refuses a `LONG`/`SHORT` stamped more than 60 seconds from its clock and does
   not tell the producer, while the runner could still send one decided up to 120

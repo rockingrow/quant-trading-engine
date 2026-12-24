@@ -186,12 +186,32 @@ expensive part, and the file is the artefact.
 | --- | --- |
 | Key stats | Total P&L, max drawdown, profitable trades, profit factor. |
 | Performance | Cumulative P&L against buy-and-hold, with per-trade excursion and the underwater band as toggles. |
+| Strategy strength | Scorecard: 24 figures on edge, return for risk, risk and reliability, 21 of them judged against a printed threshold and three given as context. Robustness: the trades redrawn at random 1,000 times, and expectancy over a moving window. |
 | Price and trades | The `market` window as candles, every entry marked and joined to its exit. |
-| Performance analysis | Breakdown (gross profit/loss, P&L grouped by exit, direction or month), Periodical (CAGR, Sharpe, Sortino, P&L by day/week/month/year), Benchmarking (return against buy-and-hold, weekly, with correlation), Growth and decline (alternating run-ups and drawdowns, their durations). |
+| Performance analysis | Breakdown (gross profit/loss, P&L grouped by exit, direction, month, weekday or entry hour), Periodical (CAGR, Sharpe, Sortino, P&L by day/week/month/year), Monthly returns (year by month grid), Benchmarking (return against buy-and-hold, weekly, with correlation), Growth and decline (alternating run-ups and drawdowns, their durations). |
 | Trades analysis | Distribution (returns histogram, winners/losers split), Streaks, and the full metric table split All / Long / Short. |
 | Risk and excursion | MAE and MFE against realised R, and the R sequence trade by trade. |
 | Diagnostics | Every finding, its evidence and its one concrete change. |
 | List of trades | The whole trade list, sortable and filterable. |
+
+Every section, and every tab inside one, ends in **How to read these numbers**:
+what each figure measures, whether higher or lower is better, and what a high and
+a low value tell you. The header button folds all of them, and the choice is
+remembered. Printing lays out every tab, not only the open one.
+
+The scorecard is computed from the trade list, so `qte-backtest chart` adds it to
+a report written before it existed. It is on the page only, not in the JSON. Read
+it with these conventions in mind:
+
+- **Daily Sharpe and Sortino** use P&L over the starting capital (sizing does not
+  compound), count every calendar day and annualise by √365. `metrics.sharpe` in
+  the JSON is the older per-trade figure, shown as "Sharpe (from trades)"; the two
+  differ, most of all when trades overlap.
+- **Verdicts are rules of thumb**, printed beside each row. They cannot see how
+  many parameter sets were tried before this one was kept, so a book picked from a
+  search deserves less credit than its row says.
+- **The bootstrap draws trades independently**, with a fixed seed. Losses that
+  cluster in one market regime can go deeper than its 95% drawdown.
 
 Three rules the page keeps:
 
@@ -206,8 +226,10 @@ Three rules the page keeps:
   panels are views over it, so a reader who distrusts a number can recompute it
   from the same file.
 
-The derivations live in `qte_backtest.visualize.view` and are tested without a
-browser; `render.py` only inlines them into the page.
+The derivations live in `qte_backtest.visualize.view` and `strength.py`, and are
+tested without a browser; `render.py` only inlines them into the page. The guide
+text is in `guide.py`, and `tests/test_visualize_strength.py` fails when a figure
+is added without its explanation.
 
 ## Pointing the strategy document at it
 
