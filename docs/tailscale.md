@@ -32,7 +32,9 @@ the tailnet only.
    TAILSCALE_AUTHKEY=tskey-auth-...
    TAILSCALE_HOSTNAME=qte-engine                 # this engine's tailnet name
    TAILSCALE_BROKER_HOSTNAME=algo-trading-broker # the broker's TAILSCALE_HOSTNAME
-   ALGO_BROKER__NATS_TOKEN=...                   # the broker's NATS_TOKEN
+   ALGO_BROKER__NATS_TOKEN=...                   # the broker's NATS_TOKEN, or its
+                                                 # NATS_ENGINE_TOKEN together with
+                                                 # ALGO_BROKER__NATS_USER=engine
    ```
 
    The `QTE_*_PORT` variables stay bare port numbers — the bind address comes

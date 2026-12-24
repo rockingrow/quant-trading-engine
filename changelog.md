@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The engine can log in to the broker's NATS by name**
+  (`ALGO_BROKER__NATS_USER`, blank by default). A broker that runs one login per
+  role expects `engine` here, with its `NATS_ENGINE_TOKEN` as
+  `ALGO_BROKER__NATS_TOKEN`; that login can hand in signals and charts but not
+  command workers. Blank keeps the shared token, so deploy this version first and
+  set the variable when the broker switches. QTE's own NATS is unchanged.
 - **Every section and tab of the backtest dashboard explains its own numbers.** A
   footer says what each figure measures, whether higher or lower is better, and
   what a high and a low value mean. One button folds all of them.

@@ -132,6 +132,10 @@ class BrokerSettings(BaseSettings):
 
     transport: Literal["nats", "http"] = "nats"
     nats_url: str = ""
+    #: Blank: ``nats_token`` is the token every client of the broker shares.
+    #: Set (to ``engine``, when the broker runs one login per role):
+    #: ``nats_token`` is that login's password.
+    nats_user: str = ""
     nats_token: str = ""
     http_url: str = "http://localhost:8080"
     token: str = ""

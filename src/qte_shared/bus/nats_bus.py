@@ -43,10 +43,13 @@ class NatsBus:
         url: str | None = None,
         token: str | None = None,
         name: str = "qte",
+        user: str = "",
     ) -> None:
         self._url = url or settings.nats.url
         self._token = token if token is not None else settings.nats.token
         self._name = name
+        #: Login name; the token is then its password. Blank = plain token.
+        self._user = user
         self._nc: NATSClient | None = None
         self._js: JetStreamContext | None = None
         self._subscriptions: list[Any] = []
@@ -103,7 +106,15 @@ class NatsBus:
             "error_cb": self._on_error,
             "closed_cb": self._on_closed,
         }
-        options["token"] = self._token
+        # Never as ``nats://user:password@host``: the URL is logged below.
+        if self._user:
+            options["user"] = self._user
+            options["password"] = self._token
+            # A role may listen on its own inbox only: under the default
+            # ``_INBOX`` JetStream delivers the broker's own messages.
+            options["inbox_prefix"] = f"_INBOX_{self._user}"
+        else:
+            options["token"] = self._token
 
         # nats-py applies ``max_reconnect_attempts`` to the *initial* connect as
         # well, so -1 (retry forever once we are up, which is what we want for a

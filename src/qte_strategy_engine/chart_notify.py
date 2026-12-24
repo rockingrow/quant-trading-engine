@@ -511,6 +511,7 @@ class PositionChartNotifier:
                 self._broker_bus = NatsBus(
                     url=settings.broker_nats_url,
                     token=settings.broker_nats_token,
+                    user=settings.broker.nats_user,
                     name="qte-charts",
                 )
             if self._listening and not self._broker_bus.is_connected:
