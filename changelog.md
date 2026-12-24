@@ -54,6 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the migrations. Run `make db-upgrade`, then rebuild every service together: a
   runner or a bot from before this version refuses a result that has a `target`.
 
+### Removed
+
+- **The unused `orjson` dependency is gone.** No code imported it, and releases up
+  to 3.13.0, the newest, have four open security advisories without a fix.
+  Rebuild the images to drop it from them.
+
 ### Fixed
 
 - **The dashboard no longer understates max drawdown.** The percentage under the
