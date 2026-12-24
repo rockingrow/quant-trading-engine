@@ -138,12 +138,18 @@ class NoPositions:
     async def list_for(self, strategy, symbol):
         return []
 
+    async def read_for(self, strategy, symbol):
+        return []
+
     async def list_open(self, strategy=None):
         return []
 
 
 class NoPendingSignals:
     async def pending_deliveries(self, **query_options):
+        return []
+
+    async def recent_exits(self, strategy, symbol, *, since):
         return []
 
 

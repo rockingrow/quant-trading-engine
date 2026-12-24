@@ -265,7 +265,10 @@ piece of hot state whose loss is not merely slow to recover from: a runner that
 forgets a live cycle mints a fresh one on the next entry, and the position the
 broker is still carrying becomes a ghost nobody will ever close. An empty Redis
 cannot distinguish "flat" from "the cache was re-provisioned", so `open_positions`
-in Postgres answers that question and the runner re-seeds Redis from it. That
+in Postgres answers that question and the runner re-seeds Redis from it. Reading
+the table only then would miss the cache that lost one cycle of several, so boot
+reads both every time and settles each difference, and a periodic check keeps the
+two equal to memory while the runner is up. That
 table is the only mutable row QTE keeps — everything else there is append-only —
 which is exactly why it is a table of its own rather than a column on `signals`.
 

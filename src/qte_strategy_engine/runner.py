@@ -53,10 +53,11 @@ the replayed one, which is a divergence an operator chooses knowingly because
 the account enforces its own limit whatever the engine believes.
 
 Position state is written twice on purpose. The cycle a pair is holding goes to
-Redis (hot, read on every bar) *and* to Postgres (durable), and boot prefers
-Redis and falls back to the table. A re-provisioned cache would otherwise be
+Redis (hot, read on every bar) *and* to Postgres (durable), and boot reads both
+and settles where they differ. A re-provisioned cache would otherwise be
 indistinguishable from "flat", and the runner would mint a second cycle against
-a position the broker still has open.
+a position the broker still has open. The strategy is told the whole of each
+cycle it holds on every decision, so one opened before a restart is managed on.
 
 Restoring a cycle is the right answer for a restart. Age alone closes nothing:
 a strategy can be right to hold a cycle for days, so the stale flush
@@ -97,10 +98,12 @@ from qte_shared.strategies.plugin_loader import DISABLED_HOOK, read_strategy_dir
 from qte_shared.strategies.signal_factory import BracketPolicy, SignalFactory
 from qte_shared.strategies.sizing import PositionSizer
 from qte_shared.strategies.strategy_base import (
+    EndedCycle,
     SignalIntent,
     StrategyContext,
     as_intents,
     candles_to_frame,
+    held_cycles,
     overrides_on_tick,
 )
 from qte_shared.strategies.strategy_settings import (
@@ -304,6 +307,10 @@ class StrategyRunner:
             self._tasks.append(
                 asyncio.create_task(self.history.run_loop(), name="runner-history-sync")
             )
+            if self._settings.book_check_interval > 0:
+                self._tasks.append(
+                    asyncio.create_task(self.recovery.book_check_loop(), name="runner-book-check")
+                )
             if self._settings.weekend_flat_sweep_interval > 0 and any(
                 strategy_slot.weekend_flat.enabled for strategy_slot in self.slots
             ):
@@ -718,6 +725,9 @@ class StrategyRunner:
 
         context = self._strategy_context(slot, candle.open_time)
         if not slot.started:
+            # Read here and not with the cycles: the catch-up books bracket
+            # fills after those are restored, and they are exits too.
+            context.recent_exits = await self._recent_exits(slot)
             slot.strategy.on_start(context)
             slot.started = True
 
@@ -813,7 +823,8 @@ class StrategyRunner:
     @staticmethod
     def _strategy_context(slot: StrategySlot, moment: datetime) -> StrategyContext:
         """What the strategy is told on one decision: the pair, the clock and its cycles."""
-        open_uxids = slot.factory.open_cycles(slot.symbol)
+        positions = slot.factory.positions_for(slot.symbol)
+        open_uxids = tuple(position.signal_uxid for position in positions)
         return StrategyContext(
             symbol=slot.symbol,
             timeframe=slot.timeframe,
@@ -822,7 +833,30 @@ class StrategyRunner:
             params=slot.strategy.params,
             open_uxid=open_uxids[-1] if open_uxids else None,
             open_uxids=open_uxids,
+            open_positions=held_cycles(positions),
         )
+
+    async def _recent_exits(self, slot: StrategySlot) -> tuple[EndedCycle, ...]:
+        """The pair's cycles that ended inside the window it is about to be shown.
+
+        An unreadable table costs the strategy its memory of them — a cooldown
+        may be missing — and is reported; it must not cost it the decision, which
+        may be an exit.
+        """
+        try:
+            return tuple(
+                await self.signals.recent_exits(
+                    slot.strategy.name, slot.symbol, since=slot.buffer[0].open_time
+                )
+            )
+        except Exception:
+            log.exception(
+                "Could not read the recent exits of %s %s: it starts without the cooldown "
+                "and losing streak they would have left",
+                slot.strategy.name,
+                slot.symbol,
+            )
+            return ()
 
     async def _flatten_for_the_weekend(
         self, slot: StrategySlot, price: float, moment: datetime

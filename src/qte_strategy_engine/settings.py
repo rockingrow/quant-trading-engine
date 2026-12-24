@@ -83,6 +83,10 @@ class RunnerSettings(BaseSettings):
     #: minutes late would go out at a price the backtest never traded. Longer
     #: than ``entry_max_age`` on purpose: a close decided late is still sent.
     catch_up_max_age: float = Field(default=120.0, ge=0)
+    #: Seconds between checks that Redis and Postgres both hold the book this
+    #: process holds. Every transition writes both, so a difference is a write
+    #: that failed; it is repaired from memory and logged. Zero turns it off.
+    book_check_interval: float = Field(default=300.0, ge=0)
     #: Seconds between sweeps that flatten an open position whose strategy's
     #: declared weekend window has opened, with no candle close to trigger it.
     #: Bar-driven flattening is the path the backtest also takes, but it leaves

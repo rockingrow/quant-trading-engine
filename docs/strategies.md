@@ -97,6 +97,31 @@ with `TP2` — is still accepted. See
 - `on_tick(price, ctx)` is optional. Override it only when an exit has to react
   faster than a bar close — the runner subscribes to ticks only if something does.
 
+### Surviving a restart
+
+The runner restarts with every deploy, and a new strategy instance remembers
+nothing. The engine's book does: it is stored, restored and handed back on every
+decision. A strategy that keeps its own record of a trade — to know why it ended,
+or to close it on a condition of its own — must treat that book as the truth:
+
+- `ctx.open_positions` holds one `HeldCycle` per open cycle, oldest first, in step
+  with `ctx.open_uxids`: the id, direction, entry time and price, stop, targets,
+  size and what is left of it. Sizes are in the strategy's own units. Rebuild what
+  your record is missing and drop what the engine no longer lists. Do this on every
+  bar and not only the first, so a record that went wrong repairs itself.
+- `ctx.recent_exits` holds the cycles that ended inside the window, with the reason
+  and the bar's close. The live runner fills it on the **first** decision only; it
+  is what a cooldown or a losing streak is rebuilt from. It is always empty in a
+  backtest, which never restarts.
+- The bars a restored cycle has already lived through were checked by the engine.
+  Do not test its bracket against them again: the entry bar's own low is not a stop.
+- A bar older than `QTE_RUNNER__CATCH_UP_MAX_AGE` joins the window without a
+  decision. An exit condition read only on the last row misses whatever happened on
+  such a bar, so read every bar since the last one you saw.
+
+Both fields are additive. A repository that restates an older `StrategyContext`
+keeps working and does not see them.
+
 ---
 
 ## How strategies are found

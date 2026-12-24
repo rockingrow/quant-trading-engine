@@ -63,6 +63,7 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | --- | --- |
 | Live loop, broker delivery, control CLI | `src/qte_strategy_engine/{runner,broker_sink,preflight,control}.py` |
 | The runner's collaborators: the signal outbox, restore/stale/orphan, warm-up and catch-up, the control plane; what they share | `src/qte_strategy_engine/{delivery,recovery,history_sync,control_plane,runner_context,slot}.py`, `tests/test_runner_collaborators.py` |
+| Open positions across a restart: settling Redis against Postgres, the periodic book check (`QTE_RUNNER__BOOK_CHECK_INTERVAL`), what the strategy is told (`open_positions`, `recent_exits`) | `src/qte_strategy_engine/recovery.py`, `src/qte_strategy_engine/db/repository.py`, `src/qte_shared/strategies/strategy_base.py`, `tests/test_book_restore.py` |
 | The broker's resting stop/target fills, inferred from closed bars and booked without sending (`bracket_filled`, `QTE_RUNNER__BRACKET_WATCH`) | `src/qte_shared/strategies/brackets.py`, `src/qte_strategy_engine/bracket_watch.py`, `tests/test_{brackets,bracket_watch}.py` |
 | Outbox statuses and the transitions `mark_delivery` allows | `src/qte_strategy_engine/delivery_status.py`, `tests/test_delivery_status.py` |
 | `make status` / `qte-control status`: read-only probes of Redis, Postgres, NATS, runner, ingestion, forecast service, MT5 ingester, broker | `src/qte_strategy_engine/connectivity.py`, `tests/test_connectivity.py` |

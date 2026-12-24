@@ -48,6 +48,7 @@ from qte_shared.strategies.strategy_base import (
     StrategyContext,
     StrategyLike,
     as_intents,
+    held_cycles,
 )
 from qte_shared.strategies.strategy_settings import (
     NO_WEEKEND_FLAT,
@@ -297,6 +298,7 @@ class BacktestEngine:
             context.now = bar_time
             context.open_uxids = self.factory.open_cycles(self.symbol)
             context.open_uxid = context.open_uxids[-1] if context.open_uxids else None
+            context.open_positions = held_cycles(self.factory.positions_for(self.symbol))
             start = 0 if window_size is None else max(0, position + 1 - window_size)
             window = frame.iloc[start : position + 1]
             close = float(bar["close"])
@@ -474,6 +476,8 @@ class BacktestEngine:
                 continue
             position.remaining = filled.remaining
             position.tp1_filled = filled.tp1_filled
+            # A first target may have moved it, and the strategy is told where it is.
+            position.sl = filled.sl
 
 
 _EXIT_REASONS = {

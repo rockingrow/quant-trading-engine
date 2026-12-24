@@ -2,8 +2,10 @@
 
 Open positions survive a restart by design: every transition is written to
 Redis *and* to the Postgres ``open_positions`` table, and
-:meth:`PositionRecovery.restore_position` reloads each slot's cycles — from the
-cache, or from the table when the cache came up empty.
+:meth:`PositionRecovery.restore_position` reloads each slot's cycles from both,
+settling whatever the two disagree on. While the runner is up the book in memory
+is the one that counts, and :meth:`PositionRecovery.check_book` keeps the two
+stores equal to it, so there is nothing to disagree on at the next start.
 
 Two start-up passes then decide what is *not* simply restored, and they are
 separate because their evidence differs:
@@ -21,9 +23,11 @@ Every close goes through the ordinary outbox
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from typing import Any
 
 from qte_shared.config import settings
 from qte_shared.logging_setup import get_logger
@@ -55,30 +59,86 @@ class PositionRecovery:
         self._settings = settings or runner_settings
 
     async def restore_position(self, slot: StrategySlot) -> None:
-        """Reload every cycle this slot holds — Redis first, Postgres behind it.
+        """Reload every cycle this slot holds, from Redis and Postgres together.
 
-        The fallback is the point. Redis coming up empty is ambiguous: it means
-        "flat" and it means "someone re-provisioned the cache", and acting on
-        the wrong reading opens a second cycle against a position the broker is
-        still carrying. The table settles it, and re-seeds the cache so the
-        next boot is a cache hit again.
+        Reading only one is the trap. Redis coming up empty means "flat" and it
+        means "someone re-provisioned the cache", and a cache that lost *one* of
+        several cycles does not even look empty. So both are read every time:
+
+        * held by both — the copy further along wins (:func:`_progress`), and the
+          other is rewritten when they differ;
+        * held by one, and the audit trail proves it ended — a clear that failed;
+          the leftover is dropped;
+        * held by one, with no such proof — restored, and the other rewritten.
+          The broker may still hold it, and a cycle wrongly kept is settled by the
+          bracket watch while one wrongly dropped is managed by nobody.
+
+        An unreadable table raises and the start fails with it. Nothing could be
+        sent without Postgres anyway, and a start that took it for an empty one
+        would run on a book with cycles missing.
         """
         strategy, symbol = slot.strategy.name, slot.symbol
-        positions = await self._context.state.get_open_positions_for(strategy, symbol)
-        source = "redis"
-        if not positions:
-            positions = await self._context.positions.list_for(strategy, symbol)
-            source = "postgres"
-            for position in positions:
-                if position.state_namespace != self._context.scope.namespace:
-                    raise ValueError("Stored position has missing or foreign state provenance")
-                await self._context.state.set_open_position(position)
-
-        for position in positions:
+        cached = {
+            position.signal_uxid: position
+            for position in await self._context.state.get_open_positions_for(strategy, symbol)
+        }
+        stored = {
+            position.signal_uxid: position
+            for position in await self._context.positions.read_for(strategy, symbol)
+        }
+        for position in (*cached.values(), *stored.values()):
             if position.state_namespace != self._context.scope.namespace:
                 raise ValueError(
                     "Cannot restore a position with missing or foreign state provenance"
                 )
+        one_sided = sorted(cached.keys() ^ stored.keys())
+        ended = await self._context.signals.ended_cycles(one_sided) if one_sided else set()
+
+        restored: list[tuple[OpenPosition, str]] = []
+        for signal_uxid in {**cached, **stored}:
+            in_cache, in_table = cached.get(signal_uxid), stored.get(signal_uxid)
+            if signal_uxid in ended:
+                log.warning(
+                    "Dropped a leftover cycle strategy=%s symbol=%s uxid=%s: only %s still held "
+                    "it, and the audit trail shows it ended",
+                    strategy,
+                    symbol,
+                    signal_uxid,
+                    "redis" if in_cache else "postgres",
+                )
+                await self._context.state.clear_open_position(strategy, symbol, signal_uxid)
+                await self._context.positions.clear(strategy, symbol, signal_uxid)
+                continue
+            if in_cache is None or in_table is None:
+                source = "redis" if in_table is None else "postgres"
+                position = in_cache or in_table
+                log.warning(
+                    "Cycle strategy=%s symbol=%s uxid=%s was only in %s; restoring it and "
+                    "writing it back to both",
+                    strategy,
+                    symbol,
+                    signal_uxid,
+                    source,
+                )
+                await self._delivery.persist_position(position)
+            else:
+                source = "redis"
+                position = in_cache
+                if _record(in_cache) != _record(in_table):
+                    if _progress(in_table) > _progress(in_cache):
+                        source, position = "postgres", in_table
+                    log.warning(
+                        "Redis and Postgres disagreed on cycle strategy=%s symbol=%s uxid=%s; "
+                        "keeping the %s copy, which is further along",
+                        strategy,
+                        symbol,
+                        signal_uxid,
+                        source,
+                    )
+                    await self._delivery.persist_position(position)
+            restored.append((position, source))
+
+        for position, source in sorted(restored, key=lambda pair: _as_aware(pair[0].opened_at)):
             slot.factory.restore_position(position, symbol=symbol)
             log.info(
                 "Restored open cycle from %s strategy=%s symbol=%s uxid=%s qty=%s remaining=%s",
@@ -88,6 +148,69 @@ class PositionRecovery:
                 position.signal_uxid,
                 position.quantity,
                 position.remaining,
+            )
+            if None in (position.price, position.sl, position.quantity, position.remaining):
+                log.error(
+                    "Restored cycle uxid=%s on %s %s has no entry price, stop or size on record: "
+                    "its strategy cannot manage it, and only the broker's own bracket or a FLAT "
+                    "will close it",
+                    position.signal_uxid,
+                    strategy,
+                    symbol,
+                )
+
+    # ── Keeping the stores equal to the book ──────────────────────────
+
+    async def book_check_loop(self) -> None:
+        """Run :meth:`check_book` every ``QTE_RUNNER__BOOK_CHECK_INTERVAL`` seconds."""
+        while not self._context.stopping.is_set():
+            await asyncio.sleep(self._settings.book_check_interval)
+            try:
+                await self.check_book()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("The book check failed; retrying at the next interval")
+
+    async def check_book(self) -> None:
+        """Rewrite whatever Redis or Postgres holds differently from memory.
+
+        Every transition already writes both, so a difference is a write that
+        failed after its signal went out. Unrepaired it would surface at the next
+        start, as a cycle nobody manages or one that is long over. A pair whose
+        delivery is still being reconciled is skipped: the outbox owns its state.
+        """
+        for slot in self._context.slots:
+            async with slot.lock:
+                if slot.key in self._delivery.uncertain_pairs:
+                    continue
+                await self._hooks.check_ownership()
+                await self._check_pair(slot)
+
+    async def _check_pair(self, slot: StrategySlot) -> None:
+        strategy, symbol = slot.strategy.name, slot.symbol
+        held = {position.signal_uxid: position for position in slot.factory.positions_for(symbol)}
+        copies = {
+            "redis": await self._context.state.get_open_positions_for(strategy, symbol),
+            "postgres": await self._context.positions.read_for(strategy, symbol),
+        }
+        differing: dict[str, list[str]] = defaultdict(list)
+        for source, positions in copies.items():
+            found = {position.signal_uxid: position for position in positions}
+            for signal_uxid in {**held, **found}:
+                mine, theirs = held.get(signal_uxid), found.get(signal_uxid)
+                if mine is None or theirs is None or _record(mine) != _record(theirs):
+                    differing[signal_uxid].append(source)
+        for signal_uxid, sources in differing.items():
+            repaired = await self._delivery.track_cycle(slot, signal_uxid)
+            log.warning(
+                "%s differed from the runner's book on %s %s uxid=%s (%s here); %s",
+                " and ".join(sources),
+                strategy,
+                symbol,
+                signal_uxid,
+                "open" if signal_uxid in held else "closed",
+                "rewritten" if repaired else "the rewrite failed and will be retried",
             )
 
     async def flush_stale_positions(self) -> None:
@@ -530,6 +653,28 @@ class PositionRecovery:
         ):
             return "the broker took the close but the stored position could not be cleared"
         return None
+
+
+def _record(position: OpenPosition) -> dict[str, Any]:
+    """What two copies of a cycle are compared on: all of it but the write time."""
+    return position.model_dump(mode="json", exclude={"updated_at"})
+
+
+def _progress(position: OpenPosition) -> tuple[bool, float, datetime, datetime]:
+    """How far along a copy of a cycle is; the larger of two is the newer state.
+
+    Every transition moves one way — a first target fills, the open size shrinks,
+    more bars are checked — so the copy that missed a write is behind on one of
+    them. A copy of unknown size is an id and little else, and ranks last.
+    """
+    earliest = datetime.min.replace(tzinfo=UTC)
+    checked_through = position.bracket_checked_through
+    return (
+        position.tp1_filled,
+        float("-inf") if position.remaining is None else -position.remaining,
+        earliest if checked_through is None else _as_aware(checked_through),
+        _as_aware(position.updated_at),
+    )
 
 
 def _as_aware(moment: datetime) -> datetime:
