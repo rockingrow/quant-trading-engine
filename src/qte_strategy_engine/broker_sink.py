@@ -125,6 +125,7 @@ class BrokerSink:
                 self._bus = NatsBus(
                     url=settings.broker_nats_url,
                     token=settings.broker_nats_token,
+                    user=settings.broker.nats_user,
                     name="qte-broker-sink",
                 )
             await self._bus.connect()

@@ -48,8 +48,29 @@ async def test_the_token_reaches_the_client_options(monkeypatch):
     await bus.connect()
 
     assert captured["token"] == "tailnet-secret"
+    assert "inbox_prefix" not in captured
     assert captured["servers"] == ["nats://engine-node:4222"]
 
 
 def test_the_default_url_is_the_host_side_published_port():
     assert NatsSettings(_env_file=None).url == "nats://localhost:4222"
+
+
+async def test_a_login_name_turns_the_token_into_its_password(monkeypatch):
+    captured: dict[str, object] = {}
+
+    async def capture(**keywords):
+        captured.update(keywords)
+        return RecordingClient()
+
+    monkeypatch.setattr(nats_module.nats, "connect", capture)
+    bus = NatsBus(url="nats://broker-node:4222", token="engine-secret", user="engine")
+
+    await bus.connect()
+
+    assert (captured["user"], captured["password"]) == ("engine", "engine-secret")
+    assert "token" not in captured
+    # The only inbox the broker's NATS lets this login listen on.
+    assert captured["inbox_prefix"] == "_INBOX_engine"
+    # The URL is logged, so it never carries the login.
+    assert captured["servers"] == ["nats://broker-node:4222"]

@@ -350,6 +350,15 @@ Two consequences worth stating plainly:
 
 - **The `token` field is not verified on this path.** Access to the NATS cluster
   is the authentication. Keep the broker's NATS private, or set a NATS token.
+  A broker running one login per role (its `NATS_USER=broker`) expects
+  `ALGO_BROKER__NATS_USER=engine` with its `NATS_ENGINE_TOKEN` as
+  `ALGO_BROKER__NATS_TOKEN`. That login may publish on `SIGNALS.>`,
+  `SIGNALS_DEMO.>` and `CHARTS.>`, subscribe to `CHART_REDRAW` and read the
+  `SIGNALS` stream's state, and nothing else: a new subject needs the broker's
+  `config/nats/users.base.conf` changed first. Replies to it arrive on
+  `_INBOX_engine.>`. **This mode needs QTE on its own NATS server**: when
+  `QTE_NATS__URL` (or the MT5 ingester) points at the broker's, QTE's bus has no
+  login there and QTE stops completely.
 - **QTE never creates or reconfigures the `SIGNALS` stream.** The broker owns
   it; editing another service's durability guarantees from here would be a bug.
 

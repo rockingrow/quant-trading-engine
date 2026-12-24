@@ -502,6 +502,7 @@ async def publish_demo_signals(
     connection = bus or NatsBus(
         url=settings.broker_nats_url,
         token=settings.broker_nats_token,
+        user=settings.broker.nats_user,
         name="qte-demo-signal",
     )
     owns_bus = bus is None
