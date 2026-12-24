@@ -12,6 +12,10 @@ then two analysis blocks (performance, trades) that tab between views. Naming
 follows theirs where the statistic is theirs, so a QTE report and a TV chart of
 the same idea can be compared row by row rather than translated.
 
+What a tester does not show, whether the result is worth its risk and would
+survive a second draw, is computed in :mod:`qte_backtest.visualize.strength`.
+What each figure means is written down in :mod:`qte_backtest.visualize.guide`.
+
 Two rules the derivations obey:
 
 * **Nothing is invented.** A statistic that needs data the replay never had —
@@ -24,12 +28,16 @@ Two rules the derivations obey:
 
 from __future__ import annotations
 
+import calendar
 import math
 import statistics
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+
+from qte_backtest.visualize.guide import build_guide
+from qte_backtest.visualize.strength import build_strength
 
 #: How many bins the returns histogram gets. Enough to show a shape, few enough
 #: that a 40-trade run does not turn into a picket fence of single counts.
@@ -70,6 +78,8 @@ def build_view(report: dict[str, Any]) -> dict[str, Any]:
 
     curve = _curve(trades, equity)
     benchmark = _benchmark(market, equity)
+    periodical = _periodical(trades, metrics, curve, equity)
+    strength = _strength(trades, metrics, curve, periodical, equity)
 
     return {
         "meta": _meta(report, run, data, metrics, trades),
@@ -77,10 +87,12 @@ def build_view(report: dict[str, Any]) -> dict[str, Any]:
         "curve": curve,
         "benchmark": benchmark,
         "market": _market(market, trades),
+        "strength": strength,
         "breakdown": _breakdown(metrics, trades),
-        "periodical": _periodical(trades, metrics, curve, equity),
+        "periodical": periodical | _daily_figures(strength),
+        "monthly": _monthly(periodical["buckets"]["month"], equity),
         "benchmarking": _benchmarking(curve, benchmark, market, equity, metrics),
-        "growth": _growth(curve, equity),
+        "growth": _growth(curve, equity) | {"underwater_days": strength["underwater_days"]},
         "distribution": _distribution(trades, metrics, equity),
         "streaks": _streaks(trades),
         "details": _details(trades),
@@ -90,6 +102,7 @@ def build_view(report: dict[str, Any]) -> dict[str, Any]:
         "activity": report.get("activity") or {},
         "costs": costs,
         "reading_guide": report.get("reading_guide") or {},
+        "guide": build_guide(),
     }
 
 
@@ -234,7 +247,7 @@ def _headline(metrics: dict[str, Any], curve: dict[str, Any], equity: float) -> 
             "label": "Max drawdown",
             "value": -abs(drawdown),
             "kind": "currency",
-            "sub": _pct_of(-abs(drawdown), curve.get("peak_equity") or equity),
+            "sub": _drawdown_label(metrics, curve),
             "tone": "down" if drawdown else "flat",
         },
         {
@@ -252,6 +265,27 @@ def _headline(metrics: dict[str, Any], curve: dict[str, Any], equity: float) -> 
             "tone": _tone((factor or 0.0) - 1.0) if factor is not None else "flat",
         },
     ]
+
+
+def _worst_drawdown_pct(metrics: dict[str, Any], curve: dict[str, Any]) -> float | None:
+    """The deepest fall as a percentage of the peak it fell *from*.
+
+    Dividing the currency drawdown by the highest equity of the whole run, as
+    this page once did, shrinks an early drawdown by everything earned after it.
+    A report without the stored figure has it read off the curve.
+    """
+    stored = _maybe_float(metrics.get("max_drawdown_pct"))
+    if stored is not None:
+        return stored
+    depths = [
+        -point["drawdown_pct"] for point in curve["points"] if point["drawdown_pct"] is not None
+    ]
+    return max(depths, default=None)
+
+
+def _drawdown_label(metrics: dict[str, Any], curve: dict[str, Any]) -> str | None:
+    deepest = _worst_drawdown_pct(metrics, curve)
+    return None if deepest is None else f"{-deepest if deepest else 0.0:.2f}%"
 
 
 def _realisation_order(trades: Sequence[Trade]) -> list[tuple[int, Trade]]:
@@ -461,17 +495,38 @@ def _breakdown(metrics: dict[str, Any], trades: Sequence[Trade]) -> dict[str, An
         "gross_loss": gross_loss,
         "profit_factor": _maybe_float(metrics.get("profit_factor")),
         "commission_load": round(100.0 * fees / gross_profit, 4) if gross_profit else None,
+        "cost_share": _maybe_float(metrics.get("cost_share_pct")),
         "total_fees": fees,
         "net_pnl": _maybe_float(metrics.get("net_pnl")),
         "groups": {
             "By exit": _group(trades, lambda t: t.row.get("exit_reason") or "—"),
             "By direction": _group(trades, lambda t: "Long" if t.is_long else "Short"),
-            "By month": _group(trades, lambda t: _key(t.closed, "month")),
+            "By month": _group(trades, lambda t: _key(t.closed, "month"), by_name=True),
+            "By weekday": _weekdays(trades),
+            "By entry hour": _group(
+                trades,
+                lambda t: f"{t.opened.astimezone(UTC):%H}:00" if t.opened else "—",
+                by_name=True,
+            ),
         },
     }
 
 
-def _group(trades: Sequence[Trade], key) -> list[dict[str, Any]]:
+def _weekdays(trades: Sequence[Trade]) -> list[dict[str, Any]]:
+    """Results by the weekday a trade was opened on, Monday first."""
+    weekday_rows = _group(
+        trades,
+        lambda t: str(t.opened.astimezone(UTC).weekday()) if t.opened else "—",
+        by_name=True,
+    )
+    for weekday_row in weekday_rows:
+        if weekday_row["name"].isdigit():
+            weekday_row["name"] = calendar.day_name[int(weekday_row["name"])]
+    return weekday_rows
+
+
+def _group(trades: Sequence[Trade], key, *, by_name: bool = False) -> list[dict[str, Any]]:
+    """Results per *key*: best net first, or in label order when time is the label."""
     buckets: dict[str, dict[str, Any]] = {}
     for trade in trades:
         name = str(key(trade))
@@ -486,6 +541,8 @@ def _group(trades: Sequence[Trade], key) -> list[dict[str, Any]]:
         else:
             bucket["loss"] += abs(trade.net)
     rows = sorted(buckets.values(), key=lambda row: row["net"], reverse=True)
+    if by_name:
+        rows.sort(key=lambda row: row["name"])
     for row in rows:
         for field in ("profit", "loss", "net"):
             row[field] = round(row[field], 6)
@@ -519,6 +576,72 @@ def _periodical(
         "buckets": {
             period: _bucket_pnl(trades, period) for period in ("day", "week", "month", "year")
         },
+    }
+
+
+def _strength(
+    trades: Sequence[Trade],
+    metrics: dict[str, Any],
+    curve: dict[str, Any],
+    periodical: dict[str, Any],
+    equity: float,
+) -> dict[str, Any]:
+    """Hand :mod:`strength` the trades in the order their P&L was realised."""
+    ordered = [trade for _, trade in _realisation_order(trades)]
+    return build_strength(
+        results_net=[trade.net for trade in ordered],
+        r_values=[trade.r for trade in ordered if trade.r is not None],
+        moments=[trade.realised for trade in ordered],
+        opened=min((trade.opened for trade in trades if trade.opened), default=None),
+        equity=equity,
+        cagr=periodical["cagr"],
+        max_drawdown_pct=_worst_drawdown_pct(metrics, curve),
+        monthly_net=[row["net"] for row in periodical["buckets"]["month"]],
+        total_cost=_maybe_float(metrics.get("total_cost")),
+    )
+
+
+def _daily_figures(strength: dict[str, Any]) -> dict[str, Any]:
+    """The two daily ratios the Periodical tab shares with the scorecard."""
+    by_key = {score_row["key"]: score_row["value"] for score_row in strength["rows"]}
+    return {"sharpe_daily": by_key["sharpe"], "sortino_daily": by_key["sortino"]}
+
+
+def _monthly(month_buckets: Sequence[dict[str, Any]], equity: float) -> dict[str, Any]:
+    """The year-by-month grid, in percent of starting equity when there is one."""
+    percent_scale = 100.0 / equity if equity else 1.0
+    results = {
+        bucket["t"]: bucket["net"] * percent_scale
+        for bucket in month_buckets
+        if bucket["t"] != "unknown"
+    }
+    if not results:
+        return {"available": False}
+    month_results = list(results.values())
+    first_year, last_year = int(min(results)[:4]), int(max(results)[:4])
+    year_rows = []
+    for grid_year in range(first_year, last_year + 1):
+        year_cells = [
+            results.get(f"{grid_year:04d}-{grid_month:02d}") for grid_month in range(1, 13)
+        ]
+        traded_cells = [result for result in year_cells if result is not None]
+        year_rows.append(
+            {
+                "year": grid_year,
+                "months": [_clean(result) for result in year_cells],
+                "total": round(sum(traded_cells), 6) if traded_cells else None,
+            }
+        )
+    return {
+        "available": True,
+        "unit": "percent" if equity else "currency",
+        "years": year_rows,
+        "best": round(max(month_results), 6),
+        "worst": round(min(month_results), 6),
+        "average": round(statistics.fmean(month_results), 6),
+        "winning_pct": round(
+            100.0 * sum(1 for result in month_results if result > 0) / len(month_results), 2
+        ),
     }
 
 
@@ -862,17 +985,21 @@ def _details(trades: Sequence[Trade]) -> dict[str, Any]:
         ("Average profit", "currency", lambda t: _mean([x.net for x in t if x.net > 0])),
         ("Average loss", "currency", lambda t: _mean([x.net for x in t if x.net < 0])),
         ("Average profit / average loss", "ratio", _payoff),
-        ("Largest profit", "currency", lambda t: max((x.net for x in t), default=None)),
-        ("Largest loss", "currency", lambda t: min((x.net for x in t), default=None)),
+        (
+            "Largest profit",
+            "currency",
+            lambda t: max((x.net for x in t if x.net > 0), default=None),
+        ),
+        ("Largest loss", "currency", lambda t: min((x.net for x in t if x.net < 0), default=None)),
         (
             "Largest profit as % of gross profit",
             "percent",
-            lambda t: _share(max((x.net for x in t), default=0.0), gross_profit),
+            lambda t: _share(max((x.net for x in t if x.net > 0), default=0.0), gross_profit),
         ),
         (
             "Largest loss as % of gross loss",
             "percent",
-            lambda t: _share(abs(min((x.net for x in t), default=0.0)), gross_loss),
+            lambda t: _share(abs(min((x.net for x in t if x.net < 0), default=0.0)), gross_loss),
         ),
         ("Outliers", "count", lambda t: len(_outliers([x.net for x in t]))),
         ("Outliers P&L", "currency", lambda t: sum(_outliers([x.net for x in t]))),

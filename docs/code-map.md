@@ -108,5 +108,5 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | Backtest replay, fills, metrics, reports | `src/qte_backtest/{replay,execution,metrics,report,diagnostics}.py` |
 | What a replay charges a fill, per symbol and per account type (`--cost-profile`) | `src/qte_backtest/costs.py`, `config/costs.example.toml` |
 | Parquet history: download to `data/parquet/<source>/`, read one file | `src/qte_backtest/{downloader,data_store}.py` |
-| Backtest HTML dashboard | `src/qte_backtest/visualize/` |
+| Backtest HTML dashboard: panels, strength scorecard and bootstrap, the guide text under every section | `src/qte_backtest/visualize/{view,strength,guide}.py`, `src/qte_backtest/visualize/assets/`, `tests/test_visualize{,_strength}.py` |
 | The auto-generated `Latest artefacts` block at the bottom of each `docs/concepts/<strategy>.md` — rewritten by every reporting run | `src/qte_backtest/doc_reference.py`, `make doc-reference` |
