@@ -24,6 +24,7 @@ from qte_bot.engine_client import EngineClient
 from qte_bot.pagination import PageStore
 from qte_shared.entry_gate import ENTRY_GATE_FLAG, EntryGate
 from qte_shared.models import SignalAction, TickEvent
+from qte_shared.strategies.mapping import Pairing, SymbolMapping
 from qte_shared.strategies.strategy_base import SignalIntent, StrategyBase
 from qte_shared.timeframes import floor_to_bucket
 from qte_strategy_engine.runner import ENTRY_GATE_REREAD_SECONDS
@@ -482,6 +483,35 @@ async def test_a_silent_runner_still_leaves_the_mounted_strategies_to_block(chat
     chat.engine.mounted_strategy_names = mounted
     await chat.entries()
     assert "not answering" in chat.message.text and len(chat.message.buttons) == 1
+
+
+async def test_a_silent_runner_with_no_mount_record_leaves_the_mapped_strategies(chat):
+    async def mounted():
+        return []
+
+    async def mapping():
+        return SymbolMapping(pairings=(Pairing(symbol="XAUUSD", strategy=STRATEGY),))
+
+    chat.engine.mounted_strategy_names = mounted
+    chat.engine.strategy_mapping = mapping
+    await chat.entries()
+    await chat.press(STRATEGY)
+    chat.bus.silent = {"status", "set_entry_gate"}
+    await chat.press("Block, keep")
+    assert chat.stored.strategies == {STRATEGY}
+
+
+async def test_an_unreadable_mapping_still_leaves_the_mounted_strategies(chat):
+    async def mounted():
+        return [STRATEGY]
+
+    async def mapping():
+        raise ValueError("not a table")
+
+    chat.bus.silent = {"status"}
+    chat.engine.mounted_strategy_names = mounted
+    chat.engine.strategy_mapping = mapping
+    assert await chat.engine.strategy_names() == ([STRATEGY], False)
 
 
 async def test_a_button_for_a_strategy_that_is_gone_changes_nothing(chat):
