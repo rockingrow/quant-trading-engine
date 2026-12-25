@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **QTE's own NATS can run one login per role** (`QTE_NATS__USER=qte`, blank by
+  default). The ingester then logs in as `ingester` with
+  `QTE_NATS__INGESTER_TOKEN` and may only publish bars and answer history
+  requests: a password leaked from its machine no longer sends the engine a
+  `FLAT`, switches shadow mode, reads other clients' messages or deletes a stream.
+  It can still publish false bars. In this mode QTE creates the ingester's stream,
+  `ALGO_BROKER__NATS_TOKEN` is no longer borrowed from `QTE_NATS__TOKEN` (nor
+  once `ALGO_BROKER__NATS_USER` is set), and NATS does not start on a missing,
+  reused or unusable password. Needs the ingester version that knows `NATS_USER`;
+  the switching steps and the way back are in `docs/mt5-ingester.md`. Blank
+  changes nothing.
 - **New positions can be stopped while the open ones run on.** `/entries` lists
   every strategy and stops or resumes one; `/weekend` switches weekend mode, which
   stops them all, crypto included, until it is switched off. Exits still leave as

@@ -64,6 +64,11 @@ BUSY_REPLY = json.dumps({"code": 503, "status": "queue full"}).encode()
 #: How long the receiver waits for queue room before pulling again.
 _ROOM_POLL_SECONDS = 0.05
 
+#: The stream as the ingester would create it (its ``NATS_STREAM_MAX_AGE_SECONDS``
+#: and ``NATS_DUPLICATE_WINDOW_SECONDS`` defaults), for :meth:`_open_stream`.
+_STREAM_MAX_AGE_SECONDS = 7 * 24 * 3600.0
+_STREAM_DUPLICATE_WINDOW_SECONDS = 120.0
+
 
 class IngesterBarFeed(LiveFeed):
     """Streams the ingester's closed bars into a candle handler until stopped."""
@@ -144,6 +149,7 @@ class IngesterBarFeed(LiveFeed):
         return NatsBus(
             url=self._config.server_url,
             token=self._config.server_token,
+            user=self._config.server_user,
             name=f"qte-{self.name}",
         )
 
@@ -187,11 +193,10 @@ class IngesterBarFeed(LiveFeed):
     async def _consume_stream(self, bus: NatsBus) -> None:
         """Pull from the ingester's stream through a durable consumer."""
         stream = self._config.stream
+        await self._create_stream(bus)
         try:
             await bus.js.stream_info(stream)
         except NotFoundError as exc:
-            # The ingester creates its stream on its first JetStream connect.
-            # QTE must not: the duplicate window and retention are its promises.
             raise ProviderError(
                 f"JetStream stream {stream!r} does not exist on {self._config.server_url} — "
                 "start algo-trading-ingester with NATS_JETSTREAM_ENABLED=true, or check "
@@ -238,8 +243,28 @@ class IngesterBarFeed(LiveFeed):
                 self.messages_received += 1
                 await message.ack()
 
+    async def _create_stream(self, bus: NatsBus) -> None:
+        """Create the ingester's stream for it, where its login may not.
+
+        On a shared token this does nothing: the ingester creates the stream on
+        its first JetStream connect, and the duplicate window and retention are
+        its promises. With one login per role it may not
+        (``config/nats-roles.conf`` says why), so QTE does, with the ingester's
+        defaults and under the name the ingester looks for, and never touches
+        one that exists.
+        """
+        if self._config.server_user:
+            await bus.ensure_stream(
+                self._config.published_stream,
+                [f"{self._config.subject_prefix}.>"],
+                duplicate_window=_STREAM_DUPLICATE_WINDOW_SECONDS,
+                max_age=_STREAM_MAX_AGE_SECONDS,
+            )
+
     async def _consume_core(self, bus: NatsBus) -> None:
         """Subscribe on core NATS; nothing is replayed after an outage."""
+        # Not read here, but an ingester with JetStream on needs it to connect.
+        await self._create_stream(bus)
         await bus.subscribe(self._config.subject_filter, self._on_core_message)
         self._attempt = 0
         log.info(

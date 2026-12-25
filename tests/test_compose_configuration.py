@@ -346,6 +346,16 @@ def test_nats_serves_the_tailnet_token_and_refuses_to_render_without_one(render_
     assert "QTE_NATS__TOKEN" in refusal
 
 
+def test_the_nats_logins_reach_the_server_and_are_off_by_default(render_compose):
+    server = render_compose()["services"]["nats"]["environment"]
+    assert (server["QTE_NATS__USER"], server["QTE_NATS__INGESTER_TOKEN"]) == ("", "")
+
+    server = render_compose({"QTE_NATS__USER": "qte", "QTE_NATS__INGESTER_TOKEN": "second"})
+    environment = server["services"]["nats"]["environment"]
+    assert environment["QTE_NATS__USER"] == "qte"
+    assert environment["QTE_NATS__INGESTER_TOKEN"] == "second"
+
+
 # ── Tailscale ─────────────────────────────────────────────────────────────
 #
 # Three files describe one setup and nothing this repository runs validates
@@ -568,6 +578,7 @@ FORECAST_WITHHELD = {
     "QTE_BOT__TELEGRAM_TOKEN": "bot-secret",
     "QTE_DATA_PROVIDER_API_KEY": "vendor-secret",
     "QTE_MT5__NATS_TOKEN": "ingester-secret",
+    "QTE_NATS__INGESTER_TOKEN": "ingester-login-secret",
     "TAILSCALE_AUTHKEY": "tailnet-secret",
     # An address may carry a login, and no model has a reason to reach the broker.
     "ALGO_BROKER__NATS_URL": "nats://user:first-login@broker:4222",

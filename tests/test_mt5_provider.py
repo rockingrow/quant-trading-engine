@@ -34,6 +34,7 @@ from qte_shared.models import Candle
 from qte_shared.providers import create_provider, get_provider_class
 from qte_shared.providers.mt5 import Mt5Provider, Mt5Settings, protocol
 from qte_shared.providers.mt5.feed import ACCEPTED_REPLY, BUSY_REPLY, IngesterBarFeed
+from qte_shared.providers.mt5.history import IngesterHistorySource
 from qte_shared.providers.mt5.protocol import IngesterPayloadError, decode_bar_closed
 
 EXAMPLE_PLAN = "config/data_providers/mt5.example.toml"
@@ -151,6 +152,40 @@ def test_a_blank_server_falls_back_to_qtes_own_bus(monkeypatch):
 
     own = Mt5Settings(nats_url="nats://ingester:4222", nats_token="ingester-token")
     assert (own.server_url, own.server_token) == ("nats://ingester:4222", "ingester-token")
+
+
+def test_qtes_login_name_goes_with_qtes_token_only(monkeypatch):
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    monkeypatch.setattr(settings.nats, "token", "qte-password")
+    shared = Mt5Settings()
+    assert (shared.server_user, shared.server_token) == ("qte", "qte-password")
+
+    own = Mt5Settings(nats_url="nats://ingester:4222", nats_token="ingester-token")
+    assert (own.server_user, own.server_token) == ("", "ingester-token")
+
+
+def test_qtes_password_is_never_lent_to_another_server(monkeypatch):
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    monkeypatch.setattr(settings.nats, "token", "qte-password")
+    other = Mt5Settings(nats_url="nats://ingester:4222")
+    assert (other.server_user, other.server_token) == ("", "")
+
+
+def test_a_leftover_token_does_not_replace_qtes_login_on_its_own_server(monkeypatch):
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    monkeypatch.setattr(settings.nats, "token", "qte-password")
+    for address in ("", settings.nats.url):
+        leftover = Mt5Settings(nats_url=address, nats_token="old-shared-token")
+        assert (leftover.server_user, leftover.server_token) == ("qte", "qte-password")
+
+
+def test_the_feed_and_the_history_source_log_in_alike(monkeypatch):
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    monkeypatch.setattr(settings.nats, "token", "qte-password")
+    feed = IngesterBarFeed({"XAUUSD": ("M15",)}, None, Mt5Settings())
+    history = IngesterHistorySource(Mt5Settings())
+    for bus in (feed._default_bus(), history._default_bus()):
+        assert (bus._user, bus._token) == ("qte", "qte-password")
 
 
 def test_the_token_never_shows_in_a_repr():
@@ -602,6 +637,35 @@ async def test_a_missing_stream_is_reported_not_created():
     feed = feed_for(FakeBus(FakeJetStream(FakePullSubscription([]), stream_exists=False)), None)
     with pytest.raises(ProviderError, match="NATS_JETSTREAM_ENABLED"):
         await feed._consume_stream(feed._bus_factory())
+
+
+@pytest.mark.parametrize("jetstream", [True, False])
+async def test_with_a_login_per_role_qte_creates_the_missing_stream(monkeypatch, jetstream):
+    """The ingester's login may not: whoever creates it picks its republish target."""
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    asked: dict = {}
+
+    async def ensure_stream(name, subjects, **options):
+        asked.update(name=name, subjects=subjects, **options)
+
+    # The stream stays missing under the misconfigured name QTE reads.
+    bus = FakeBus(FakeJetStream(FakePullSubscription([]), stream_exists=False))
+    bus.ensure_stream = ensure_stream
+    feed = feed_for(bus, None, jetstream=jetstream, stream="MISTYPED")
+    if jetstream:
+        with pytest.raises(ProviderError, match="QTE_MT5__STREAM"):
+            await feed._consume_stream(bus)
+    else:
+        bus._closed_event.set()
+        await feed._consume_core(bus)
+
+    # The ingester's own defaults, so a stream made here is the one it would make.
+    assert asked == {
+        "name": "INGESTER",
+        "subjects": ["INGESTER.>"],
+        "duplicate_window": 120.0,
+        "max_age": 604800.0,
+    }
 
 
 async def test_a_core_request_gets_its_200_before_the_engine_runs():

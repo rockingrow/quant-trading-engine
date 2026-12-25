@@ -104,6 +104,10 @@ class NatsSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="QTE_NATS__", extra="ignore")
 
     url: str = "nats://localhost:4222"
+    #: Blank: ``token`` is the one every client of the bus shares. ``qte``: the
+    #: server runs one login per role (``config/nats-roles.conf``) and ``token``
+    #: is this login's password.
+    user: str = ""
     token: str = ""
     subject_prefix: str = "QTE"
     connect_timeout: float = 5.0
@@ -711,6 +715,14 @@ class Settings(BaseSettings):
 
     @property
     def broker_nats_token(self) -> str:
+        """The broker's credential, or ours where both sides share one token.
+
+        Never ours once either side logs in by name: borrowed, it would be sent
+        to the broker's server as the wrong login's password. Blank instead,
+        which ``NatsBus.connect`` refuses, naming the variable to set.
+        """
+        if self.nats.user or self.broker.nats_user:
+            return self.broker.nats_token
         return self.broker.nats_token or self.nats.token
 
 

@@ -89,6 +89,10 @@ production you normally point `ALGO_BROKER__NATS_URL` at the **broker's** NATS,
 because that is where the `SIGNALS` stream its workers consume actually lives —
 publishing to a second cluster means nobody ever receives the signals.
 
+QTE's own server can run one login per role, so that what the ingester's host
+holds no longer commands the engine: see
+[One login per role](mt5-ingester.md#one-login-per-role).
+
 ## Going live
 
 1. **Backtest** until the numbers hold up.

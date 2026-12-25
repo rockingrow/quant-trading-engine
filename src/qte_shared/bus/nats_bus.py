@@ -45,6 +45,10 @@ class NatsBus:
         name: str = "qte",
         user: str = "",
     ) -> None:
+        # The name goes with the password: a caller that brings a token of its
+        # own must not have it presented under the login of QTE's bus.
+        if token is None:
+            user = settings.nats.user
         self._url = url or settings.nats.url
         self._token = token if token is not None else settings.nats.token
         self._name = name
@@ -92,7 +96,8 @@ class NatsBus:
         if not self._token:
             raise RuntimeError(
                 f"NATS at {self._url} requires a token — set QTE_NATS__TOKEN "
-                "(or ALGO_BROKER__NATS_TOKEN for the broker's own cluster)"
+                "(or ALGO_BROKER__NATS_TOKEN for the broker's own cluster, "
+                "QTE_MT5__NATS_TOKEN for an ingester's)"
             )
         options: dict[str, Any] = {
             "servers": [self._url],
@@ -272,7 +277,11 @@ class NatsBus:
         return subscription
 
     async def ensure_stream(
-        self, name: str, subjects: list[str], duplicate_window: float = 120.0
+        self,
+        name: str,
+        subjects: list[str],
+        duplicate_window: float = 120.0,
+        max_age: float | None = None,
     ) -> None:
         """Create the stream if absent; leave an existing one alone.
 
@@ -295,6 +304,7 @@ class NatsBus:
                     subjects=subjects,
                     retention=js_api.RetentionPolicy.LIMITS,
                     storage=js_api.StorageType.FILE,
+                    max_age=max_age,
                     duplicate_window=duplicate_window,
                 )
             )

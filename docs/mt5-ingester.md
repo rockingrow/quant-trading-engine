@@ -60,7 +60,7 @@ ingester and provider plan still determine which bars ingestion can supply.
   ingester names the stream after that prefix's first token. Its
   `NATS_HOST`/`NATS_PORT` normally name QTE's own NATS, so
   `QTE_MT5__NATS_URL`/`QTE_MT5__NATS_TOKEN` stay blank and fall back to
-  `QTE_NATS__*`. Symbols are the bare names in its `MT5_SYMBOLS`, timeframes a
+  `QTE_NATS__*` ([logins](#one-login-per-role)). Symbols are the bare names in its `MT5_SYMBOLS`, timeframes a
   subset of its `MT5_TIMEFRAMES`.
 - **The wire contract is a list, not a constant.** `schema_versions` in
   `config/data_providers/mt5.toml` is which of the ingester's `schema_version`
@@ -87,3 +87,70 @@ ingester and provider plan still determine which bars ingestion can supply.
   planned by only one. The list is part of the state identity — see
   [state isolation](state-isolation.md). `binance` is a placeholder
   today: listed, it stops ingestion at start-up as not implemented.
+
+## One login per role
+
+`QTE_NATS__USER` in QTE's `.env` picks how clients log in to QTE's own NATS.
+Rights are in [`config/nats-roles.conf`](../config/nats-roles.conf), which is
+tracked and holds no secret; passwords are in `.env`.
+
+| `QTE_NATS__USER` | Who logs in with what | What a credential leaked from the ingester's host can do |
+| --- | --- | --- |
+| blank (default) | every client uses the one `QTE_NATS__TOKEN` | everything: `FLAT`, shadow mode, deleting the streams |
+| `qte` | two logins, one per role | publish false bars and false history |
+
+| Login | Password (QTE's `.env`) | May publish | May subscribe |
+| --- | --- | --- | --- |
+| `qte`: every process of the stack | `QTE_NATS__TOKEN` | everything | everything |
+| `ingester` | `QTE_NATS__INGESTER_TOKEN` | `INGESTER.>`, `INGESTER_RPC.online.*`, the state of the `INGESTER` stream (read-only), the reply to a history request | `INGESTER_RPC.history.>`, its own inbox `_INBOX_ingester.>` |
+
+- **False bars are the gap that stays open.** Publishing bars is the ingester's
+  job, and strategies trade on them, so this login still has to be kept secret.
+  It can also fill the stream's disk, and point the server's fixed "stored"
+  acknowledgement at any subject; the control handlers log and drop those.
+- **QTE creates the stream in this mode**, with the ingester's defaults (7 days,
+  a 120 s duplicate window). Whoever creates a stream picks where the server
+  republishes its messages, past every rule in the file, so the ingester may not.
+  Its `NATS_STREAM_MAX_AGE_SECONDS` and `NATS_DUPLICATE_WINDOW_SECONDS` then have
+  no effect on a stream made here.
+- **The rights name the prefix `INGESTER`.** The ingester's `.env.example` ships
+  `INGEST`: set its `NATS_SUBJECT_PREFIX=INGESTER`, or change every `INGESTER` in
+  the file. A refused subject reads `Permissions Violation` in the client's log.
+- **QTE's login stays on QTE's server.** There, a `QTE_MT5__NATS_TOKEN` left over
+  from the shared token is ignored. With `QTE_MT5__NATS_URL` on another server,
+  QTE sends that token and never its own password; blank, the feed refuses to
+  connect.
+- **The broker has no login here.** It never connects to QTE's NATS; QTE connects
+  to the broker's, with `ALGO_BROKER__NATS_TOKEN`, which is no longer borrowed
+  from `QTE_NATS__TOKEN` once `QTE_NATS__USER` is set. Where QTE and the broker
+  share one server, leave `QTE_NATS__USER` blank: the broker and its workers would
+  have no login on QTE's, and the broker's own roles do not cover `QTE.>`.
+
+### Switching
+
+The server accepts one mode at a time, so the ingester is cut off until it has
+its login. QTE asks for the bars of that gap once it is back. Pick a quiet moment.
+
+1. Deploy a QTE and an ingester that know the login names. Nothing changes while
+   they are blank. Check that `ALGO_BROKER__NATS_TOKEN` is set.
+2. `make stop`. Do not flip the switch under a running stack: `make start-prod`
+   restarts NATS before it checks who owns the book, the running engine can no
+   longer answer on its old token, and the start stops there.
+3. In QTE's `.env`, set `QTE_NATS__USER=qte` and **two new, different** passwords
+   in `QTE_NATS__TOKEN` and `QTE_NATS__INGESTER_TOKEN` (`openssl rand -hex 24`
+   each; letters, digits and `_.~+/=-` only). `QTE_NATS__TOKEN` must be new as
+   well: the ingester's host holds the old value, and it would now be the
+   unrestricted login's password.
+4. In the ingester's `.env`: `NATS_USER=ingester`,
+   `NATS_TOKEN=<QTE_NATS__INGESTER_TOKEN>`, `NATS_SUBJECT_PREFIX=INGESTER`.
+5. Start QTE the way you always do (`make start` or `make start-prod`), then
+   restart the ingester. `make status` must report the ingester as answering.
+
+Put the login in these variables, never in the URL (`nats://user:password@host`):
+URLs are logged.
+
+If NATS does not come up, `docker compose logs nats` names the missing, reused or
+unusable password. **To go back**, `make stop`, blank `QTE_NATS__USER` in QTE's `.env` and
+`NATS_USER` in the ingester's, give the ingester QTE's `QTE_NATS__TOKEN`, and
+start both; the stream and its bars stay. To replace a leaked ingester password,
+change `QTE_NATS__INGESTER_TOKEN`, run your start command again and update the ingester.
