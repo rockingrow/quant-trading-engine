@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reused or unusable password. Needs the ingester version that knows `NATS_USER`;
   the switching steps and the way back are in `docs/mt5-ingester.md`. Blank
   changes nothing.
+- **New positions can be stopped while the open ones run on.** `/entries` lists
+  every strategy and stops or resumes one; `/weekend` switches weekend mode, which
+  stops them all, crypto included, until it is switched off. Exits still leave as
+  usual, unlike under `/prevent`. Both offer to send a `FLAT` for what is open.
+  Restart the runner and the bot together: an older runner ignores the block.
+- **`/forecast` is picked with buttons**: all models or one, then all symbols or
+  one. The typed form still works. A bare `/forecast` no longer prints every
+  model's parameters; choosing the model does.
 - **The engine can log in to the broker's NATS by name**
   (`ALGO_BROKER__NATS_USER`, blank by default). A broker that runs one login per
   role expects `engine` here, with its `NATS_ENGINE_TOKEN` as
@@ -79,6 +87,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Starting the stack no longer rewrites `uv.lock`.** The lockfile still recorded
+  1.0.1 after the 1.1.0 version bump, so `uv run` relocked it in every checkout.
+  `make check` now runs `make lock-check` first and fails on a stale lockfile.
+
+- **`/entries` can block a strategy while the runner is down, whatever the mount
+  record holds.** The bot offered only the strategies the last
+  `make strategy-mount` had recorded, so without that record a button was refused
+  as out of date and the block was not stored. It now offers the mapped ones too.
 - **A position opened before a restart can be managed again by its strategy.**
   After a restart the runner told a strategy only the ids of its open cycles, so
   one that keeps its own record of a trade no longer closed on its own conditions;
@@ -826,7 +842,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   account-wide ceiling, bundle exclusions, and existing support for multiple
   trade cycles per strategy/symbol pair.
 
-
 ### Fixed
 
 - **A Redis connection the container network dropped is detected instead of
@@ -855,7 +870,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Redis's own exceptions are treated this way: the builtin `TimeoutError` would
   also catch a history request the MT5 ingester never answered, and that outage
   must not read as Redis being unreachable at a level nobody is paged for.
-
 
 ## [0.1.1] - 2026-10-19
 

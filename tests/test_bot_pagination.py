@@ -23,6 +23,7 @@ from qte_bot.pagination import (
     TextSection,
     page_keyboard,
 )
+from qte_shared.entry_gate import EntryGate
 from qte_shared.forecasts import ForecastResult, ForecastState, ForecastTrigger
 from qte_shared.forecasts.broadcast import ForecastBroadcast
 from qte_shared.market_data_plan import MarketDataPlan, SymbolFeed
@@ -154,7 +155,20 @@ def every_long_listing() -> dict[str, Paginator]:
             ],
             NAMESPACE,
         ),
-        "forecast models": presenters.forecast_models(
+        "entries": presenters.entry_menu(
+            STRATEGIES,
+            EntryGate(strategies=set(STRATEGIES[:4]), weekend=True),
+            NAMESPACE,
+            runner_answered=False,
+        ),
+        "forecast models": presenters.forecast_model_menu(
+            [
+                {"name": name, "symbols": SYMBOLS, "schedule": "weekly, MON 00:00 UTC"}
+                for name in STRATEGIES
+            ],
+            NAMESPACE,
+        ),
+        "forecast symbols": presenters.forecast_symbol_menu(
             [
                 {
                     "name": "FVG",
@@ -167,6 +181,7 @@ def every_long_listing() -> dict[str, Paginator]:
                 }
             ],
             NAMESPACE,
+            every_model=False,
         ),
         "forecast": presenters.forecast_results(
             "FVG",
@@ -255,6 +270,34 @@ def test_an_entry_taller_than_the_screen_is_cut_rather_than_overflowing():
     [page_text] = listing.page_texts
     assert height_of(page_text) <= IPHONE_14_PRO.line_budget
     assert "<b>" not in page_text and "…" in page_text
+
+
+@pytest.mark.parametrize("command", ["entries", "forecast models", "forecast symbols"])
+def test_every_choice_of_a_menu_is_on_exactly_one_page(command):
+    menu = every_long_listing()[command]
+    offered = [
+        button.callback_data
+        for number in range(len(menu.page_texts))
+        for row in menu.choice_rows(number)
+        for button in row
+    ]
+    expected = SYMBOLS if command == "forecast symbols" else STRATEGIES
+    for name in expected:
+        ending = f":{presenters.name_token(name)}"
+        matching = {entry for entry in offered if entry.endswith(ending)}
+        assert len(matching) == 1
+    assert all(len(entry.encode()) <= 64 for entry in offered)
+
+
+def test_a_menu_keeps_its_choices_and_its_page_buttons_together():
+    page_store = PageStore()
+    first = page_store.publish(every_long_listing()["forecast models"])
+    rows = first["reply_markup"].inline_keyboard
+    assert rows[0][0].text == "All models"
+    assert rows[-1][0].text == "Next ▶"
+    second = page_store.turn(rows[-1][0].callback_data)
+    assert second["reply_markup"].inline_keyboard[0][0].text == "All models"
+    assert second["reply_markup"].inline_keyboard[1] != rows[1]
 
 
 # ── What a carried-over list says it is ───────────────────────────────────

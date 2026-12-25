@@ -42,6 +42,9 @@ the digest. Before a commit, a pull request or a report, read the section that a
   `## [Unreleased]`, below the fitting heading (`### Added`, `### Changed`, `### Removed`,
   `### Fixed`, `### Security`), newest first. Create the section above the newest release
   when it is missing; never rename it to a version.
+- **Relock with `pyproject.toml`**: after changing its version or dependencies, run
+  `make lock` and commit `uv.lock` in the same commit. Otherwise every `uv run`, `make start`
+  included, rewrites the lockfile in each checkout.
 - **English** for comments, docstrings, identifiers, log and exception strings, and every
   Markdown file.
 - **Names of at least 6 characters that carry their meaning** (`candles` not `df`,
@@ -95,7 +98,7 @@ the digest. Before a commit, a pull request or a report, read the section that a
 
 ```bash
 uv run pytest tests/test_replay.py -q   # one file while iterating
-make check                              # Ruff + pytest, before handing back a code change
+make check                              # lockfile + Ruff + pytest, before handing back a code change
 make format                             # ruff format and import sort
 make db-check                           # also, when models or migrations changed
 make audit                              # also, when the signal contract or a strategy changed

@@ -71,6 +71,7 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | `make demo-signal` / `qte-control demo-signal`: one open cycle per mounted strategy on the broker's demo subject (Telegram only, never a worker) | `src/qte_strategy_engine/demo_signal.py`, `tests/test_demo_signal.py` |
 | Control plane the bot and `qte-control` both call (NATS request/reply) | `src/qte_shared/bus/control_router.py`, `src/qte_strategy_engine/control_plane.py`, `_build_control_router` in `src/qte_ingestion/service.py`, `Subjects.{engine,ingestion}_control` |
 | Pausing decisions per symbol/strategy (`/prevent`, `/allow`) | `src/qte_shared/bar_gate.py` |
+| Stopping new positions while open ones run on (`/entries`, `/weekend`) | `src/qte_shared/entry_gate.py`, `_entry_is_blocked` in `src/qte_strategy_engine/runner.py`, `_switch_entries` in `src/qte_bot/handlers.py`, `tests/test_entry_gate.py` |
 | Optional Tailscale node: tailnet forwards, signals to the broker over the tailnet | `docker-compose.yml` (`tailscale`, `broker-nats-relay`), `config/tailscale/{serve.json,policy.hujson}`, `TAILSCALE_ENABLED` in the `Makefile` |
 
 ## Telegram: bot, notifications, charts
@@ -78,7 +79,7 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | Task or concept | Primary location |
 | --- | --- |
 | Operator's Telegram bot: commands, access, tables | `src/qte_bot/`, `QTE_BOT__*` |
-| The bot's one pagination pattern: screen-sized pages, Prev/Next, for every listing | `src/qte_bot/pagination.py`, `tests/test_bot_pagination.py` |
+| The bot's one pagination pattern: screen-sized pages, Prev/Next, for every listing, and `ChoiceMenu` for one picked from with buttons | `src/qte_bot/pagination.py`, `tests/test_bot_pagination.py` |
 | `/demo`, `/mapping`, `/provider`: the drill run from the chat, and the two configuration files read back | `fire_demo`/`show_mapping`/`show_providers` in `src/qte_bot/handlers.py`, `tests/test_bot_demo.py`, `tests/test_bot_config.py` |
 | `/models`: the forecast mount scanned on disk, each folder's `BUNDLE_VERSION.json` and recorded models, one box per folder | `scan_mounted_forecasts` in `src/qte_bot/mounts.py`, `presenters.forecast_bundles`, `tests/test_bot_models.py` |
 | `/strategies`: the mount scanned on disk, each folder's `BUNDLE_VERSION.json` and published strategies, one box per folder | `src/qte_bot/mounts.py`, `presenters.strategy_bundles`, `tests/test_bot_strategies.py` |

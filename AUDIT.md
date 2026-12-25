@@ -276,9 +276,31 @@ study to find out which page mattered.
 
 ---
 
+## 9. `pyproject.toml` and `uv.lock` change together
+
+- After changing the version or a dependency in `pyproject.toml`, run `make lock`
+  and commit `uv.lock` in the same commit. A release version bump counts too.
+- Do not discard a `uv.lock` diff that `uv run` produced before reading it: it
+  usually means the committed lockfile is stale.
+
+**Why:** `uv run` relocks a stale lockfile by itself, so a missed relock shows up
+as a modified `uv.lock` in every checkout that starts the stack.
+
+**Check before committing:**
+
+```bash
+make lock-check
+```
+
+It must run before any `uv run`, which would repair the file and hide the problem.
+
+---
+
 ## Before you call the work done
 
-- [ ] `make check` passes (Ruff + pytest)
+- [ ] `make check` passes (lockfile, Ruff, pytest)
+- [ ] `uv.lock` is committed with any `pyproject.toml` version or dependency
+      change (rule 9)
 - [ ] Comments, docstrings and Markdown are English (rule 2)
 - [ ] New names are explicit and ≥ 6 characters (rule 3)
 - [ ] Reports in one `data/reports/YYYY-MM-DD-<topic>/` subfolder per session,
