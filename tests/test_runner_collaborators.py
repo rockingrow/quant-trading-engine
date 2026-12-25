@@ -54,6 +54,9 @@ class StubHooks:
     async def refresh_bar_gate(self) -> None:
         return None
 
+    async def refresh_entry_gate(self) -> None:
+        return None
+
     async def emit(self, slot, intent, fallback_price, moment) -> None:
         raise AssertionError("the pipeline never re-enters the decision path")
 

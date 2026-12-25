@@ -52,6 +52,11 @@ default for that reason — a configured ceiling makes the traded book a subset 
 the replayed one, which is a divergence an operator chooses knowingly because
 the account enforces its own limit whatever the engine believes.
 
+An operator can also stop new positions, for one strategy or for all of them
+(``/entries`` and ``/weekend``, see :mod:`qte_shared.entry_gate`). :meth:`emit`
+drops the entry and nothing else: the strategy still decides on every bar, so
+its open cycles keep their targets, stops and exits.
+
 Position state is written twice on purpose. The cycle a pair is holding goes to
 Redis (hot, read on every bar) *and* to Postgres (durable), and boot reads both
 and settles where they differ. A re-provisioned cache would otherwise be
@@ -70,6 +75,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
+import time
 from collections import defaultdict
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -84,6 +91,7 @@ from qte_shared.bus import NatsBus, Subjects
 from qte_shared.cache import RedisState
 from qte_shared.config import AccountSettings, settings
 from qte_shared.db import EventRepository
+from qte_shared.entry_gate import ENTRY_GATE_FLAG, EntryGate
 from qte_shared.instance import container_instance_token
 from qte_shared.logging_setup import get_logger
 from qte_shared.models import (
@@ -135,6 +143,10 @@ from qte_strategy_engine.slot import StrategySlot
 from qte_strategy_engine.telegram_notify import TelegramLifecycleNotifier
 
 log = get_logger(__name__)
+
+#: Seconds a blocked strategy may be refused from the gate in memory before the
+#: stored one is read again. Only a strategy deciding on ticks asks that often.
+ENTRY_GATE_REREAD_SECONDS = 5.0
 
 
 def _context_attribute(field_name: str) -> property:
@@ -213,6 +225,10 @@ class StrategyRunner:
         #: See :meth:`emit`; without it two pairs closing a bar on the same
         #: boundary would each read the book before the other had grown.
         self._entries_in_flight = 0
+        #: The newest bar each pair held when an operator's block last refused it.
+        self._refused_on_bar: dict[tuple[str, str], datetime] = {}
+        #: When the entry gate was last asked of Redis, on the monotonic clock.
+        self._entry_gate_read_at = -math.inf
         self._started_at = datetime.now(UTC)
         self._cleaned = False
 
@@ -248,6 +264,7 @@ class StrategyRunner:
     slots = _context_attribute("slots")
     _scope = _context_attribute("scope")
     _bar_gate = _context_attribute("bar_gate")
+    _entry_gate = _context_attribute("entry_gate")
     _stopping = _context_attribute("stopping")
 
     # ── Startup ───────────────────────────────────────────────────────
@@ -271,6 +288,7 @@ class StrategyRunner:
             await self._acquire_ownership()
             await self.refresh_shadow_mode()
             await self.refresh_bar_gate()
+            await self.refresh_entry_gate()
             await self.sink.start()
             await self.telegram.start()
 
@@ -820,6 +838,16 @@ class StrategyRunner:
             return
         self._bar_gate = BarGate.from_payload(stored)
 
+    async def refresh_entry_gate(self) -> None:
+        """Re-read the stored entry gate. A Redis failure keeps the last known one."""
+        self._entry_gate_read_at = time.monotonic()
+        try:
+            stored = await self.state.get_flag(ENTRY_GATE_FLAG, None)
+        except Exception:  # noqa: BLE001 - an unreadable gate keeps the last one
+            log.warning("Could not read the entry gate; keeping %s", self._entry_gate.describe())
+            return
+        self._entry_gate = EntryGate.from_payload(stored)
+
     @staticmethod
     def _strategy_context(slot: StrategySlot, moment: datetime) -> StrategyContext:
         """What the strategy is told on one decision: the pair, the clock and its cycles."""
@@ -1045,6 +1073,8 @@ class StrategyRunner:
         # quiet behind a full book.
         await self.check_ownership()
         if intent.action.is_entry:
+            if await self._entry_is_blocked(slot, intent):
+                return
             if await self._account_is_full(slot, intent):
                 return
             self._entries_in_flight += 1
@@ -1054,6 +1084,50 @@ class StrategyRunner:
                 self._entries_in_flight -= 1
             return
         await self.delivery.emit_intent(slot, intent, fallback_price, moment)
+
+    async def _entry_is_blocked(self, slot: StrategySlot, intent: SignalIntent) -> bool:
+        """Whether an operator stopped this strategy from opening positions.
+
+        Re-read from Redis for each entry, so ``/entries`` and ``/weekend`` hold
+        from the next one even if the NATS broadcast was missed. A blocked strategy
+        that decides on ticks asks again on every one of them, so its repeats
+        within a bar add no audit row and read Redis every few seconds only.
+        """
+        newest_bar = slot.buffer[-1].open_time if slot.buffer else None
+        is_repeat = newest_bar is not None and self._refused_on_bar.get(slot.key) == newest_bar
+        gate_age = time.monotonic() - self._entry_gate_read_at
+        if (
+            is_repeat
+            and gate_age < ENTRY_GATE_REREAD_SECONDS
+            and self._entry_gate.blocks(slot.strategy.name)
+        ):
+            return True
+        await self.refresh_entry_gate()
+        if not self._entry_gate.blocks(slot.strategy.name):
+            return False
+        if is_repeat:
+            return True
+        if newest_bar is not None:
+            self._refused_on_bar[slot.key] = newest_bar
+        log.warning(
+            "Refused %s for %s %s: an operator stopped new positions (%s)",
+            intent.action.value,
+            slot.strategy.name,
+            slot.symbol,
+            self._entry_gate.describe(),
+        )
+        await self.events.record_event(
+            service=SERVICE_NAME,
+            event="entry_refused_by_operator",
+            level="WARNING",
+            payload={
+                "strategy": slot.strategy.name,
+                "symbol": slot.symbol,
+                "action": intent.action.value,
+                "weekend_mode": self._entry_gate.weekend,
+            },
+        )
+        return True
 
     async def _account_is_full(self, slot: StrategySlot, intent: SignalIntent) -> bool:
         """Whether one more position would exceed what the account will hold.
