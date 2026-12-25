@@ -28,6 +28,7 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | Settings and `QTE_*` environment variables | `src/qte_shared/config.py`, each service's `settings.py`, `.env.example` |
 | Console logging, and each service's daily log file (`QTE_LOG_DIR`, `logs/<date>-<service>.log`) | `src/qte_shared/logging_setup.py`, `configure_logging(service=…)` in each service's `main.py` |
 | NATS subjects and publishing | `src/qte_shared/bus/{subjects,nats_bus}.py` |
+| NATS logins and rights per role on QTE's own server (a new ingester subject goes here too) | `config/nats-roles.conf`, `docker-compose.yml` (service `nats`), `docs/mt5-ingester.md` "One login per role" |
 | Redis state and the candle outbox | `src/qte_shared/cache/redis_state.py` |
 | Postgres models and repositories | `src/qte_shared/db/`, each engine's `db/`, `migrations/versions/` |
 | State isolation: one Redis, Postgres and NATS scope per environment, execution mode and provider; what each service refuses to reuse | `src/qte_shared/{state_scope,instance,dev_only}.py`, `src/qte_ingestion/state_guard.py`, `docs/state-isolation.md`, `tests/test_{state_isolation,state_guard,runner_instance}.py` |

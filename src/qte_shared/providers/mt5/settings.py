@@ -158,7 +158,27 @@ class Mt5Settings(ProviderSettings):
 
     @property
     def server_token(self) -> str:
-        return self.nats_token or settings.nats.token
+        """The password of ``server_user``, or the plain token without one.
+
+        Once QTE logs in by name its password opens everything on its own bus,
+        so it is never lent to another server: that one needs ``nats_token``,
+        and blank makes ``NatsBus.connect`` refuse. On QTE's own server the
+        login wins over a ``nats_token`` left over from the shared token.
+        """
+        if not settings.nats.user:
+            return self.nats_token or settings.nats.token
+        return settings.nats.token if self.server_user else self.nats_token
+
+    @property
+    def server_user(self) -> str:
+        """QTE's login name on QTE's own server, blank on any other."""
+        on_own_server = self.server_url == settings.nats.url
+        return settings.nats.user if on_own_server else ""
+
+    @property
+    def published_stream(self) -> str:
+        """The stream name the ingester derives: its subject prefix's first token."""
+        return _UNSAFE_CONSUMER_CHARS.sub("_", self.subject_prefix.split(".", 1)[0])
 
     @property
     def subject_filter(self) -> str:
@@ -171,7 +191,7 @@ class Mt5Settings(ProviderSettings):
         configured = self.rpc_prefix.strip(".")
         if configured:
             return configured
-        return f"{_UNSAFE_CONSUMER_CHARS.sub('_', self.subject_prefix.split('.', 1)[0])}_RPC"
+        return f"{self.published_stream}_RPC"
 
     def history_subject(self, symbol: str, timeframe: str) -> str:
         """Where the newest bars of one series are asked for."""

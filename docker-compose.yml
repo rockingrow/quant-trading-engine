@@ -7,7 +7,8 @@
 # compose service name; host processes use the published port (QTE_NATS_PORT),
 # which is what QTE_NATS__URL in .env points at. The MT5 ingester on another
 # machine reaches it one of two ways, chosen by TAILSCALE_ENABLED in .env:
-#   false → this host's address and QTE_NATS_PORT, with QTE_NATS__TOKEN;
+#   false → this host's address and QTE_NATS_PORT, with QTE_NATS__TOKEN or,
+#           when QTE_NATS__USER is set, a login of its own;
 #   true  → nats://<TAILSCALE_HOSTNAME>:4222 over the tailnet, through the
 #           `tailscale` service below — the published port is then bound to
 #           127.0.0.1 and the tailnet is the only way in from another machine.
@@ -126,14 +127,45 @@ services:
   nats:
     image: nats:2-alpine
     restart: unless-stopped
-    command: ["-c", "/etc/nats/nats.conf"]
-    # nats.conf reads the token from the environment, so the server and every
-    # client authenticate with the same .env value. `:?` fails the whole stack
-    # here rather than starting a bus nothing is allowed to publish to.
+    # The config reads its passwords from the environment, so the server and
+    # every client authenticate with the same .env value. `:?` fails the whole
+    # stack here rather than starting a bus nothing is allowed to publish to.
     environment:
+      QTE_NATS__USER: ${QTE_NATS__USER:-}
       QTE_NATS__TOKEN: ${QTE_NATS__TOKEN:?QTE_NATS__TOKEN is required — NATS refuses anonymous access}
+      QTE_NATS__INGESTER_TOKEN: ${QTE_NATS__INGESTER_TOKEN:-}
+    # QTE_NATS__USER is the one switch, read by this service and by every
+    # client of the stack:
+    #   blank → one shared QTE_NATS__TOKEN, full rights for whoever holds it.
+    #   qte   → one login per role, config/nats-roles.conf.
+    # The server cannot accept both at once, so flipping it cuts off an ingester
+    # that has not been given its new login — see docs/mt5-ingester.md.
+    #
+    # A missing or reused password stops the server instead of starting it: a
+    # reused one would give the ingester QTE's rights. The allowed characters
+    # are the ones a quoted string of the config holds as they are, and the
+    # quotes make NATS read an all-digit password as text; unquoted it refuses
+    # to start on one.
+    command:
+      - sh
+      - -c
+      - |
+        if [ -z "$$QTE_NATS__USER" ]; then
+          exec nats-server -c /etc/nats/nats.conf
+        fi
+        fail() { echo "NATS not started: $$1" >&2; exit 1; }
+        [ "$$QTE_NATS__USER" = qte ] || fail "QTE_NATS__USER must be blank or 'qte'"
+        [ -n "$$QTE_NATS__TOKEN" ] || fail "QTE_NATS__TOKEN is not set"
+        [ -n "$$QTE_NATS__INGESTER_TOKEN" ] || fail "QTE_NATS__INGESTER_TOKEN is not set"
+        [ "$$QTE_NATS__TOKEN" != "$$QTE_NATS__INGESTER_TOKEN" ] || fail "the two NATS passwords must differ"
+        case "$$QTE_NATS__TOKEN$$QTE_NATS__INGESTER_TOKEN" in
+          *[!A-Za-z0-9_.~+/=-]*) fail "a NATS password may hold letters, digits and _.~+/=- only" ;;
+        esac
+        export QTE_NATS__TOKEN="\"$$QTE_NATS__TOKEN\"" QTE_NATS__INGESTER_TOKEN="\"$$QTE_NATS__INGESTER_TOKEN\""
+        exec nats-server -c /etc/nats/nats-roles.conf
     volumes:
       - ./config/nats.conf:/etc/nats/nats.conf:ro
+      - ./config/nats-roles.conf:/etc/nats/nats-roles.conf:ro
       - nats-data:/data
     ports:
       # Inside the stack NATS always listens on 4222/8222; QTE_NATS_PORT and
@@ -349,6 +381,7 @@ services:
       QTE_BOT__TELEGRAM_TOKEN: ""
       QTE_DATA_PROVIDER_API_KEY: ""
       QTE_MT5__NATS_TOKEN: ""
+      QTE_NATS__INGESTER_TOKEN: ""
       # The database login it does use reaches it as QTE_POSTGRES__*, set above.
       POSTGRES_PASSWORD: ""
       QTE_CONTAINER_POSTGRES_DSN: ""

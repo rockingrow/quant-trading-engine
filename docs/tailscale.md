@@ -37,6 +37,8 @@ the tailnet only.
                                                  # ALGO_BROKER__NATS_USER=engine
    ```
 
+   `QTE_NATS__TOKEN` in the table is what the ingester sends by default; with
+   [one login per role](mt5-ingester.md#one-login-per-role) it has its own.
    The `QTE_*_PORT` variables stay bare port numbers — the bind address comes
    from the switch.
 3. **Start the stack** (`make start` / `make start-prod`) and check the node:

@@ -25,7 +25,9 @@
 #   QTE_MT5__NATS_TOKEN=<the ingester's NATS_TOKEN>
 #
 # Left blank it falls back to QTE_NATS__TOKEN, which is right whenever the
-# ingester publishes onto QTE's own NATS — the usual setup. A credential written
+# ingester publishes onto QTE's own NATS — the usual setup. With QTE_NATS__USER
+# set, QTE's own login is always used there and never sent to another server,
+# which then needs this token. A credential written
 # into this file (`token`, `nats_token`, …) is ignored with a warning.
 
 

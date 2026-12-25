@@ -155,6 +155,7 @@ class IngesterHistorySource(HistorySource):
         return NatsBus(
             url=self._config.server_url,
             token=self._config.server_token,
+            user=self._config.server_user,
             name=f"qte-{self._config.gateway}-history",
         )
 
