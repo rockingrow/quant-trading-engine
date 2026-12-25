@@ -383,12 +383,18 @@ class EngineClient:
     async def strategy_names(self) -> tuple[list[str], bool]:
         """Every strategy the running runner drives, and whether it answered.
 
-        A silent runner is replaced by the mount's list, so new positions can be
-        stopped before it is started again.
+        A silent runner is replaced by the mount's list and the mapping table, so
+        new positions can be stopped before it is started again. Both, because the
+        mount's list is only as good as the last ``make strategy-mount``.
         """
         status = await self.runner_status()
         if status is None:
-            return await self.mounted_strategy_names(), False
+            names = set(await self.mounted_strategy_names())
+            try:
+                names.update((await self.strategy_mapping()).strategies)
+            except (OSError, ValueError) as failure:
+                log.warning("Could not read the strategy mapping: %s", failure)
+            return sorted(names), False
         names = {
             str(row["strategy"]) for row in status.get("strategies") or [] if row.get("strategy")
         }

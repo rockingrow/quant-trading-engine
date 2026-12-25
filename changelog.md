@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`/entries` can block a strategy while the runner is down, whatever the mount
+  record holds.** The bot offered only the strategies the last
+  `make strategy-mount` had recorded, so without that record a button was refused
+  as out of date and the block was not stored. It now offers the mapped ones too.
 - **A position opened before a restart can be managed again by its strategy.**
   After a restart the runner told a strategy only the ids of its open cycles, so
   one that keeps its own record of a trade no longer closed on its own conditions;
