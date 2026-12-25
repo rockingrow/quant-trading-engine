@@ -77,6 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Starting the stack no longer rewrites `uv.lock`.** The lockfile still recorded
+  1.0.1 after the 1.1.0 version bump, so `uv run` relocked it in every checkout.
+  `make check` now runs `make lock-check` first and fails on a stale lockfile.
+
 - **`/entries` can block a strategy while the runner is down, whatever the mount
   record holds.** The bot offered only the strategies the last
   `make strategy-mount` had recorded, so without that record a button was refused
