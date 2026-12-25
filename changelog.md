@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **New positions can be stopped while the open ones run on.** `/entries` lists
+  every strategy and stops or resumes one; `/weekend` switches weekend mode, which
+  stops them all, crypto included, until it is switched off. Exits still leave as
+  usual, unlike under `/prevent`. Both offer to send a `FLAT` for what is open.
+  Restart the runner and the bot together: an older runner ignores the block.
+- **`/forecast` is picked with buttons**: all models or one, then all symbols or
+  one. The typed form still works. A bare `/forecast` no longer prints every
+  model's parameters; choosing the model does.
+
 - **The engine can log in to the broker's NATS by name**
   (`ALGO_BROKER__NATS_USER`, blank by default). A broker that runs one login per
   role expects `engine` here, with its `NATS_ENGINE_TOKEN` as

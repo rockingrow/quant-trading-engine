@@ -14,6 +14,7 @@ notifications use, so one chat does not show two clocks.
 
 from __future__ import annotations
 
+import hashlib
 import html
 from datetime import UTC, datetime
 from typing import Any
@@ -21,6 +22,8 @@ from typing import Any
 from qte_bot.mounts import MountedForecastRepository, MountedRepository
 from qte_bot.pagination import (
     BoxSection,
+    Choice,
+    ChoiceMenu,
     Paginator,
     Section,
     TableSection,
@@ -30,6 +33,7 @@ from qte_bot.pagination import (
 from qte_bot.tables import marked
 from qte_shared import emoji_constants as em
 from qte_shared.config import settings
+from qte_shared.entry_gate import EntryGate
 from qte_shared.forecasts import ForecastResult, ForecastState
 from qte_shared.forecasts.broadcast import ForecastBroadcast
 from qte_shared.forecasts.rendering import display_moment, finding_rows
@@ -162,7 +166,17 @@ def runner_status(status: dict[str, Any]) -> Paginator:
             since=moment(status.get("started_at")),
         )
     )
-    sections: list[Section] = [TextSection([overview]), _paused_section(gate)]
+    entry_gate = EntryGate.from_payload(status.get("entry_gate"))
+    if entry_gate.weekend:
+        overview += f"\n{em.PAUSED} Weekend mode is ON: no new positions — <code>/weekend</code>"
+    sections: list[Section] = [
+        TextSection([overview]),
+        _paused_section(gate),
+        TextSection(
+            [f"· <code>{escaped(name)}</code>" for name in sorted(entry_gate.strategies)],
+            heading="<b>No new positions</b> (<code>/entries</code>)",
+        ),
+    ]
 
     if not strategies:
         sections.append(TextSection(["\nNo strategies are loaded."]))
@@ -212,6 +226,9 @@ def _why_not_ready(row: dict[str, Any], status: dict[str, Any]) -> str:
         return "an unreconciled delivery is blocking the pair"
     if status.get("delivery_paused"):
         return "live delivery is paused (shadow mode)"
+    # Last: the promise about open positions holds only when nothing above does.
+    if row.get("entries_blocked"):
+        return "no new positions (/entries or /weekend); open ones are still managed"
     return "unknown"
 
 
@@ -442,6 +459,12 @@ def flat_confirmation(scope: dict[str, Any], namespace: str, open_count: int) ->
     )
 
 
+FLAT_UNCONFIRMED = (
+    f"{em.WARNING} The runner did not report on the FLAT in time, so some positions may still "
+    "be open. Check <code>/positions</code> before sending <code>/flat</code>."
+)
+
+
 def flat_result(reply: dict[str, Any], scope: dict[str, Any]) -> Paginator:
     """What the runner refused and why, then what it managed.
 
@@ -492,6 +515,156 @@ def gate_result(
         [_paused_section(gate_payload)],
         footer=f"Book: <code>{escaped(namespace)}</code>\n{reach}",
     )
+
+
+# ── Stopping new positions ────────────────────────────────────────────────
+
+NO_ENTRY_GATE = (
+    f"{em.WARNING} Could not read or store the setting in Redis, so nothing was changed "
+    "and nothing was closed."
+)
+#: The promise both commands make, said wherever a block is offered or confirmed.
+OPEN_POSITIONS_STAY = "Open positions are still managed to their own exit."
+
+
+def name_token(name: str) -> str:
+    """A name as a button carries it: callback data is capped at 64 bytes.
+
+    Derived from the name, so a button pressed after the list has changed finds
+    the same strategy, model or symbol, or nothing at all.
+    """
+    return hashlib.sha256(name.encode()).hexdigest()[:12]
+
+
+def entry_menu(
+    names: list[str], gate: EntryGate, namespace: str, *, runner_answered: bool, refusal: str = ""
+) -> Paginator:
+    """``/entries``: every strategy as a button, marked with whether it may open."""
+    listed = sorted({*names, *gate.strategies})
+    title = header("New positions", namespace)
+    notes = [refusal] if refusal else []
+    if not listed:
+        return Paginator(title, [TextSection([*notes, "No strategy is loaded or mounted."])])
+    if gate.weekend:
+        notes.append(f"{em.PAUSED} Weekend mode is ON, so none of them opens anything.")
+    if not runner_answered:
+        notes.append(f"{em.WARNING} The runner is not answering; these are the mounted ones.")
+    notes.append(f"{em.FLAG_ON} may open · {em.FLAG_OFF} blocked. Pick one to change it.")
+    return ChoiceMenu(
+        title,
+        [TextSection(notes)],
+        choices=[
+            Choice(
+                f"{em.FLAG_OFF if name in gate.strategies else em.FLAG_ON} {name}",
+                f"ent:ask:{name_token(name)}",
+            )
+            for name in listed
+        ],
+        footer=f"{len(gate.strategies)} of {len(listed)} blocked",
+    )
+
+
+def _open_count_line(open_count: int) -> str:
+    # The read answers empty when Postgres is down, so "none" is not a promise.
+    return f"Open now: {open_count}" if open_count else "Open now: none recorded"
+
+
+def _block_choices(prefix: str, open_count: int, *, suffix: str = "") -> list[Choice]:
+    counted = f" ({open_count})" if open_count else ""
+    return [
+        Choice(f"{em.PAUSED} Block, keep open positions", f"{prefix}:block{suffix}"),
+        Choice(f"{em.FLAT} Block + FLAT open positions{counted}", f"{prefix}:flat{suffix}"),
+    ]
+
+
+def entry_question(strategy: str, gate: EntryGate, namespace: str, open_count: int) -> Paginator:
+    """The card one strategy opens: block it, block it and go flat, or allow it."""
+    blocked = strategy in gate.strategies
+    suffix = f":{name_token(strategy)}"
+    notes = [
+        f"Strategy: <code>{escaped(strategy)}</code>",
+        f"New positions: {'<b>blocked</b>' if blocked else '<b>allowed</b>'}",
+        _open_count_line(open_count),
+        OPEN_POSITIONS_STAY if blocked else f"Blocking covers every symbol. {OPEN_POSITIONS_STAY}",
+    ]
+    choices = (
+        [Choice(f"{em.RESUMED} Allow new positions", f"ent:allow{suffix}")]
+        if blocked
+        else _block_choices("ent", open_count, suffix=suffix)
+    )
+    return ChoiceMenu(
+        header("New positions", namespace),
+        [TextSection(notes)],
+        choices=[*choices, Choice(f"{em.CANCEL} Cancel", "ent:list")],
+    )
+
+
+def weekend_question(gate: EntryGate, namespace: str, open_count: int) -> Paginator:
+    """``/weekend``: the switch as it stands, and what pressing it would do."""
+    notes = [
+        f"Weekend mode: {'<b>ON</b>' if gate.weekend else '<b>OFF</b>'}",
+        _open_count_line(open_count),
+        "On, no strategy opens a position on any symbol, crypto included, until you turn "
+        f"it off here. {OPEN_POSITIONS_STAY}",
+    ]
+    choices = (
+        [Choice(f"{em.RESUMED} Turn weekend mode off", "wknd:allow")]
+        if gate.weekend
+        else _block_choices("wknd", open_count)
+    )
+    return ChoiceMenu(
+        header("Weekend mode", namespace),
+        [TextSection(notes)],
+        choices=[*choices, Choice(f"{em.CANCEL} Cancel", "wknd:no")],
+    )
+
+
+def entry_gate_result(
+    gate: EntryGate,
+    namespace: str,
+    *,
+    strategy: str | None,
+    blocked: bool,
+    announced: bool,
+    flat_asked: bool,
+) -> Paginator:
+    """What the change did. *strategy* is ``None`` for weekend mode."""
+    if strategy is not None:
+        subject = f"<code>{escaped(strategy)}</code>"
+        headline = (
+            f"{em.PAUSED} New positions blocked on {subject}."
+            if blocked
+            else f"{em.RESUMED} {subject} may open positions again."
+        )
+    else:
+        headline = (
+            f"{em.PAUSED} Weekend mode is ON: no new positions."
+            if blocked
+            else f"{em.RESUMED} Weekend mode is OFF."
+        )
+    notes = []
+    if not announced:
+        notes.append(
+            f"{em.WARNING} Stored, but no runner confirmed it. A running one reads it before its "
+            "next entry, a stopped one when it starts; a build older than this command ignores it."
+        )
+    if blocked and flat_asked:
+        notes.append(
+            "Closing the open positions…"
+            if announced
+            else f"{em.WARNING} Nothing was closed. Use <code>/flat</code> once it answers."
+        )
+    elif blocked:
+        notes.append(OPEN_POSITIONS_STAY)
+    elif strategy is not None and gate.weekend:
+        notes.append(f"{em.WARNING} Weekend mode is still ON, so it opens nothing yet.")
+    elif strategy is None and gate.strategies:
+        notes.append(f"{len(gate.strategies)} strategy(s) still blocked by <code>/entries</code>.")
+    notes.append(f"Book: <code>{escaped(namespace)}</code>")
+    sections = [TextSection(notes)]
+    if strategy is None:
+        return Paginator(headline, sections)
+    return ChoiceMenu(headline, sections, choices=[Choice("◀ All strategies", "ent:list")])
 
 
 def warmup_result(reply: dict[str, Any], namespace: str) -> Paginator:
@@ -780,17 +953,82 @@ def demo_result(
 # ── Forecasts ─────────────────────────────────────────────────────────────
 
 
-def forecast_models(
+#: What a forecast button carries in place of a name's token.
+EVERY_CHOICE = "all"
+#: Symbol buttons side by side.
+SYMBOL_COLUMNS = 3
+
+
+def forecast_model_menu(
     models: list[dict[str, Any]], namespace: str, *, refusal: str = ""
 ) -> Paginator:
-    """What can be run and how to ask for it, straight from what each model declares."""
-    headline = header("Forecast models", namespace)
-    return Paginator(
-        f"{headline}\n\n{refusal}" if refusal else headline,
-        [
-            TextSection(_model_lines(described), heading=f"<b>{escaped(described.get('name'))}</b>")
+    """The first step of ``/forecast``: every model, or one of them."""
+    title = header("Forecast models", namespace)
+    if not models:
+        return Paginator(title, [TextSection(["The service is running no model."])])
+    model_rows = [
+        f"· <b>{escaped(described.get('name'))}</b> — "
+        + (
+            escaped(described.get("schedule"))
+            if described.get("symbols")
+            else "No forecast symbols enabled."
+        )
+        for described in models
+    ]
+    return ChoiceMenu(
+        f"{title}\n\n{refusal}" if refusal else title,
+        [TextSection(model_rows)],
+        pinned=[Choice("All models", f"fc:model:{EVERY_CHOICE}")],
+        choices=[
+            Choice(str(described["name"]), f"fc:model:{name_token(str(described['name']))}")
             for described in models
         ],
+        footer="Pick a model, then a symbol.",
+    )
+
+
+def forecast_symbol_menu(
+    chosen: list[dict[str, Any]], namespace: str, *, every_model: bool, refusal: str = ""
+) -> Paginator:
+    """The second step: every symbol of the selection, or one of them.
+
+    One model also shows what it takes, straight from what it declares, for a
+    request typed with parameters.
+    """
+    symbols = forecast_symbols(chosen)
+    if every_model:
+        title = header("Every model", namespace)
+        details = [
+            f"· <b>{escaped(described.get('name'))}</b>: "
+            + (escaped(", ".join(described.get("symbols") or [])) or "none")
+            for described in chosen
+        ]
+        model_part = EVERY_CHOICE
+    else:
+        model_name = str(chosen[0]["name"])
+        title = header(model_name, namespace)
+        details = _model_lines(chosen[0])
+        model_part = name_token(model_name)
+    headline = f"{title}\n\n{refusal}" if refusal else title
+    back = Choice("◀ Models", "fc:list")
+    if not symbols:
+        return ChoiceMenu(headline, [TextSection(details)], choices=[back])
+    return ChoiceMenu(
+        headline,
+        [TextSection(details)],
+        pinned=[back, Choice("All symbols", f"fc:run:{model_part}:{EVERY_CHOICE}")],
+        choices=[Choice(symbol, f"fc:run:{model_part}:{name_token(symbol)}") for symbol in symbols],
+        columns=SYMBOL_COLUMNS,
+        footer="Pick a symbol to run it now.",
+    )
+
+
+def forecast_symbols(chosen: list[dict[str, Any]]) -> list[str]:
+    """Every symbol enabled for the chosen models, each once, in their own order."""
+    return list(
+        dict.fromkeys(
+            str(symbol) for described in chosen for symbol in described.get("symbols") or []
+        )
     )
 
 

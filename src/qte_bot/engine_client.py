@@ -6,9 +6,9 @@ Four sources, picked by what the question actually is:
   — how full a strategy's in-memory window is, closing a position, re-asking a
   vendor for history. The same actions ``qte-control`` uses; there is no HTTP
   control plane in this repository and this does not add one.
-* **Redis** for the candle windows, and for the bar gate, which is stored
-  rather than broadcast so that a runner restarting during a pause comes back
-  paused. Written here and announced over NATS second, exactly as
+* **Redis** for the candle windows, and for the bar gate and the entry gate,
+  which are stored rather than broadcast so that a runner restarting during a
+  pause comes back paused. Written here and announced over NATS second, exactly as
   ``qte-control`` does it for shadow mode.
 * **Postgres** for the book: open positions, and the closed cycles behind
   ``/closed``. Both answer without a runner, which is deliberate — "what am I
@@ -50,6 +50,7 @@ from qte_shared.bar_gate import BAR_GATE_FLAG, BarGate
 from qte_shared.bus import CONTROL_ERROR_KEY, NatsBus, Subjects, is_control_failure
 from qte_shared.cache import RedisState
 from qte_shared.config import market_data_plan, provider_market_data_plan, settings
+from qte_shared.entry_gate import ENTRY_GATE_FLAG, EntryGate
 from qte_shared.forecasts import ForecastResult, SymbolForecast
 from qte_shared.forecasts.broadcast import FORECAST_BROADCAST_FLAG, ForecastBroadcast
 from qte_shared.forecasts.mount_manifest import forecast_mount_settings
@@ -102,6 +103,8 @@ class EngineClient:
         # The broadcast setting is one record read, edited and written back: two
         # changes at once would each start from the old record and one would be lost.
         self._broadcast_lock = asyncio.Lock()
+        # The entry gate is edited the same way, for the same reason.
+        self._entry_gate_lock = asyncio.Lock()
 
     @property
     def namespace(self) -> str:
@@ -339,6 +342,57 @@ class EngineClient:
             return None, False
         announced = await self._request(self._subjects.engine_control(), {"action": "set_bar_gate"})
         return gate, announced is not None
+
+    # ── The entry gate ────────────────────────────────────────────────
+
+    async def read_entry_gate(self) -> EntryGate | None:
+        """Who may not open positions, or ``None`` when Redis cannot be read.
+
+        Never "nobody" on a failure: a change is read, edited and written back,
+        and an empty gate written over the stored one would let every other
+        blocked strategy trade again.
+        """
+        try:
+            return EntryGate.from_payload(await self._state.get_flag(ENTRY_GATE_FLAG, None))
+        except Exception as failure:  # noqa: BLE001 - the bot reports an unreachable service
+            log.warning("Could not read the entry gate: %s", failure)
+            return None
+
+    async def change_entry_gate(
+        self, change: Callable[[EntryGate], bool]
+    ) -> tuple[EntryGate | None, bool]:
+        """Apply *change* to the stored gate, then tell the runner to re-read it.
+
+        Returns the stored gate and whether the running runner confirmed holding that
+        same gate: one that could not read Redis answers with the gate it still has.
+        ``(None, False)`` means it could not be read or stored, so nothing changed.
+        """
+        async with self._entry_gate_lock:
+            gate = await self.read_entry_gate()
+            if gate is None:
+                return None, False
+            if change(gate):
+                try:
+                    await self._state.set_flag(ENTRY_GATE_FLAG, gate.to_payload())
+                except Exception as failure:  # noqa: BLE001 - the bot reports an unreachable service
+                    log.error("Could not store the entry gate: %s", failure)
+                    return None, False
+        reply = await self._request(self._subjects.engine_control(), {"action": "set_entry_gate"})
+        return gate, reply is not None and reply.get("entry_gate") == gate.to_payload()
+
+    async def strategy_names(self) -> tuple[list[str], bool]:
+        """Every strategy the running runner drives, and whether it answered.
+
+        A silent runner is replaced by the mount's list, so new positions can be
+        stopped before it is started again.
+        """
+        status = await self.runner_status()
+        if status is None:
+            return await self.mounted_strategy_names(), False
+        names = {
+            str(row["strategy"]) for row in status.get("strategies") or [] if row.get("strategy")
+        }
+        return sorted(names), True
 
     # ── Ingestion ─────────────────────────────────────────────────────
 

@@ -474,8 +474,12 @@ and no channel, until an operator sets it from the [bot](telegram.md#steering-th
 
 From the [operator bot](telegram.md#steering-the-engine-from-telegram):
 
+`/forecast` offers buttons: all models or one, then all symbols or one, and the second press
+runs it. Choosing a model shows its schedule, timeframes and parameters. Typed out:
+
 ```text
-/forecast                                 the models, their schedules and parameters
+/forecast                                 pick a model, then a symbol
+/forecast FVG                             one model: its parameters, and its symbols to pick
 /forecast FVG XAUUSD                      on the configured parameters
 /forecast FVG XAUUSD min_gap_atr=0.5      one parameter changed, for this run
 /forecast FVG XAUUSD H4                   one timeframe the model supports

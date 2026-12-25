@@ -756,6 +756,19 @@ It is also why `/prevent` is not a substitute for `/flat`. It stops new
 decisions; it does nothing to a position that is already open, and a position
 nobody is deciding on is a position nobody is managing either.
 
+## Why stopping new positions is a second gate
+
+`/entries` and `/weekend` could have been narrower scopes of `/prevent`. They
+have their own record, `qte_shared.entry_gate`, because they act at another
+place. `/prevent` returns before the strategy is asked; this gate sits in
+`StrategyRunner.emit`, where entries and closes already part ways for the
+account ceiling. The strategy is therefore asked on every bar, and a blocked
+entry is dropped while every close passes. One record for both would also let
+`/allow all` lift a weekend block nobody meant to lift.
+
+Like the account ceiling, it has no replay counterpart: it is an operator's
+decision, and a backtest has no operator.
+
 ## Why symbol → strategy pairing lives in a file
 
 A strategy declaring `symbols = ("XAUUSD",)` is fine for one strategy and wrong

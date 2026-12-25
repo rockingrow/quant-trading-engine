@@ -3,8 +3,8 @@
 Each one is the same three lines of work — ask the engine, render, send — with
 the rendering in :mod:`qte_bot.presenters` and the asking in
 :mod:`qte_bot.engine_client`. What is left here is the part that is genuinely
-about Telegram: parsing an argument, turning a page, and the one confirmation
-step that stands in front of ``/flat``.
+about Telegram: parsing an argument, turning a page, and the confirmation step
+that stands in front of anything that closes or stops a trade.
 
 Every reply that lists something is sent as ``page_store.publish(...)``, so it is
 paged the same way whatever the command.
@@ -18,6 +18,10 @@ Callback data, and its 64-byte budget:
   server-side: a button pressed ten minutes later must still act on exactly
   what the message it is attached to says it will.
 * ``flat:no`` — cancel
+* ``ent:list``, ``ent:{ask|block|flat|allow}:{name token}`` — new positions of one
+  strategy; ``wknd:{block|flat|allow|no}`` — weekend mode
+* ``fc:list``, ``fc:model:{token}``, ``fc:run:{token}:{token}`` — the two steps of
+  ``/forecast``; a token is ``all`` or :func:`qte_bot.presenters.name_token`
 
 ``/broadcast``, ``/broadcast_models`` and ``/broadcast_channels`` carry no
 callback: each is ``VERB ARGUMENT`` typed out, and answers with the setting as it
@@ -51,6 +55,7 @@ from qte_bot.commands import HELP
 from qte_bot.engine_client import EngineClient
 from qte_bot.pagination import CALLBACK_PREFIX, PageStore, page_keyboard
 from qte_shared import emoji_constants as em
+from qte_shared.entry_gate import EntryGate
 from qte_shared.forecasts import SymbolForecast
 from qte_shared.forecasts.broadcast import ForecastBroadcast, parse_channel
 from qte_shared.logging_setup import get_logger
@@ -60,7 +65,7 @@ log = get_logger(__name__)
 #: Most pictures Telegram takes in one album.
 ALBUM_LIMIT = 10
 #: What ``/forecast`` takes in place of a model, and the service with it.
-EVERY_MODEL = "all"
+EVERY_MODEL = presenters.EVERY_CHOICE
 
 router = Router(name="qte-bot")
 router.message.filter(IsOperator())
@@ -74,6 +79,24 @@ async def _safe_edit(message: Message, text: str, reply_markup=None) -> None:
     except TelegramBadRequest as refusal:
         if "message is not modified" not in str(refusal).lower():
             raise
+
+
+async def _pressed_message(call: CallbackQuery) -> Message | None:
+    """Acknowledge a press, and the message to answer in.
+
+    Acknowledged first: Telegram drops an answer that comes after a slow action.
+    ``None`` when the message is too old to edit. Nothing may be done then, since
+    its outcome could not be shown.
+    """
+    if isinstance(call.message, Message):
+        await call.answer()
+        return call.message
+    await call.answer(STALE_BUTTON, show_alert=True)
+    return None
+
+
+#: Said when a button names something that is no longer on offer.
+STALE_BUTTON = "This button is out of date — send the command again."
 
 
 # ── Look ──────────────────────────────────────────────────────────────────
@@ -283,7 +306,7 @@ def _forecast_request(
 async def run_forecast(
     message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
 ) -> None:
-    """Run a forecast model now, or list the models when asked for nothing runnable.
+    """Run a forecast model now, or offer the choices a request left open.
 
     Everything about a model comes from the service: its name, its symbols and
     the parameters it takes. The scheduled runs are not touched by this one.
@@ -293,13 +316,10 @@ async def run_forecast(
         await message.answer(presenters.NO_FORECAST.format(namespace=engine.namespace))
         return
 
-    async def show_models(shown: list[dict[str, Any]], refusal: str = "") -> None:
-        listing = presenters.forecast_models(shown, engine.namespace, refusal=refusal)
-        await message.answer(**page_store.publish(listing))
-
     argument = (command.args or "").strip()
     if not argument:
-        await show_models(models)
+        menu = presenters.forecast_model_menu(models, engine.namespace)
+        await message.answer(**page_store.publish(menu))
         return
     requested = argument.split()[0]
     chosen = [
@@ -308,35 +328,114 @@ async def run_forecast(
         if requested.lower() in (EVERY_MODEL, str(entry.get("name")).lower())
     ]
     if not chosen:
-        await show_models(
-            models, f"<code>{presenters.problem(requested)}</code> is not a running model."
-        )
+        refusal = f"<code>{presenters.problem(requested)}</code> is not a running model."
+        menu = presenters.forecast_model_menu(models, engine.namespace, refusal=refusal)
+        await message.answer(**page_store.publish(menu))
         return
+    is_every_model = requested.lower() == EVERY_MODEL
+
+    async def show_symbols(refusal: str = "") -> None:
+        menu = presenters.forecast_symbol_menu(
+            chosen, engine.namespace, every_model=is_every_model, refusal=refusal
+        )
+        await message.answer(**page_store.publish(menu))
+
     if argument == requested:
-        await show_models(chosen)
+        await show_symbols()
         return
     try:
         _, wanted_symbol, timeframe, params = _forecast_request(argument)
     except ValueError as refusal:
-        await show_models(chosen, presenters.problem(refusal))
+        await show_symbols(presenters.problem(refusal))
         return
 
-    is_every_model = requested.lower() == EVERY_MODEL
-    model_name = EVERY_MODEL if is_every_model else str(chosen[0]["name"])
-    title = "Every model" if is_every_model else model_name
     symbols = (
-        list(dict.fromkeys(str(symbol) for entry in chosen for symbol in entry["symbols"]))
+        presenters.forecast_symbols(chosen)
         if wanted_symbol.lower() == "all"
         else [wanted_symbol.upper()]
     )
     if not symbols:
-        await show_models(chosen, "No forecast symbols are enabled for this selection.")
+        await show_symbols("No forecast symbols are enabled for this selection.")
         return
-    announced = await message.answer(f"Running <code>{presenters.escaped(title)}</code>…")
+    model_name = EVERY_MODEL if is_every_model else str(chosen[0]["name"])
+    announced = await message.answer(_running_forecast(model_name))
+    answered = await _report_forecasts(
+        announced, engine, page_store, model_name, symbols, timeframe=timeframe, params=params
+    )
+    await _send_pictures(message, answered)
+
+
+def _forecast_title(model_name: str) -> str:
+    return "Every model" if model_name == EVERY_MODEL else model_name
+
+
+def _running_forecast(model_name: str) -> str:
+    return f"Running <code>{presenters.escaped(_forecast_title(model_name))}</code>…"
+
+
+@router.callback_query(F.data.startswith("fc:"))
+async def choose_forecast(call: CallbackQuery, engine: EngineClient, page_store: PageStore) -> None:
+    """The buttons of ``/forecast``: a model, then a symbol, then the run.
+
+    The models are asked for again on each press, so a button left from before a
+    restart of the service runs what it says or nothing.
+    """
+    message = await _pressed_message(call)
+    if message is None:
+        return
+    models = await engine.forecast_models()
+    if models is None:
+        await _safe_edit(message, presenters.NO_FORECAST.format(namespace=engine.namespace))
+        return
+    _, step, *tokens = (call.data or "").split(":")
+    if step == "list":
+        menu = presenters.forecast_model_menu(models, engine.namespace)
+        await _safe_edit(message, **page_store.publish(menu))
+        return
+    model_token = tokens[0] if tokens else ""
+    is_every_model = model_token == EVERY_MODEL
+    chosen = [
+        entry
+        for entry in models
+        if is_every_model or presenters.name_token(str(entry["name"])) == model_token
+    ]
+    if not chosen:
+        await _safe_edit(message, STALE_BUTTON)
+        return
+    if step == "model":
+        menu = presenters.forecast_symbol_menu(chosen, engine.namespace, every_model=is_every_model)
+        await _safe_edit(message, **page_store.publish(menu))
+        return
+    symbol_token = tokens[1] if len(tokens) > 1 else ""
+    symbols = [
+        symbol
+        for symbol in presenters.forecast_symbols(chosen)
+        if symbol_token in (presenters.EVERY_CHOICE, presenters.name_token(symbol))
+    ]
+    if step != "run" or not symbols:
+        await _safe_edit(message, STALE_BUTTON)
+        return
+    model_name = EVERY_MODEL if is_every_model else str(chosen[0]["name"])
+    await _safe_edit(message, _running_forecast(model_name))
+    answered = await _report_forecasts(message, engine, page_store, model_name, symbols)
+    await _send_pictures(message, answered)
+
+
+async def _report_forecasts(
+    announced: Message,
+    engine: EngineClient,
+    page_store: PageStore,
+    model_name: str,
+    symbols: list[str],
+    *,
+    timeframe: str | None = None,
+    params: dict[str, str] | None = None,
+) -> list[SymbolForecast]:
+    """Run the selection, and put the answers where *announced* said it was running."""
     answered: list[SymbolForecast] = []
     problems: list[str] = []
     for symbol in symbols:
-        answer = await engine.run_forecast(model_name, symbol, timeframe, params)
+        answer = await engine.run_forecast(model_name, symbol, timeframe, params or {})
         if isinstance(answer, SymbolForecast):
             answered.append(answer)
             continue
@@ -349,13 +448,13 @@ async def run_forecast(
             # would only add one timeout after another.
             break
     report = presenters.forecast_results(
-        title,
+        _forecast_title(model_name),
         [result for forecast in answered for result in forecast.results],
         problems,
         engine.namespace,
     )
     await _safe_edit(announced, **page_store.publish(report))
-    await _send_pictures(message, answered)
+    return answered
 
 
 async def _send_pictures(message: Message, forecasts: list[SymbolForecast]) -> None:
@@ -789,6 +888,153 @@ async def _change_gate(
         namespace=engine.namespace,
     )
     await message.answer(**page_store.publish(listing))
+
+
+# ── Act: no new positions ─────────────────────────────────────────────────
+
+
+async def _entry_menu(engine: EngineClient, page_store: PageStore, refusal: str = "") -> dict:
+    gate = await engine.read_entry_gate()
+    if gate is None:
+        return {"text": presenters.NO_ENTRY_GATE}
+    names, runner_answered = await engine.strategy_names()
+    menu = presenters.entry_menu(
+        names, gate, engine.namespace, runner_answered=runner_answered, refusal=refusal
+    )
+    return page_store.publish(menu)
+
+
+async def _entry_question(engine: EngineClient, page_store: PageStore, strategy: str) -> dict:
+    gate = await engine.read_entry_gate()
+    if gate is None:
+        return {"text": presenters.NO_ENTRY_GATE}
+    positions = await engine.open_positions()
+    open_count = sum(position.get("strategy") == strategy for position in positions)
+    return page_store.publish(
+        presenters.entry_question(strategy, gate, engine.namespace, open_count)
+    )
+
+
+async def _entry_names(engine: EngineClient) -> list[str]:
+    """Every strategy ``/entries`` offers, one that is blocked but gone included."""
+    names, _ = await engine.strategy_names()
+    gate = await engine.read_entry_gate()
+    return sorted({*names, *(gate.strategies if gate else ())})
+
+
+@router.message(Command("entries"))
+async def ask_entries(
+    message: Message, command: CommandObject, engine: EngineClient, page_store: PageStore
+) -> None:
+    """Pick a strategy and stop, or resume, its new positions."""
+    argument = (command.args or "").strip()
+    if not argument:
+        await message.answer(**await _entry_menu(engine, page_store))
+        return
+    strategy = _matching_strategy(argument, await _entry_names(engine))
+    if strategy is None:
+        refusal = f"{_coded(argument)} is not a strategy in this book."
+        await message.answer(**await _entry_menu(engine, page_store, refusal))
+        return
+    await message.answer(**await _entry_question(engine, page_store, strategy))
+
+
+@router.callback_query(F.data.startswith("ent:"))
+async def choose_entries(call: CallbackQuery, engine: EngineClient, page_store: PageStore) -> None:
+    message = await _pressed_message(call)
+    if message is None:
+        return
+    _, step, *tokens = (call.data or "").split(":")
+    if step == "list":
+        await _safe_edit(message, **await _entry_menu(engine, page_store))
+        return
+    names = await _entry_names(engine)
+    strategy = next((name for name in names if [presenters.name_token(name)] == tokens), None)
+    if strategy is None:
+        await _safe_edit(message, STALE_BUTTON)
+    elif step == "ask":
+        await _safe_edit(message, **await _entry_question(engine, page_store, strategy))
+    elif step in ("block", "flat", "allow"):
+        await _switch_entries(call, message, engine, page_store, step, strategy)
+
+
+@router.message(Command("weekend"))
+async def ask_weekend(message: Message, engine: EngineClient, page_store: PageStore) -> None:
+    """Show weekend mode, and offer to switch it."""
+    gate = await engine.read_entry_gate()
+    if gate is None:
+        await message.answer(presenters.NO_ENTRY_GATE)
+        return
+    open_count = len(await engine.open_positions())
+    question = presenters.weekend_question(gate, engine.namespace, open_count)
+    await message.answer(**page_store.publish(question))
+
+
+@router.callback_query(F.data.startswith("wknd:"))
+async def choose_weekend(call: CallbackQuery, engine: EngineClient, page_store: PageStore) -> None:
+    message = await _pressed_message(call)
+    if message is None:
+        return
+    step = (call.data or "").split(":")[1]
+    if step == "no":
+        await _safe_edit(message, "Cancelled — nothing was changed.")
+    elif step in ("block", "flat", "allow"):
+        await _switch_entries(call, message, engine, page_store, step, None)
+
+
+async def _switch_entries(
+    call: CallbackQuery,
+    message: Message,
+    engine: EngineClient,
+    page_store: PageStore,
+    step: str,
+    strategy: str | None,
+) -> None:
+    """Store the change for *strategy*, or weekend mode for ``None``, then go flat if asked.
+
+    The block comes first, and the FLAT is sent only once the running runner has
+    confirmed it: closing a position its strategy may reopen on the next bar is
+    not what was asked for.
+    """
+    blocked = step != "allow"
+    log.warning(
+        "Operator %s chose %s for new positions on %s",
+        call.from_user.id,
+        step,
+        strategy or "every strategy (weekend mode)",
+    )
+
+    def change(gate: EntryGate) -> bool:
+        if strategy is None:
+            return gate.switch_weekend(enabled=blocked)
+        return gate.switch_strategy(strategy, blocked=blocked)
+
+    gate, announced = await engine.change_entry_gate(change)
+    if gate is None:
+        await _safe_edit(message, presenters.NO_ENTRY_GATE)
+        return
+    outcome = presenters.entry_gate_result(
+        gate,
+        engine.namespace,
+        strategy=strategy,
+        blocked=blocked,
+        announced=announced,
+        flat_asked=step == "flat",
+    )
+    try:
+        await _safe_edit(message, **page_store.publish(outcome))
+    except TelegramAPIError as refusal:
+        # A progress note that did not arrive must not cost the operator the FLAT.
+        log.error("Could not show the outcome of an entry block: %s", refusal)
+    if step != "flat" or not announced:
+        return
+    scope = {"everything": strategy is None, "symbol": None, "strategy": strategy}
+    reply = await engine.flat(everything=strategy is None, strategy=strategy)
+    if reply is None:
+        # The runner may still be closing them, so this must not read as a refusal.
+        await message.answer(presenters.FLAT_UNCONFIRMED)
+        return
+    await message.answer(**page_store.publish(presenters.flat_result(reply, scope)))
 
 
 # ── Act: the warm-up windows ──────────────────────────────────────────────

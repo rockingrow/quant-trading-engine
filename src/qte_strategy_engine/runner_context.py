@@ -33,6 +33,7 @@ from qte_shared.bus import NatsBus, Subjects
 from qte_shared.cache import RedisState
 from qte_shared.config import settings
 from qte_shared.db import EventRepository
+from qte_shared.entry_gate import EntryGate
 from qte_shared.interfaces.market_data import ProviderError
 from qte_shared.models import Candle
 from qte_shared.providers import get_provider_class
@@ -71,6 +72,8 @@ class RunnerContext:
     history_started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     #: Which pairs may not be decided on, as last read from Redis.
     bar_gate: BarGate = field(default_factory=BarGate)
+    #: Which strategies may not open a position, as last read from Redis.
+    entry_gate: EntryGate = field(default_factory=EntryGate)
     #: Set once shutdown begins; every loop and every decision checks it.
     stopping: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -89,6 +92,9 @@ class RunnerHooks(Protocol):
 
     async def refresh_bar_gate(self) -> None:
         """Re-read which pairs ``/prevent`` paused."""
+
+    async def refresh_entry_gate(self) -> None:
+        """Re-read which strategies ``/entries`` and ``/weekend`` stopped from opening."""
 
     async def emit(
         self,

@@ -93,13 +93,20 @@ class FakeMessage:
         self.text = text
         self.answers: list[FakeMessage] = []
         self.pictures: list[list[str]] = []
+        self.buttons: dict[str, str] = {}
+
+    def _show(self, text, reply_markup):
+        self.text = text
+        rows = reply_markup.inline_keyboard if reply_markup else []
+        self.buttons = {button.text: button.callback_data for row in rows for button in row}
 
     async def answer(self, text, reply_markup=None):
-        self.answers.append(FakeMessage(text))
+        self.answers.append(FakeMessage())
+        self.answers[-1]._show(text, reply_markup)
         return self.answers[-1]
 
     async def edit_text(self, text, reply_markup=None):
-        self.text = text
+        self._show(text, reply_markup)
 
     async def answer_photo(self, photo, caption):
         assert photo.data.startswith(b"\x89PNG")
@@ -147,8 +154,10 @@ async def ask(bus: ServiceBus, argument: str, message: FakeMessage | None = None
     return answer.text
 
 
-async def test_bare_it_lists_the_models_and_what_each_takes(bus):
-    shown = await ask(bus, "")
+async def test_bare_it_offers_the_models_and_a_model_shows_what_it_takes(bus):
+    offered = await ask(bus, "")
+    assert "<b>FVG</b>" in offered and "weekly, MON 00:00 UTC" in offered
+    shown = await ask(bus, "FVG")
     assert "<b>FVG</b>" in shown and "weekly, MON 00:00 UTC" in shown
     assert "/forecast FVG XAUUSD" in shown
     assert "min_gap_atr=0.25" in shown and "from 0" in shown and "in &lt;ATR&gt;" in shown
@@ -166,7 +175,7 @@ async def test_the_example_shown_is_a_command_the_service_accepts():
     state = RedisState()
     state._client = FakeRedis(decode_responses=True)
     service = ForecastService(planned=planned, feeds=feeds, state=state, clock=lambda: MONDAY)
-    listed = await ask(ServiceBus(service), "")
+    listed = await ask(ServiceBus(service), "PATTERN")
     assert "/forecast PATTERN XAUUSD</code>" in listed
     # Nothing is stored, so each timeframe says it is warming up, and neither was refused.
     shown = await ask(ServiceBus(service), "PATTERN XAUUSD")
@@ -247,7 +256,7 @@ async def test_all_respects_global_switches_and_model_subsets(bus, tmp_path):
     }
     bus.service.planned = load_forecast_plan(config_file, models, FEEDS)
     listing = await ask(bus, "")
-    assert "On: XAUUSD" in listing and "US500" not in listing
+    assert "On: XAUUSD" in await ask(bus, "FVG")
     assert "No forecast symbols enabled" in listing
     assert "No forecast symbols are enabled" in await ask(bus, "SHAPES all")
     shown = await ask(bus, "all all")
@@ -272,6 +281,65 @@ async def test_every_model_answers_in_one_text_and_one_picture_per_symbol(bus):
     # US500 has no candles, so nothing to draw.
     assert message.pictures == [["XAUUSD"]]
     assert "<b>SHAPES</b>" in await ask(bus, "all")
+
+
+# ── The buttons ───────────────────────────────────────────────────────────
+
+
+async def press(monkeypatch, bus: ServiceBus, message: FakeMessage, callback_data: str) -> None:
+    monkeypatch.setattr(handlers, "Message", FakeMessage)
+
+    async def acknowledge(*_arguments, **_keywords):
+        return None
+
+    call = SimpleNamespace(data=callback_data, message=message, answer=acknowledge)
+    engine = EngineClient(bus=bus, state=SimpleNamespace(), signals=object(), positions=object())
+    await handlers.choose_forecast(call, engine, PageStore())
+
+
+async def offered_menu(bus: ServiceBus) -> FakeMessage:
+    asked = FakeMessage()
+    await ask(bus, "", asked)
+    return asked.answers[0]
+
+
+def runs_of(bus: ServiceBus) -> list[tuple[str, str]]:
+    return [(entry["model"], entry["symbol"]) for entry in bus.asked if entry["action"] == "run"]
+
+
+async def test_a_model_and_a_symbol_are_picked_with_two_presses(monkeypatch, bus):
+    menu = await offered_menu(bus)
+    assert list(menu.buttons) == ["All models", "FVG"]
+    await press(monkeypatch, bus, menu, menu.buttons["FVG"])
+    assert list(menu.buttons) == ["◀ Models", "All symbols", "XAUUSD", "US500"]
+    assert "min_gap_atr=0.25" in menu.text and runs_of(bus) == []
+    await press(monkeypatch, bus, menu, menu.buttons["XAUUSD"])
+    assert runs_of(bus) == [("FVG", "XAUUSD")]
+    assert "Gap &lt;1&gt;" in menu.text and menu.pictures == [["XAUUSD"]]
+
+
+async def test_all_models_and_all_symbols_run_every_pair(monkeypatch, bus):
+    menu = await offered_menu(bus)
+    await press(monkeypatch, bus, menu, menu.buttons["All models"])
+    await press(monkeypatch, bus, menu, menu.buttons["All symbols"])
+    assert runs_of(bus) == [("all", "XAUUSD"), ("all", "US500")]
+    assert "<b>Every model</b>" in menu.text
+
+
+async def test_the_symbol_step_leads_back_to_the_models(monkeypatch, bus):
+    menu = await offered_menu(bus)
+    await press(monkeypatch, bus, menu, menu.buttons["FVG"])
+    await press(monkeypatch, bus, menu, menu.buttons["◀ Models"])
+    assert list(menu.buttons) == ["All models", "FVG"]
+
+
+@pytest.mark.parametrize(
+    "callback_data", ["fc:model:gone", "fc:run:all:gone", "fc:run", "fc:x:all"]
+)
+async def test_a_button_for_something_gone_runs_nothing(monkeypatch, bus, callback_data):
+    menu = FakeMessage()
+    await press(monkeypatch, bus, menu, callback_data)
+    assert menu.text == handlers.STALE_BUTTON and runs_of(bus) == []
 
 
 async def test_a_service_that_goes_silent_is_not_asked_for_every_symbol(bus):
