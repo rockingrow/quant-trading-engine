@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`/forecast` is picked with buttons**: all models or one, then all symbols or
   one. The typed form still works. A bare `/forecast` no longer prints every
   model's parameters; choosing the model does.
+
 - **The engine can log in to the broker's NATS by name**
   (`ALGO_BROKER__NATS_USER`, blank by default). A broker that runs one login per
   role expects `engine` here, with its `NATS_ENGINE_TOKEN` as
@@ -842,6 +843,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   account-wide ceiling, bundle exclusions, and existing support for multiple
   trade cycles per strategy/symbol pair.
 
+
 ### Fixed
 
 - **A Redis connection the container network dropped is detected instead of
@@ -870,6 +872,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Redis's own exceptions are treated this way: the builtin `TimeoutError` would
   also catch a history request the MT5 ingester never answered, and that outage
   must not read as Redis being unreachable at a level nobody is paged for.
+
 
 ## [0.1.1] - 2026-10-19
 
