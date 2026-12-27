@@ -111,6 +111,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runner, ingestion, the forecast service and the bot then ran on without NATS; on the
   broker connection every signal failed. Each now opens a new connection and restores
   its subscriptions. See `docs/operations.md`.
+- **A NATS that stays away no longer repeats the same error on every attempt.** With
+  `QTE_TELEGRAM__LOG_ERRORS_ENABLED` on, each service sent it to Telegram about once a
+  minute. It is now an `ERROR` once and then every five minutes, a `WARNING` in between.
+- **A NATS connection attempt that fails closes its socket.** Against a server that
+  accepts connections and does not answer, each attempt left one open for a while.
 - **Starting the stack no longer rewrites `uv.lock`.** The lockfile still recorded
   1.0.1 after the 1.1.0 version bump, so `uv run` relocked it in every checkout.
   `make check` now runs `make lock-check` first and fails on a stale lockfile.

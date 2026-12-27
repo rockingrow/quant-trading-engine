@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-import nats
 from nats import errors as nats_errors
 from nats.aio.client import Client as NATSClient
 from nats.aio.msg import Msg
@@ -32,6 +33,7 @@ from nats.js import JetStreamContext
 from nats.js import api as js_api
 from nats.js import errors as js_errors
 
+from qte_shared.bus import connection_keeper
 from qte_shared.bus.connection_keeper import ConnectionKeeper
 from qte_shared.config import settings
 from qte_shared.logging_setup import get_logger
@@ -82,6 +84,8 @@ class NatsBus:
         # Set while closing on purpose, so the drain's own disconnect callback
         # is not logged as an outage.
         self._closing = False
+        #: When each error of the current outage was last logged at ERROR.
+        self._outage_errors: dict[str, float] = {}
         #: Called after every re-established connection, in registration order.
         self._reconnect_hooks: list[Callable[[], Awaitable[None]]] = []
         #: Set once nats-py gives the connection up for good (reconnects
@@ -164,10 +168,11 @@ class NatsBus:
         # still reconnects without limit.
         self._closed.clear()
         self._dial_error = None
+        client = NATSClient()
+        connected = False
         try:
-            client = await asyncio.wait_for(
-                nats.connect(**options), timeout=settings.nats.connect_timeout
-            )
+            await asyncio.wait_for(client.connect(**options), timeout=settings.nats.connect_timeout)
+            connected = True
         except TimeoutError as exc:
             within = f"within {settings.nats.connect_timeout:.1f}s"
             if self._dial_error is not None:
@@ -176,8 +181,36 @@ class NatsBus:
                     f"{self._dial_error!r}"
                 ) from exc
             raise ConnectionError(f"NATS at {self._url} did not answer {within}") from exc
+        finally:
+            # nats-py leaves the socket of a dial that was cut short open. Not
+            # asked of the client: one that connected and dropped at once is
+            # nats-py's to bring back.
+            if not connected:
+                await self._discard(client)
+        self._outage_errors.clear()
         log.info("NATS connected url=%s name=%s", self._url, self._name)
         return client
+
+    async def _discard(self, client: NATSClient) -> None:
+        """Close a client that never connected, without reporting an outage."""
+
+        async def close_quietly() -> None:
+            try:
+                await client.close()
+            except Exception as exc:  # noqa: BLE001 - best effort, and logged
+                log.debug("Closing a failed NATS client failed name=%s: %r", self._name, exc)
+
+        # nats-py runs these inside ``close``, for a connection there never was.
+        client._disconnected_cb = client._closed_cb = None
+        client._error_cb = _ignore_error
+        # In a task of its own: nats-py's ``close`` was seen to raise
+        # ``CancelledError`` by itself when it interrupts its own reconnecting,
+        # and here that would end the keeper that called.
+        closing = asyncio.create_task(close_quietly())
+        # Bounded: a dead peer must not hold up the next attempt.
+        await asyncio.wait({closing}, timeout=settings.nats.connect_timeout)
+        if not closing.done():
+            closing.cancel()
 
     def _lost_reason(self) -> str | None:
         if self._nc is None or self._closing or not self._nc.is_closed:
@@ -251,6 +284,7 @@ class NatsBus:
         self._reconnect_hooks.append(hook)
 
     async def _on_reconnected(self) -> None:
+        self._outage_errors.clear()
         log.info("NATS reconnected name=%s url=%s", self._name, self._url)
         await self._run_reconnect_hooks()
 
@@ -280,7 +314,23 @@ class NatsBus:
             # One refused attempt of an outage the keeper already reported.
             log.warning("NATS error while reopening name=%s: %r", self._name, exc)
             return
-        log.error("NATS error name=%s: %r", self._name, exc)
+        log.log(self._error_level(exc), "NATS error name=%s: %r", self._name, exc)
+
+    def _error_level(self, exc: Exception) -> int:
+        """ERROR, but WARNING for one that this outage has already reported.
+
+        ERROR is mirrored to Telegram, and nats-py reports the same error for
+        every failed attempt. It is repeated at the keeper's interval, because
+        nothing else tells the operator that a dropped connection stays away.
+        """
+        if self.is_connected:
+            return logging.ERROR
+        current = time.monotonic()
+        reported_at = self._outage_errors.get(repr(exc))
+        if reported_at is not None and current - reported_at < connection_keeper.REMINDER_SECONDS:
+            return logging.WARNING
+        self._outage_errors[repr(exc)] = current
+        return logging.ERROR
 
     # ── Publish ───────────────────────────────────────────────────────
 
@@ -393,6 +443,10 @@ class NatsBus:
             # Losing a create race with the broker (or another QTE replica) is
             # the expected outcome, not a failure.
             log.info("Could not create stream %s (may already exist): %s", name, exc)
+
+
+async def _ignore_error(exc: Exception) -> None:
+    """Error callback of a client that is being thrown away."""
 
 
 def _encode(payload: dict[str, Any]) -> bytes:

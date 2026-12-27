@@ -19,16 +19,23 @@ from qte_shared.config import NatsSettings, settings
 
 
 class RecordingClient:
-    """Stands in for a connected ``nats.aio.client.Client``."""
+    """Stands in for ``nats.aio.client.Client`` and keeps the options of its dial."""
 
     is_connected = True
 
+    def __init__(self, captured: dict[str, object]) -> None:
+        self._captured = captured
+
+    async def connect(self, **keywords) -> None:
+        self._captured.clear()
+        self._captured.update(keywords)
+
 
 async def test_connecting_without_a_token_is_refused_before_dialling(monkeypatch):
-    async def refuse_to_be_called(**keywords):  # pragma: no cover - must not run
+    def refuse_to_be_called():  # pragma: no cover - must not run
         raise AssertionError("connect() dialled NATS without a token")
 
-    monkeypatch.setattr(nats_module.nats, "connect", refuse_to_be_called)
+    monkeypatch.setattr(nats_module, "NATSClient", refuse_to_be_called)
     bus = NatsBus(url="nats://engine-node:4222", token="")
 
     with pytest.raises(RuntimeError, match="QTE_NATS__TOKEN"):
@@ -37,12 +44,7 @@ async def test_connecting_without_a_token_is_refused_before_dialling(monkeypatch
 
 async def test_the_token_reaches_the_client_options(monkeypatch):
     captured: dict[str, object] = {}
-
-    async def capture(**keywords):
-        captured.update(keywords)
-        return RecordingClient()
-
-    monkeypatch.setattr(nats_module.nats, "connect", capture)
+    monkeypatch.setattr(nats_module, "NATSClient", lambda: RecordingClient(captured))
     bus = NatsBus(url="nats://engine-node:4222", token="tailnet-secret")
 
     await bus.connect()
@@ -56,13 +58,7 @@ async def test_the_token_reaches_the_client_options(monkeypatch):
 def named_login(monkeypatch):
     """QTE's bus on one login per role; returns the options of the last dial."""
     captured: dict[str, object] = {}
-
-    async def capture(**keywords):
-        captured.clear()
-        captured.update(keywords)
-        return RecordingClient()
-
-    monkeypatch.setattr(nats_module.nats, "connect", capture)
+    monkeypatch.setattr(nats_module, "NATSClient", lambda: RecordingClient(captured))
     monkeypatch.setattr(settings.nats, "user", "qte")
     monkeypatch.setattr(settings.nats, "token", "qte-password")
     return captured
@@ -115,12 +111,7 @@ def test_the_default_url_is_the_host_side_published_port():
 
 async def test_a_login_name_turns_the_token_into_its_password(monkeypatch):
     captured: dict[str, object] = {}
-
-    async def capture(**keywords):
-        captured.update(keywords)
-        return RecordingClient()
-
-    monkeypatch.setattr(nats_module.nats, "connect", capture)
+    monkeypatch.setattr(nats_module, "NATSClient", lambda: RecordingClient(captured))
     bus = NatsBus(url="nats://broker-node:4222", token="engine-secret", user="engine")
 
     await bus.connect()

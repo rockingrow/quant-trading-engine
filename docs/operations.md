@@ -142,7 +142,9 @@ not decode, or it belongs to another state namespace — is moved to the
 behind it; the list keeps the newest 1,000. `QTE_INGESTION__PUBLISH_CONFIRM_TIMEOUT`
 (default `5` seconds) is how long a publish may wait for that confirmation.
 
-A dropped connection comes back by itself. When the server ends one with an error
+A dropped connection comes back by itself. While it is away, each distinct error is
+logged at `ERROR` once and again every five minutes, and at `WARNING` for the
+attempts in between. When the server ends one with an error
 instead (a login that was changed, a connection limit), each service logs
 `NATS closed the connection for good name=… (reason)` at `ERROR` and opens a new
 one, retrying every 30 seconds at most and repeating the `ERROR` every five
