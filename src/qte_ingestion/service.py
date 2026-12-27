@@ -166,7 +166,7 @@ class IngestionService:
         self.timeframes = list(
             dict.fromkeys(tf for feed in self.subscriptions for tf in feed.timeframes)
         )
-        self.bus = bus if bus is not None else NatsBus(name="qte-ingestion")
+        self.bus = bus if bus is not None else NatsBus(name="qte-ingestion", recover=True)
         self.state = state if state is not None else RedisState()
         self.subjects = Subjects()
         self.events = events if events is not None else EventRepository()

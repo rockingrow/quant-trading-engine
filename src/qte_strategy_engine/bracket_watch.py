@@ -37,6 +37,7 @@ A late backfill that inserts a bar between bars already fed is not re-checked.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Mapping
 from datetime import datetime
 
@@ -84,6 +85,9 @@ class BracketWatch:
         #: (uxid, target) already reported as reached inside the margin, so a
         #: price that lingers there is said once.
         self._reported_inside_margin: set[tuple[str, float]] = set()
+        #: Bars that closed while their pair's delivery was unreconciled, oldest
+        #: first. The broker filled its orders on them all the same.
+        self._waiting_bars: dict[tuple[str, str], deque[Candle]] = {}
 
     @property
     def enabled(self) -> bool:
@@ -95,10 +99,27 @@ class BracketWatch:
         Called with the slot lock held, once per bar that joins the window, and
         before the strategy decides on it — so the strategy is asked with the
         cycle already gone. A pair whose delivery is still unreconciled is left
-        for the outbox to settle first; its cycles may be mid-transition.
+        for the outbox to settle first; its cycles may be mid-transition. Its bars
+        wait, and are applied in order before the first one that follows: the
+        outbox settles most deliveries by itself, so nothing else would look at
+        them again.
         """
-        if not self.enabled or slot.key in self._delivery.uncertain_pairs:
+        if not self.enabled:
             return
+        if slot.key in self._delivery.uncertain_pairs:
+            waiting = self._waiting_bars.setdefault(
+                slot.key, deque(maxlen=settings.redis.candle_history)
+            )
+            waiting.append(candle)
+            return
+        waiting = self._waiting_bars.get(slot.key)
+        while waiting:
+            # Dropped only once applied; applying one twice books nothing twice.
+            await self._apply_to_open_cycles(slot, waiting[0])
+            waiting.popleft()
+        await self._apply_to_open_cycles(slot, candle)
+
+    async def _apply_to_open_cycles(self, slot: StrategySlot, candle: Candle) -> None:
         for position in slot.factory.positions_for(slot.symbol):
             admits = first_bar_to_check(
                 position,

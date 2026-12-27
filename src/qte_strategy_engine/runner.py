@@ -148,6 +148,9 @@ log = get_logger(__name__)
 #: stored one is read again. Only a strategy deciding on ticks asks that often.
 ENTRY_GATE_REREAD_SECONDS = 5.0
 
+#: Seconds between two attempts to read an ownership claim that could not be read.
+OWNERSHIP_REREAD_SECONDS = 1.0
+
 
 def _context_attribute(field_name: str) -> property:
     """A runner attribute that reads and writes the shared :class:`RunnerContext`.
@@ -180,7 +183,7 @@ class StrategyRunner:
         #: Connections, repositories and the shared book, held by every
         #: collaborator by reference. The properties below write through to it.
         self.context = RunnerContext(
-            bus=NatsBus(name="qte-strategy-runner"),
+            bus=NatsBus(name="qte-strategy-runner", recover=True),
             state=RedisState(),
             subjects=Subjects(),
             events=EventRepository(),
@@ -219,6 +222,9 @@ class StrategyRunner:
             f"{self._instance_token}:{uuid4()}" if self._instance_token else str(uuid4())
         )
         self._ownership_acquired = False
+        #: When the claim first could not be read, on the monotonic clock;
+        #: ``None`` while it can. Shared by every caller waiting on it.
+        self._ownership_unreadable_since: float | None = None
         self._by_subject: dict[tuple[str, str], list[StrategySlot]] = defaultdict(list)
         self._tasks: list[asyncio.Task[Any]] = []
         #: Entries past the account ceiling but not yet in any slot's book.
@@ -443,15 +449,72 @@ class StrategyRunner:
         return not self._scope.is_paper and self.sink.shadow_mode
 
     async def check_ownership(self) -> None:
-        """Refuse all decisions and effects after shutdown or ownership loss."""
-        try:
-            owns_state = self._ownership_acquired and await self.state.owns_runner(self._owner_id)
-            if self._stopping.is_set() or not owns_state:
-                raise RuntimeError("Runner no longer owns the trading state")
-        except Exception:
+        """Return only on a fresh reading that this process owns the book.
+
+        Two answers are not that, and they are not the same one:
+
+        * **The claim is not ours**, or the runner is stopping. Refused at once,
+          and the runner stops: another process may be trading this book.
+        * **The claim cannot be read.** The caller is held here, so nothing is
+          decided or sent while it lasts, and the claim is read again every
+          :data:`OWNERSHIP_REREAD_SECONDS`. The claim never expires, so an
+          unreachable Redis cannot have handed it to another runner; waiting
+          keeps a decision under way — an exit above all — that stopping would
+          lose. Past ``QTE_RUNNER__OWNERSHIP_READ_GRACE`` the runner stops, and
+          the read's own error is raised for the caller to classify.
+        """
+        while self._ownership_acquired and not self._stopping.is_set():
+            try:
+                owns_state = await self.state.owns_runner(self._owner_id)
+                if owns_state and self._ownership_unreadable_since is not None:
+                    # Undo the pause below from the stored switch, not from what
+                    # the sink held before: an operator may have flipped it since.
+                    await self.refresh_shadow_mode()
+            except Exception as unreadable:  # noqa: BLE001 - bounded, and re-raised at the end
+                if self._ownership_grace_is_over(unreadable):
+                    raise
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stopping.wait(), OWNERSHIP_REREAD_SECONDS)
+                continue
+            if not owns_state or self._stopping.is_set():
+                break
+            if self._ownership_unreadable_since is not None:
+                log.info(
+                    "Runner ownership confirmed again after %.1fs; deliveries resume "
+                    "shadow_mode=%s",
+                    time.monotonic() - self._ownership_unreadable_since,
+                    self.sink.shadow_mode,
+                )
+                self._ownership_unreadable_since = None
+            return
+        self.sink.set_shadow_mode(True)
+        self.request_stop()
+        raise RuntimeError("Runner no longer owns the trading state")
+
+    def _ownership_grace_is_over(self, unreadable: Exception) -> bool:
+        """Pause deliveries over an unreadable claim; ``True`` once it lasted too long."""
+        if not self.sink.shadow_mode:
             self.sink.set_shadow_mode(True)
-            self.request_stop()
-            raise
+        failed_at = time.monotonic()
+        if self._ownership_unreadable_since is None:
+            self._ownership_unreadable_since = failed_at
+            log.warning(
+                "Runner ownership cannot be read (%s: %s): holding every decision and "
+                "delivery for up to %gs",
+                type(unreadable).__name__,
+                unreadable,
+                self._settings.ownership_read_grace,
+            )
+        unreadable_for = failed_at - self._ownership_unreadable_since
+        if unreadable_for < self._settings.ownership_read_grace:
+            return False
+        log.error(
+            "Runner ownership could not be read for %.0fs, past "
+            "QTE_RUNNER__OWNERSHIP_READ_GRACE: stopping",
+            unreadable_for,
+        )
+        self.request_stop()
+        return True
 
     def _build_slots(self) -> None:
         """Instantiate one slot per (strategy, symbol) pair we are to trade.

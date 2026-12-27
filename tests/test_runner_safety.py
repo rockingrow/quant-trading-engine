@@ -313,7 +313,8 @@ async def test_restart_reconciles_a_confirmed_partial_exactly_once(monkeypatch):
 
 
 @pytest.mark.parametrize("status", ["pending", "unknown"])
-async def test_legacy_or_unknown_live_delivery_is_not_blindly_resent(status):
+async def test_legacy_or_unknown_live_delivery_is_not_blindly_resent(monkeypatch, status):
+    monkeypatch.setattr(runner_settings, "delivery_retry_max_age", 0)
     runner, strategy_slot = _runner(), _slot()
     runner.slots = [strategy_slot]
     runner.signals = RecordingSignals([pending_signal(strategy_slot, status=status)])
@@ -352,7 +353,8 @@ async def test_a_rejected_retry_does_not_disprove_the_original_ambiguous_send(mo
     assert strategy_slot.key in runner.delivery.uncertain_pairs
 
 
-async def test_blocked_first_page_does_not_starve_later_pairs():
+async def test_blocked_first_page_does_not_starve_later_pairs(monkeypatch):
+    monkeypatch.setattr(runner_settings, "delivery_retry_max_age", 0)
     runner, blocked_slot = _runner(), _slot()
     blocked_rows = [pending_signal(blocked_slot, status="unknown") for _ in range(105)]
     later_slot = _slot()
@@ -368,7 +370,8 @@ async def test_blocked_first_page_does_not_starve_later_pairs():
     assert runner.sink.delivery_ids == []
 
 
-async def test_unfinished_older_row_blocks_later_row_of_the_same_pair():
+async def test_unfinished_older_row_blocks_later_row_of_the_same_pair(monkeypatch):
+    monkeypatch.setattr(runner_settings, "delivery_retry_max_age", 0)
     runner, strategy_slot = _runner(), _slot()
     earlier = pending_signal(strategy_slot, status="unknown")
     later_row = pending_signal(strategy_slot, shadow=True)

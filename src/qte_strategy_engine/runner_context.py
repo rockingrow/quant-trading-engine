@@ -82,7 +82,11 @@ class RunnerHooks(Protocol):
     """What a collaborator may ask of the runner that owns it."""
 
     async def check_ownership(self) -> None:
-        """Raise, and pause delivery, unless this process still owns the book."""
+        """Return once this process is known to own the book; raise if it does not.
+
+        May wait, holding whatever lock the caller has, while the claim cannot
+        be read.
+        """
 
     async def refresh_shadow_mode(self) -> None:
         """Re-read the durable shadow switch; fail closed when it cannot be read."""

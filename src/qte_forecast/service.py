@@ -143,7 +143,7 @@ class ForecastService:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._settings = service_settings or forecast_settings
-        self.bus = bus or NatsBus(name=SERVICE_NAME)
+        self.bus = bus or NatsBus(name=SERVICE_NAME, recover=True)
         self.state = state or RedisState()
         self.subjects = Subjects()
         self.notifier = notifier or ForecastNotifier(self._settings.chat_ids)

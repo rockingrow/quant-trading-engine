@@ -88,7 +88,7 @@ class EngineClient:
         flat_timeout: float = 30.0,
         forecast_timeout: float = 45.0,
     ) -> None:
-        self._bus = bus or NatsBus(name="qte-bot")
+        self._bus = bus or NatsBus(name="qte-bot", recover=True)
         self._state = state or RedisState()
         self._signals = signals or SignalRepository()
         self._positions = positions or OpenPositionRepository()
