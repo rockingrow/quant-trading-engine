@@ -145,8 +145,8 @@ class RecordingBus:
 async def test_failed_entry_delivery_does_not_create_a_ghost_live_cycle():
     runner = StrategyRunner(sink=FailedSink())
     runner.state = FakeState()
-    runner.state.owner_id = runner._owner_id
-    runner._ownership_acquired = True
+    runner.state.owner_id = runner.ownership.owner_id
+    runner.ownership.acquired = True
     runner.signals = RecordingSignals()
     runner.bus = RecordingBus()
     factory = SignalFactory("DELIVERY_PROBE", timeframe="M15", token="test")
@@ -290,8 +290,8 @@ def _runner(state=None, positions=None, sink=None):
     runner.signals = RecordingSignals()
     runner.bus = RecordingBus()
     runner.state = state or FakeState()
-    runner.state.owner_id = runner._owner_id
-    runner._ownership_acquired = True
+    runner.state.owner_id = runner.ownership.owner_id
+    runner.ownership.acquired = True
     runner.positions = positions or FakePositions()
     return runner
 
@@ -659,7 +659,7 @@ class ClosingStub:
 async def test_a_shutdown_tells_the_chat_the_service_went_down():
     """`make stop` has to produce a message, not just a quiet container exit."""
     runner = _runner()
-    runner._ownership_acquired = False
+    runner.ownership.acquired = False
     runner.events = RecordingEvents()
     runner.status = RecordingStatus()
     runner.bus = ClosingStub()
@@ -683,7 +683,7 @@ async def test_the_announcement_survives_a_chat_that_cannot_be_reached():
             raise RuntimeError("Bot API is unreachable")
 
     runner = _runner()
-    runner._ownership_acquired = False
+    runner.ownership.acquired = False
     runner.events = RecordingEvents()
     runner.status = FailingStatus()
     runner.bus = ClosingStub()
@@ -713,7 +713,7 @@ class OwnedState(ClosingStub):
 
 def _shutdown_runner(sink=None):
     runner = _runner()
-    runner.state = OwnedState(runner._owner_id)
+    runner.state = OwnedState(runner.ownership.owner_id)
     runner.events = RecordingEvents()
     runner.status = RecordingStatus()
     runner.bus = ClosingStub()
@@ -729,7 +729,7 @@ async def test_a_clean_shutdown_releases_the_ownership_claim():
 
     await runner._close_resources(record_event=False)
 
-    assert runner.state.released == [runner._owner_id]
+    assert runner.state.released == [runner.ownership.owner_id]
     assert "ownership_retained" not in runner.events.recorded
 
 
@@ -754,5 +754,5 @@ async def test_a_failed_cleanup_keeps_the_claim_and_records_why(caplog):
     retained = [entry for entry in runner.events.details if entry["event"] == "ownership_retained"]
     assert retained, "the retained claim left no audit row"
     assert retained[0]["level"] == "WARNING"
-    assert retained[0]["payload"]["owner_id"] == runner._owner_id
+    assert retained[0]["payload"]["owner_id"] == runner.ownership.owner_id
     assert "qte-control owner clear" in caplog.text

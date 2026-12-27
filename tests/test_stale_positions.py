@@ -68,8 +68,8 @@ def build_runner(*, positions: dict | None = None, sink=None):
     runner.signals = RecordingSignals()
     runner.bus = RecordingBus()
     runner.state = FakeState()
-    runner.state.owner_id = runner._owner_id
-    runner._ownership_acquired = True
+    runner.state.owner_id = runner.ownership.owner_id
+    runner.ownership.acquired = True
     runner.positions = FakePositions(positions or {})
     strategy_slot = StrategySlot(
         QuietStrategy(),

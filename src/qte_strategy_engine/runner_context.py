@@ -88,6 +88,9 @@ class RunnerHooks(Protocol):
         be read.
         """
 
+    def request_stop(self) -> None:
+        """Begin shutting the runner down."""
+
     async def refresh_shadow_mode(self) -> None:
         """Re-read the durable shadow switch; fail closed when it cannot be read."""
 

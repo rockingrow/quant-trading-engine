@@ -271,7 +271,7 @@ async def test_recent_exits_reach_the_first_live_decision_only(monkeypatch):
 
     monkeypatch.setattr(strategy, "on_candle_closed", remember)
     runner.slot_builder.build()
-    runner._ownership_acquired = True
+    runner.ownership.acquired = True
     runner.state.owns_runner = still_owned
     bars = [bar_at(first_bar + timedelta(minutes=15 * offset)) for offset in range(8)]
     for candle in bars:
