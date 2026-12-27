@@ -88,6 +88,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A lost acknowledgement no longer blocks a pair until somebody acts.** One timed-out
+  send left its row `unknown` and the strategy unasked, so an open position got no
+  further exit from QTE. The outbox now sends the stored signal again, unchanged: an
+  entry for `QTE_RUNNER__DELIVERY_RETRY_MAX_AGE` (now 60 seconds, was 0) and never past
+  `QTE_RUNNER__ENTRY_MAX_AGE`, a close for the new `QTE_RUNNER__CLOSE_RETRY_MAX_AGE`
+  (one hour). `algo-trading-broker` recognises the copy by its content and opens no
+  second trade. Past the window the pair stays blocked, as before. **Check `.env`**: a
+  `DELIVERY_RETRY_MAX_AGE=0` copied from the old example still turns it off for
+  entries; set both to `0` if the consumer is not `algo-trading-broker`.
+- **One failed Redis read no longer stops the runner.** An ownership claim that could
+  not be read was treated as one that was lost. The runner now holds every decision and
+  delivery until it can be read, for at most `QTE_RUNNER__OWNERSHIP_READ_GRACE` (60
+  seconds), then goes on where it stood with the stored shadow switch. A claim that
+  another runner holds still stops it at once.
+- **A NATS connection the server closed with an error is opened again.** The client
+  gives up for good on errors such as a refused login or a connection limit, and the
+  runner, ingestion, the forecast service and the bot then ran on without NATS; on the
+  broker connection every signal failed. Each now opens a new connection and restores
+  its subscriptions. See `docs/operations.md`.
 - **Starting the stack no longer rewrites `uv.lock`.** The lockfile still recorded
   1.0.1 after the 1.1.0 version bump, so `uv run` relocked it in every checkout.
   `make check` now runs `make lock-check` first and fails on a stale lockfile.

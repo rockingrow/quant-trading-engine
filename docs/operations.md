@@ -142,6 +142,31 @@ not decode, or it belongs to another state namespace — is moved to the
 behind it; the list keeps the newest 1,000. `QTE_INGESTION__PUBLISH_CONFIRM_TIMEOUT`
 (default `5` seconds) is how long a publish may wait for that confirmation.
 
+A dropped connection comes back by itself. When the server ends one with an error
+instead (a login that was changed, a connection limit), each service logs
+`NATS closed the connection for good name=… (reason)` at `ERROR` and opens a new
+one, retrying every 30 seconds at most and repeating the `ERROR` every five
+minutes until `NATS connection replaced` appears. Nothing has to be restarted
+once the server accepts the login again. A **changed password** does need it: the
+container still holds the old one, so recreate the service after editing `.env`.
+While `qte-broker-sink` is the one named, no signal reaches the broker.
+
+## When a delivery stays unknown
+
+`Delivery id=… (FLAT) requires broker reconciliation` means a signal was sent, no
+answer came, and the [resend window](broker-contract.md#when-the-answer-is-lost)
+is over. The pair is blocked: its strategy is not asked again, so **QTE sends no
+exit for a position it holds there**. Look the `signal_uxid` and the action up in
+the broker's `signals` table to learn whether it was taken, and check the account.
+
+## When Redis is down
+
+The runner stops deciding and sending and logs `Runner ownership cannot be read`;
+the stops and targets resting at the broker keep working. When Redis answers
+within `QTE_RUNNER__OWNERSHIP_READ_GRACE` (60 seconds) it goes on where it stood
+and logs `Runner ownership confirmed again`. Past that it stops, and the container
+restarts it until Redis is back.
+
 ## One ingestion per namespace
 
 Run exactly one `data-ingestion` against a Redis namespace — not two replicas,

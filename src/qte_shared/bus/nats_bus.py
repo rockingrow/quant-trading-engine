@@ -10,6 +10,10 @@ Every connection is authenticated: NATS is reached from other machines —
 over the tailnet or a published port — rather than only over a compose-private
 network, so :meth:`connect` refuses an empty token instead of falling back to
 anonymous access.
+
+A bus built with ``recover=True`` outlives its client: when nats-py closes one for
+good, :mod:`qte_shared.bus.connection_keeper` opens another and the subscriptions
+and reconnect hooks made here are carried over to it.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 import nats
@@ -27,12 +32,22 @@ from nats.js import JetStreamContext
 from nats.js import api as js_api
 from nats.js import errors as js_errors
 
+from qte_shared.bus.connection_keeper import ConnectionKeeper
 from qte_shared.config import settings
 from qte_shared.logging_setup import get_logger
 
 log = get_logger(__name__)
 
 MessageHandler = Callable[[Msg], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class _SubscriptionRequest:
+    """What was asked for, so a replacement client can be asked again."""
+
+    subject: str
+    callback: MessageHandler
+    queue: str
 
 
 class NatsBus:
@@ -44,7 +59,14 @@ class NatsBus:
         token: str | None = None,
         name: str = "qte",
         user: str = "",
+        *,
+        recover: bool = False,
     ) -> None:
+        """*recover* is for a service that lives on this connection.
+
+        Leave it off for a command that ends, and for an owner that waits on
+        :meth:`wait_closed` and builds a new bus itself.
+        """
         # The name goes with the password: a caller that brings a token of its
         # own must not have it presented under the login of QTE's bus.
         if token is None:
@@ -56,7 +78,7 @@ class NatsBus:
         self._user = user
         self._nc: NATSClient | None = None
         self._js: JetStreamContext | None = None
-        self._subscriptions: list[Any] = []
+        self._subscriptions: list[_SubscriptionRequest] = []
         # Set while closing on purpose, so the drain's own disconnect callback
         # is not logged as an outage.
         self._closing = False
@@ -66,6 +88,10 @@ class NatsBus:
         #: exhausted, or a deliberate close), so a consumer can wait on it
         #: instead of polling :attr:`NATSClient.is_closed`.
         self._closed = asyncio.Event()
+        #: What the client reported while it was being opened. nats-py keeps
+        #: retrying a refused login, so the dial itself only ever times out.
+        self._dial_error: Exception | None = None
+        self._keeper = ConnectionKeeper(name, self._lost_reason, self._reopen) if recover else None
 
     # ── Lifecycle ─────────────────────────────────────────────────────
 
@@ -89,6 +115,14 @@ class NatsBus:
     async def connect(self) -> None:
         if self.is_connected:
             return
+        self._nc = await self._dial()
+        # The context belongs to the client it was made from.
+        self._js = None
+        if self._keeper is not None:
+            self._keeper.start()
+
+    async def _dial(self) -> NATSClient:
+        """Open one client, or raise once ``connect_timeout`` has passed."""
         # Token authentication is mandatory. The bus is reached from other
         # machines, over the tailnet or a published port, so an anonymous
         # connection is not a local-development convenience any more. Refuse
@@ -129,20 +163,56 @@ class NatsBus:
         # whether that is fatal, while a connection that was once established
         # still reconnects without limit.
         self._closed.clear()
+        self._dial_error = None
         try:
-            self._nc = await asyncio.wait_for(
+            client = await asyncio.wait_for(
                 nats.connect(**options), timeout=settings.nats.connect_timeout
             )
         except TimeoutError as exc:
-            raise ConnectionError(
-                f"NATS at {self._url} did not answer within {settings.nats.connect_timeout:.1f}s"
-            ) from exc
+            within = f"within {settings.nats.connect_timeout:.1f}s"
+            if self._dial_error is not None:
+                raise ConnectionError(
+                    f"NATS at {self._url} did not accept the connection {within}: "
+                    f"{self._dial_error!r}"
+                ) from exc
+            raise ConnectionError(f"NATS at {self._url} did not answer {within}") from exc
         log.info("NATS connected url=%s name=%s", self._url, self._name)
+        return client
+
+    def _lost_reason(self) -> str | None:
+        if self._nc is None or self._closing or not self._nc.is_closed:
+            return None
+        # As a repr: some of the client's exceptions have no text at all.
+        return repr(self._nc.last_error) if self._nc.last_error else "no reason given"
+
+    async def _reopen(self) -> None:
+        """Replace a client that closed for good, with everything it was serving.
+
+        Raises when the new one cannot be opened or does not confirm the
+        subscriptions; :class:`ConnectionKeeper` then calls again later.
+        """
+        client = await self._dial()
+        self._nc, self._js = client, None
+        # Taken in the same step as the swap: a subscription made from here on
+        # goes to the new client directly and must not be made twice.
+        carried_over = tuple(self._subscriptions)
+        try:
+            for request in carried_over:
+                await client.subscribe(request.subject, cb=request.callback, queue=request.queue)
+            await client.flush(timeout=settings.nats.connect_timeout)
+        except Exception:
+            await client.close()
+            raise
+        log.info("NATS subscriptions restored name=%s count=%d", self._name, len(carried_over))
+        await self._run_reconnect_hooks()
 
     async def close(self) -> None:
         if self._nc is None:
             return
         self._closing = True
+        # First, or it would replace the client this is about to close.
+        if self._keeper is not None:
+            await self._keeper.stop()
         try:
             # Drain rather than close: in-flight publishes and queued messages
             # for our subscriptions get flushed instead of dropped on shutdown.
@@ -163,6 +233,8 @@ class NatsBus:
 
     async def _on_closed(self) -> None:
         self._closed.set()
+        if self._keeper is not None:
+            self._keeper.wake()
 
     async def _on_disconnected(self) -> None:
         if self._closing:
@@ -170,7 +242,7 @@ class NatsBus:
         log.warning("NATS disconnected name=%s", self._name)
 
     def on_reconnect(self, hook: Callable[[], Awaitable[None]]) -> None:
-        """Run *hook* each time the connection comes back after a drop.
+        """Run *hook* each time the connection comes back, on this client or a new one.
 
         Core NATS delivers nothing published while a subscriber was away, so
         whoever depends on hearing something says here what to do about the
@@ -180,6 +252,9 @@ class NatsBus:
 
     async def _on_reconnected(self) -> None:
         log.info("NATS reconnected name=%s url=%s", self._name, self._url)
+        await self._run_reconnect_hooks()
+
+    async def _run_reconnect_hooks(self) -> None:
         for hook in self._reconnect_hooks:
             try:
                 await hook()
@@ -188,6 +263,7 @@ class NatsBus:
                 log.exception("A reconnect hook failed name=%s", self._name)
 
     async def _on_error(self, exc: Exception) -> None:
+        self._dial_error = exc
         # nats-py reports a drain that ran out of time through the error
         # callback and then closes the connection anyway, so during our own
         # shutdown it describes a slow close, not an outage. Logging it at
@@ -200,7 +276,11 @@ class NatsBus:
                 self._name,
             )
             return
-        log.error("NATS error name=%s: %s", self._name, exc)
+        if self._keeper is not None and self._keeper.recovering:
+            # One refused attempt of an outage the keeper already reported.
+            log.warning("NATS error while reopening name=%s: %r", self._name, exc)
+            return
+        log.error("NATS error name=%s: %r", self._name, exc)
 
     # ── Publish ───────────────────────────────────────────────────────
 
@@ -272,7 +352,7 @@ class NatsBus:
                 log.exception("Handler failed for subject=%s", msg.subject)
 
         subscription = await self.nc.subscribe(subject, cb=guarded, queue=queue)
-        self._subscriptions.append(subscription)
+        self._subscriptions.append(_SubscriptionRequest(subject, guarded, queue))
         log.info("Subscribed subject=%s queue=%s", subject, queue or "-")
         return subscription
 

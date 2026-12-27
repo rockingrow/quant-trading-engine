@@ -228,7 +228,8 @@ It is QTE's **copy of a number it cannot read**: keep it below the broker's limi
 with room for the publish and the broker's queue, and change the two together.
 An ambiguous entry past it is not resent even inside
 `QTE_RUNNER__DELIVERY_RETRY_MAX_AGE`; its pair stays blocked for reconciliation,
-because the first attempt may have been taken.
+because the first attempt may have been taken. See
+[when the answer is lost](#when-the-answer-is-lost).
 
 A replay decides every bar at its close and has no such delay, so an entry
 refused here is a trade the backtest took and live did not.
@@ -363,9 +364,24 @@ Two consequences worth stating plainly:
   it; editing another service's durability guarantees from here would be a bug.
 
 Each outbox row carries a stable `Nats-Msg-Id` across its retries. A confirmed
-send only retries local persistence. Ambiguous live sends require reconciliation
-unless `QTE_RUNNER__DELIVERY_RETRY_MAX_AGE` explicitly enables a bounded retry
-inside a verified broker duplicate window, including time for publication.
+send only retries local persistence.
+
+#### When the answer is lost
+
+A publish that times out may or may not have been stored. On both transports QTE
+sends the stored payload again, unchanged, and relies on the broker to recognise
+it: `signals.idempotency_key` is a digest of the whole payload except `token`,
+unique, and looked up on every delivery.
+
+| | Sent again for | Afterwards |
+| --- | --- | --- |
+| `LONG` / `SHORT` | `QTE_RUNNER__DELIVERY_RETRY_MAX_AGE` (60 s), in practice until `QTE_RUNNER__ENTRY_MAX_AGE` (45 s) | row stays `unknown`, pair blocked |
+| Any close | `QTE_RUNNER__CLOSE_RETRY_MAX_AGE` (3600 s) | row stays `unknown`, pair blocked |
+
+So **the broker must keep recognising a repeated payload for at least an hour**.
+A change there that deletes `signals` rows sooner, or puts something into the
+digest that differs between two copies, has to lower these windows first. Zero
+turns a window off.
 
 ### `http`
 
@@ -377,7 +393,8 @@ What comes back decides whether the outbox reconciles. A refused connection
 and a 4xx sent nothing the broker acted on, so they are `failed`. A timeout, a
 connection dropped after the request was written, and any 5xx — a proxy's 502
 or 504 says nothing about whether the broker took the signal — are `unknown`,
-and the pair stays blocked until the outbox settles it. The request carries the
+and the pair stays blocked until the outbox settles it by
+[sending it again](#when-the-answer-is-lost). The request carries the
 outbox row id as `Idempotency-Key`.
 
 The sink injects the current `ALGO_BROKER__TOKEN` for both transports at send

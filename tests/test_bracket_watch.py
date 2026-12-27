@@ -205,6 +205,44 @@ async def test_an_unreconciled_pair_waits_for_the_outbox():
     assert slot.factory.open_cycle("XAUUSD") == uxid
 
 
+async def test_bars_that_waited_for_the_outbox_are_applied_once_it_settled():
+    """A resend ends the block by itself, so no restart walks these bars again."""
+    runner, slot = watched_runner()
+    await enter_long(runner, slot)
+    runner.delivery.uncertain_pairs.add(slot.key)
+    stopped_out = make_bar(ENTRY_DECIDED, high=2001.0, low=1989.0)
+    await runner.feed_candle_serialized(slot, stopped_out)
+    await runner.feed_candle_serialized(
+        slot, make_bar(ENTRY_DECIDED + BAR_SPAN, high=2002.0, low=1999.0)
+    )
+    assert slot.strategy.seen == []
+
+    runner.delivery.uncertain_pairs.discard(slot.key)
+    for offset in (2, 3):
+        await runner.feed_candle_serialized(
+            slot, make_bar(ENTRY_DECIDED + offset * BAR_SPAN, high=2002.0, low=1999.0)
+        )
+
+    booked = runner.events.named("bracket_filled")
+    assert [entry["payload"]["action"] for entry in booked] == ["SL"]
+    assert booked[0]["payload"]["bar_open_time"] == ENTRY_DECIDED.isoformat()
+    assert slot.strategy.seen == [(), ()], "the strategy is asked with the cycle already gone"
+
+
+async def test_a_bar_that_waited_does_not_test_a_cycle_opened_after_it():
+    runner, slot = watched_runner()
+    runner.delivery.uncertain_pairs.add(slot.key)
+    await runner.bracket_watch.apply_bar(
+        slot, make_bar(ENTRY_DECIDED - BAR_SPAN, high=2031.0, low=1980.0)
+    )
+    runner.delivery.uncertain_pairs.discard(slot.key)
+    uxid = await enter_long(runner, slot)
+
+    await runner.bracket_watch.apply_bar(slot, make_bar(ENTRY_DECIDED, high=2002.0, low=1999.0))
+
+    assert slot.factory.open_cycle("XAUUSD") == uxid
+
+
 async def test_the_kill_switch_turns_it_off():
     runner, slot = watched_runner(watch="off")
     uxid = await enter_long(runner, slot)
