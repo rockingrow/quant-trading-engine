@@ -43,7 +43,7 @@ hole in it.
 An ingester from before that change fills the window by *replaying* it instead:
 it marks such bars ``warmup_bar`` and sends them as a counted
 batch, which arrives here on a separate handler
-(:meth:`IngestionService._handle_warmup_bar`). Those bars are history, not
+(:meth:`~qte_ingestion.warmup_batches.WarmupBatches.handle_warmup_bar`). Those bars are history, not
 events — they are buffered until the batch is whole, then merged into the
 stored window in one transaction, and they are never staged, published or
 decided on. Staging them would not work: the watermark that makes a redelivery
@@ -66,7 +66,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -74,13 +73,15 @@ from uuid import uuid4
 
 from qte_ingestion.backfill import HistoryBackfiller, open_history_source
 from qte_ingestion.candle_outbox import CandleOutbox
-from qte_ingestion.context import IngestionContext
+from qte_ingestion.context import SERVICE_NAME, IngestionContext
+from qte_ingestion.operator_control import OperatorControl
 from qte_ingestion.repair import PartialBarRepairer, RoutedBarRepairer
 from qte_ingestion.resampler import Resampler
 from qte_ingestion.settings import ingestion_settings
 from qte_ingestion.state_guard import discard_foreign_candle_state
 from qte_ingestion.vendor_history import VendorHistory
-from qte_shared.bus import ControlRouter, NatsBus, Subjects
+from qte_ingestion.warmup_batches import WarmupBatches
+from qte_shared.bus import NatsBus, Subjects
 from qte_shared.cache import RedisState
 from qte_shared.config import market_data_plan, settings
 from qte_shared.db import EventRepository
@@ -91,7 +92,6 @@ from qte_shared.interfaces.market_data import (
     MarketDataProvider,
     ProviderError,
     UnsupportedCapability,
-    WarmupBatch,
 )
 from qte_shared.logging_setup import get_logger
 from qte_shared.market_data_plan import SymbolFeed
@@ -99,12 +99,9 @@ from qte_shared.models import Candle, Tick, TickEvent
 from qte_shared.notifications import ServiceStatusNotifier, TelegramErrorNotifier
 from qte_shared.providers import create_provider
 from qte_shared.state_scope import MarketDataOrigin, StateScope, stamp_market_data
-from qte_shared.symbols import SymbolSpec
 from qte_shared.timeframes import CLOCK_TOLERANCE, bucket_close
 
 log = get_logger(__name__)
-
-SERVICE_NAME = "data-ingestion"
 
 
 def _context_attribute(field_name: str) -> property:
@@ -174,6 +171,8 @@ class IngestionService:
             scope=scope if scope is not None else settings.state_scope,
             subscriptions=planned,
             symbol_providers={feed.symbol: feed.provider for feed in planned},
+            providers={},
+            resamplers={},
         )
         self.events = events if events is not None else EventRepository()
         #: Telegram, if it is configured: the service's own UP/DOWN message and
@@ -207,15 +206,17 @@ class IngestionService:
         self._stopping = asyncio.Event()
         self._processing_lock = asyncio.Lock()
         self._retired_candles: dict[tuple[str, str, datetime], RetiredCandle] = {}
-        #: Replayed warm-up bars per (symbol, timeframe), keyed by open time so
-        #: a redelivered bar collapses, held until the batch is whole.
-        self._warmup_batches: dict[tuple[str, str], dict[datetime, Candle]] = {}
+        #: The replayed windows of an ingester that does not answer requests.
+        self.warmups = WarmupBatches(
+            self.context, origin_for=self._origin_for, processing_guard=self._processing_guard
+        )
         #: What the windows are owed, and the requests for it.
         self.vendor = VendorHistory(self.context, subscriptions_of=self._subscriptions_of)
         self._history_task: asyncio.Task[None] | None = None
         #: Publishes what :meth:`_emit_candles` staged.
         self.outbox = CandleOutbox(self.context)
-        self._control = self._build_control_router()
+        #: Answers the control subject.
+        self.operator = OperatorControl(self.context, self.vendor)
         #: Set only for a container's PID 1, whose stale claim is provably dead.
         self._instance_token = (
             container_instance_token(ingestion_settings.instance_file)
@@ -236,6 +237,8 @@ class IngestionService:
     _scope = _context_attribute("scope")
     subscriptions = _context_attribute("subscriptions")
     _symbol_providers = _context_attribute("symbol_providers")
+    providers = _context_attribute("providers")
+    _resamplers = _context_attribute("resamplers")
 
     # ── Lifecycle ─────────────────────────────────────────────────────
 
@@ -374,7 +377,9 @@ class IngestionService:
             # The operator's plane, once the feeds are actually open: what a
             # status, a warm-up or a flush answers about is the running service,
             # so it is subscribed where the service starts being one.
-            await self.bus.subscribe(self.subjects.ingestion_control(), self._on_control_message)
+            await self.bus.subscribe(
+                self.subjects.ingestion_control(), self.operator.on_control_message
+            )
 
             self._flush_task = asyncio.create_task(self._flush_loop(), name="candle-flush")
             if any(backfiller.retryable for backfiller in self.vendor.backfillers.values()):
@@ -454,7 +459,7 @@ class IngestionService:
             subscriptions = self._subscriptions_of(provider_name)
             if provider.supports(Capability.LIVE_BARS):
                 feeds = provider.bar_feeds(
-                    subscriptions, self._handle_closed_bar, self._handle_warmup_bar
+                    subscriptions, self._handle_closed_bar, self.warmups.handle_warmup_bar
                 )
             else:
                 specs = [symbol_feed.spec for symbol_feed in subscriptions]
@@ -482,164 +487,6 @@ class IngestionService:
             repairer = PartialBarRepairer(source, markets)
             repairers_by_symbol.update(dict.fromkeys(markets, repairer))
         return RoutedBarRepairer(repairers_by_symbol)
-
-    # -- Control plane ------------------------------------------------
-
-    async def _on_control_message(self, msg) -> None:
-        """Answer the operator: what is feeding, warm this up, flush that.
-
-        Request/reply over NATS, the same shape the runner answers on its own
-        subject. These three actions have to be served *here* rather than by
-        whoever asked, because ingestion owns both halves of the state they
-        touch: the vendor request protocol, and the staging watermark that
-        decides whether a replayed bar counts as a duplicate.
-        """
-        await self._control.dispatch(msg, reply_bus=self.bus)
-
-    def _build_control_router(self) -> ControlRouter:
-        router = ControlRouter(SERVICE_NAME)
-
-        async def report_status(command: dict) -> dict:
-            return await self._status_payload()
-
-        async def warm_windows(command: dict) -> dict:
-            return await self._warmup_on_request(command.get("symbols"))
-
-        async def flush_windows(command: dict) -> dict:
-            return await self._flush_on_request(command.get("symbols"))
-
-        router.register("ping", report_status)
-        router.register("status", report_status)
-        router.register("warmup", warm_windows)
-        router.register("flush", flush_windows)
-        return router
-
-    async def _status_payload(self) -> dict:
-        """What is subscribed, and how full each series' window is in Redis."""
-        series = []
-        for feed in self.subscriptions:
-            for timeframe in feed.timeframes:
-                held = await self.state.count_candles(feed.symbol, timeframe)
-                newest = await self._newest_bar(feed.symbol, timeframe)
-                series.append(
-                    {
-                        "symbol": feed.symbol,
-                        "timeframe": timeframe,
-                        "provider": feed.provider or self._scope.provider,
-                        "market": feed.market,
-                        "bars": held,
-                        # What a full window is: the same figure the
-                        # backfiller fills to.
-                        "target": settings.redis.candle_history,
-                        "newest_bar": newest.open_time.isoformat() if newest else None,
-                        "owed": (feed.symbol, timeframe) in self.vendor.owed,
-                    }
-                )
-        return {
-            "service": SERVICE_NAME,
-            "namespace": self._scope.namespace,
-            "providers": list(self.providers),
-            "vendor_offline": self.vendor.offline,
-            "series": series,
-        }
-
-    async def _newest_bar(self, symbol: str, timeframe: str) -> Candle | None:
-        held = await self.state.get_candles(symbol, timeframe, count=1)
-        return held[-1] if held else None
-
-    def _requested_series(self, symbols) -> tuple[list[tuple[SymbolSpec, str]], list[str]]:
-        """Resolve a symbol list against what is actually subscribed.
-
-        ``None`` or an empty list means every subscribed series -- the ``all``
-        the bot offers. A name nothing feeds is reported back rather than
-        silently ignored: it is almost always a typo, and pretending to have
-        warmed it would be worse than saying so.
-        """
-        wanted = {str(name).upper() for name in symbols} if symbols else None
-        resolved: list[tuple[SymbolSpec, str]] = []
-        for feed in self.subscriptions:
-            if wanted is not None and feed.symbol.upper() not in wanted:
-                continue
-            for timeframe in feed.timeframes:
-                resolved.append((feed.spec, timeframe))
-        known = {feed.symbol.upper() for feed in self.subscriptions}
-        unknown = sorted(wanted - known) if wanted else []
-        return resolved, unknown
-
-    async def _warmup_on_request(self, symbols) -> dict:
-        """Ask the vendor for these windows again, now, and report what came back.
-
-        Forced: an operator asking by hand wants the request to go out even
-        when Redis looks full, because what they are usually checking is
-        whether what it holds is right.
-        """
-        resolved, unknown = self._requested_series(symbols)
-        warmed: list[dict] = []
-        for spec, timeframe in resolved:
-            backfiller = self.vendor.backfiller_for(spec.symbol)
-            if backfiller is None:
-                warmed.append(
-                    {
-                        "symbol": spec.symbol,
-                        "timeframe": timeframe,
-                        "error": "no history source is configured for this symbol",
-                    }
-                )
-                continue
-            before = await self.state.count_candles(spec.symbol, timeframe)
-            try:
-                await backfiller.backfill_series(spec, timeframe, force=True)
-            except asyncio.CancelledError:
-                raise
-            except Exception as failure:  # noqa: BLE001 - logged; one series must not stop the others
-                log.warning(
-                    "Requested warm-up of %s %s failed: %s", spec.symbol, timeframe, failure
-                )
-                warmed.append(
-                    {"symbol": spec.symbol, "timeframe": timeframe, "error": str(failure)}
-                )
-                continue
-            after = await self.state.count_candles(spec.symbol, timeframe)
-            self.vendor.owed.pop((spec.symbol, timeframe), None)
-            warmed.append(
-                {
-                    "symbol": spec.symbol,
-                    "timeframe": timeframe,
-                    "bars_before": before,
-                    "bars": after,
-                }
-            )
-        return {"warmed": warmed, "unknown": unknown}
-
-    async def _flush_on_request(self, symbols) -> dict:
-        """Drop these windows from Redis, and forget what was built on them.
-
-        Three things go together or none of them does: the stored bars, the
-        staging watermark that `discard_candle_state` clears with them, and the
-        resampler's in-flight bucket. A window flushed while its resampler
-        still holds a half-built bar would publish that bar next, as a close
-        with no history behind it; re-marking the join point drops it instead.
-        """
-        resolved, unknown = self._requested_series(symbols)
-        flushed: list[dict] = []
-        joined_at = datetime.now(UTC)
-        for spec, timeframe in resolved:
-            held = await self.state.count_candles(spec.symbol, timeframe)
-            await self.state.discard_candle_state(spec.symbol, timeframe)
-            self.vendor.owed[(spec.symbol, timeframe)] = spec
-            self.vendor.gap_asked_at.pop((spec.symbol, timeframe), None)
-            flushed.append({"symbol": spec.symbol, "timeframe": timeframe, "dropped": held})
-        for spec, _ in resolved:
-            resampler = self._resamplers.get(spec.symbol)
-            if resampler is not None:
-                resampler.mark_joined(joined_at)
-        if flushed:
-            log.warning(
-                "Flushed %d window(s) on request: %s",
-                len(flushed),
-                ", ".join(f"{row['symbol']} {row['timeframe']}" for row in flushed),
-            )
-        return {"flushed": flushed, "unknown": unknown}
 
     def request_stop(self) -> None:
         """Ask :meth:`run_forever` to unwind. Safe to call from a signal handler."""
@@ -801,110 +648,6 @@ class IngestionService:
             await self._emit_candles([candle])
 
     # ── History from a vendor that is another process ─────────────────
-
-    async def _handle_warmup_bar(self, candle: Candle, batch: WarmupBatch) -> None:
-        """Buffer a replayed bar, merging the window once its batch is whole.
-
-        The batch is held in memory rather than written bar by bar because a
-        merge rewrites the whole stored window: a 150-bar batch applied one bar
-        at a time would rewrite it 150 times. A crash mid-batch therefore loses
-        the partial batch, which is the right trade — a warm-up batch is
-        re-sendable, and nothing has been published from it.
-
-        Nothing here goes through :meth:`_emit_candles`. A replayed bar is not a
-        close: no partial-bar repair, no outbox, no NATS event, no decision.
-        """
-        closes_at = bucket_close(candle.open_time, candle.timeframe)
-        if closes_at > datetime.now(UTC) + CLOCK_TOLERANCE:
-            log.warning(
-                "Dropping %s %s warm-up bar open_time=%s: its bucket ends at %s, after now. "
-                "Check the vendor's clock (MT5_SERVER_TIMEZONE on the ingester).",
-                candle.symbol,
-                candle.timeframe,
-                candle.open_time.isoformat(),
-                closes_at.isoformat(),
-            )
-            return
-        candle = stamp_market_data(candle, self._origin_for(candle.symbol))
-        series = (candle.symbol, candle.timeframe)
-        async with self._processing_guard():
-            opens_batch = series not in self._warmup_batches
-            buffered = self._warmup_batches.setdefault(series, {})
-            buffered[candle.open_time] = candle
-            if opens_batch:
-                log.info(
-                    "Warm-up batch opened %s %s: first bar is %d/%d, open_time=%s; Redis "
-                    "holds %d bar(s) now. Buffering in memory until bar %d/%d arrives",
-                    candle.symbol,
-                    candle.timeframe,
-                    batch.index,
-                    batch.total,
-                    candle.open_time.isoformat(),
-                    await self.state.count_candles(candle.symbol, candle.timeframe),
-                    batch.total,
-                    batch.total,
-                )
-            if len(buffered) == 1 and batch.total > settings.redis.candle_history:
-                # Not an error: the batch is simply larger than the window kept
-                # for it, and the merge trims to the newest. Said once a batch.
-                log.info(
-                    "%s %s warm-up batch is %d bars but QTE_REDIS__CANDLE_HISTORY is %d; "
-                    "the oldest will be trimmed",
-                    candle.symbol,
-                    candle.timeframe,
-                    batch.total,
-                    settings.redis.candle_history,
-                )
-            # The cap is a safety valve, not the normal path: an ingester that
-            # never sends its last bar would otherwise buffer without bound.
-            # Flushing at the window size loses nothing, since the merge trims
-            # to it anyway.
-            overflowing = len(buffered) >= settings.redis.candle_history
-            if not batch.is_last and not overflowing:
-                return
-            if overflowing and not batch.is_last:
-                log.warning(
-                    "Flushing the %s %s warm-up batch at %d bars without its last bar "
-                    "(expected %d) — the window size is the cap",
-                    candle.symbol,
-                    candle.timeframe,
-                    len(buffered),
-                    batch.total,
-                )
-            pending = self._warmup_batches.pop(series, {})
-            ordered = sorted(pending)
-            held_before = await self.state.count_candles(candle.symbol, candle.timeframe)
-            log.log(
-                logging.INFO if len(pending) >= batch.total else logging.WARNING,
-                "Warm-up batch closed %s %s on bar %d/%d: %d of %d open time(s) buffered%s, span "
-                "%s..%s. Merging into Redis by open time (window held %d)",
-                candle.symbol,
-                candle.timeframe,
-                batch.index,
-                batch.total,
-                len(pending),
-                batch.total,
-                "" if len(pending) >= batch.total else " — FEWER THAN ANNOUNCED",
-                ordered[0].isoformat(),
-                ordered[-1].isoformat(),
-                held_before,
-            )
-            held_after = await self.state.merge_history_candles(
-                candle.symbol, candle.timeframe, [pending[moment] for moment in ordered]
-            )
-            if not held_after:
-                # The merge gave up and said why; the window is as it was.
-                return
-            log.info(
-                "Warm-up merge done %s %s: Redis window %d -> %d bar(s) (%+d new open "
-                "times, %d overwritten in place)",
-                candle.symbol,
-                candle.timeframe,
-                held_before,
-                held_after,
-                held_after - held_before,
-                len(pending) - (held_after - held_before),
-            )
 
     def _processing_guard(self) -> asyncio.Lock:
         return self._processing_lock

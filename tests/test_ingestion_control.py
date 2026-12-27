@@ -114,7 +114,7 @@ def _service(*, bars=None, backfiller=None, symbols=("XAUUSD", "EURUSD")):
 
 
 async def _ask(service, payload: dict) -> dict | None:
-    await service._on_control_message(ControlMessage(payload))
+    await service.operator.on_control_message(ControlMessage(payload))
     return service.bus.replies[-1] if service.bus.replies else None
 
 

@@ -38,7 +38,7 @@ def warmup_service() -> IngestionService:
     service._symbol_providers = {"XAUUSD": "mt5", "BTCUSDT": "mt5"}
     service._origins = {"mt5": settings.state_scope.origin()}
     service._processing_lock = asyncio.Lock()
-    service._warmup_batches = {}
+    service.warmups.batches = {}
     service.state = RedisState(prefix="warmup-merge-test")
     service.state._client = FakeRedis(decode_responses=True)
     return service
@@ -77,7 +77,7 @@ async def replay_batch(service, indexes, *, symbol="XAUUSD", total=None):
     total = total or len(indexes)
     for position, index in enumerate(indexes, start=1):
         bar = bar_message(index, symbol=symbol, warmup=(position, total))
-        await service._handle_warmup_bar(bar.candle, bar.warmup)
+        await service.warmups.handle_warmup_bar(bar.candle, bar.warmup)
 
 
 async def test_a_batch_is_held_until_it_is_whole_then_written_once(monkeypatch):
@@ -95,7 +95,7 @@ async def test_a_batch_is_held_until_it_is_whole_then_written_once(monkeypatch):
     assert merges == [150]
     assert await service.state.count_candles("XAUUSD", "M15") == 150
     # Nothing is left holding memory once the batch has been written.
-    assert service._warmup_batches == {}
+    assert service.warmups.batches == {}
 
 
 async def test_a_replayed_bar_is_never_staged_or_published():
@@ -149,7 +149,7 @@ async def test_a_close_still_takes_the_live_path(monkeypatch):
     await service._handle_closed_bar(bar.candle)
     assert emitted == [[bar.candle]]
     # And it was staged by that path, not merged by this one.
-    assert service._warmup_batches == {}
+    assert service.warmups.batches == {}
 
 
 async def test_two_series_replaying_at_once_do_not_mix():
@@ -157,21 +157,21 @@ async def test_two_series_replaying_at_once_do_not_mix():
     for position, index in enumerate(range(5), start=1):
         gold = bar_message(index, warmup=(position, 5))
         coin = bar_message(index, symbol="BTCUSDT", warmup=(position, 5))
-        await service._handle_warmup_bar(gold.candle, gold.warmup)
-        await service._handle_warmup_bar(coin.candle, coin.warmup)
+        await service.warmups.handle_warmup_bar(gold.candle, gold.warmup)
+        await service.warmups.handle_warmup_bar(coin.candle, coin.warmup)
     assert await service.state.count_candles("XAUUSD", "M15") == 5
     assert await service.state.count_candles("BTCUSDT", "M15") == 5
-    assert service._warmup_batches == {}
+    assert service.warmups.batches == {}
 
 
 async def test_a_redelivered_warmup_bar_collapses_instead_of_doubling():
     """JetStream may redeliver; the batch is keyed by open time, so it is harmless."""
     service = warmup_service()
     first = bar_message(0, warmup=(1, 3))
-    await service._handle_warmup_bar(first.candle, first.warmup)
-    await service._handle_warmup_bar(first.candle, WarmupBatch(index=2, total=3))
+    await service.warmups.handle_warmup_bar(first.candle, first.warmup)
+    await service.warmups.handle_warmup_bar(first.candle, WarmupBatch(index=2, total=3))
     last = bar_message(1, warmup=(3, 3))
-    await service._handle_warmup_bar(last.candle, last.warmup)
+    await service.warmups.handle_warmup_bar(last.candle, last.warmup)
     assert await service.state.count_candles("XAUUSD", "M15") == 2
 
 
@@ -180,7 +180,7 @@ async def test_a_warmup_bar_whose_bucket_has_not_ended_is_dropped(caplog):
     service = warmup_service()
     ahead = int((datetime.now(UTC) - FIRST_BAR).total_seconds() // 900) + 8
     bar = bar_message(ahead, warmup=(1, 1))
-    await service._handle_warmup_bar(bar.candle, bar.warmup)
+    await service.warmups.handle_warmup_bar(bar.candle, bar.warmup)
     assert await service.state.count_candles("XAUUSD", "M15") == 0
     assert "MT5_SERVER_TIMEZONE" in caplog.text
 

@@ -10,10 +10,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from qte_ingestion.resampler import Resampler
 from qte_shared.bus import NatsBus, Subjects
 from qte_shared.cache import RedisState
+from qte_shared.interfaces.market_data import MarketDataProvider
 from qte_shared.market_data_plan import SymbolFeed
 from qte_shared.state_scope import StateScope
+
+SERVICE_NAME = "data-ingestion"
 
 
 @dataclass(slots=True)
@@ -27,3 +31,6 @@ class IngestionContext:
     subscriptions: list[SymbolFeed]
     #: Symbol to the provider that feeds it.
     symbol_providers: dict[str, str]
+    #: Every configured provider, by name, in the order configured.
+    providers: dict[str, MarketDataProvider]
+    resamplers: dict[str, Resampler]

@@ -783,7 +783,7 @@ def test_a_bar_provider_is_asked_for_bar_feeds_with_whole_subscriptions():
     assert on_bar == service._handle_closed_bar
     # The warm-up sink is wired at the same time: a provider that replays its
     # window has somewhere to put it without a second round of configuration.
-    assert on_warmup == service._handle_warmup_bar
+    assert on_warmup == service.warmups.handle_warmup_bar
 
 
 async def test_a_closed_bar_is_staged_as_it_arrives(monkeypatch):
