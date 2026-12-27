@@ -450,6 +450,10 @@ strategy state, signal, outbox row or local Telegram message.
 
 ## What QTE does not do
 
+- It does not need a worker. QTE and the broker together are a complete signal
+  service: the broker broadcasts accepted signals on Telegram whether or not
+  anything executes them. Workers are optional consumers, so a signal that none of
+  them takes is a normal outcome and not a delivery failure.
 - It does not subscribe to `{strategy}`, `ADMIN`, `SYSTEM` or `TRADE`. Those are
   the broker↔worker conversation; QTE is upstream of all of it.
 - The strategy loop receives no execution feedback. A worker's fills go to the broker's

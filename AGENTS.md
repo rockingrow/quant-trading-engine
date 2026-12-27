@@ -151,6 +151,9 @@ reproduces it: data range, configuration, strategy, symbol, timeframe, seed, ass
 - **The plugin contract is structural**: a strategy repository restates the interface on its
   own side. A change to `strategy_base.py` or `models.py` is a contract change: check
   `src/qte_strategy_audit/contract.py` and run `make audit`.
+- **No worker is needed.** QTE and the broker are a complete signal service on their own: the
+  signals are read on Telegram, workers are optional consumers. A signal that no worker takes
+  is a normal outcome, not a fault to report, alert on or fix.
 - **Schema changes go through the single Alembic chain** (`make db-revision M="add x"`), whose
   `migrations/env.py` imports every engine's models.
 - **Bars close on the clock, not on the next tick**, in ingestion and in the simulator.
