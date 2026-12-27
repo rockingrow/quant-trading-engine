@@ -103,7 +103,9 @@ async def test_an_entry_on_a_delayed_tick_is_refused(monkeypatch):
         symbol="XAUUSD", ts=seconds_ago(300), last=2334.5, origin=settings.state_scope.origin()
     )
     tick_event = TickEvent(symbol="XAUUSD", tick=delayed_tick)
-    await runner._on_tick_message(SimpleNamespace(data=tick_event.model_dump_json().encode()))
+    await runner.decisions.on_tick_message(
+        SimpleNamespace(data=tick_event.model_dump_json().encode())
+    )
     assert_refused(runner, strategy_slot, runner.signals.pending[0])
 
 

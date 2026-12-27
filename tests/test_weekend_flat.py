@@ -575,7 +575,7 @@ def weekend_runner(*, policy: WeekendFlatPolicy | None = None):
     runner.state.owner_id = runner.ownership.owner_id
     runner.ownership.acquired = True
     runner.positions = FakePositions()
-    runner._by_subject = defaultdict(list)
+    runner.decisions.by_subject = defaultdict(list)
     strategy = EntryEveryBar()
     strategy_slot = StrategySlot(
         strategy,
@@ -589,7 +589,7 @@ def weekend_runner(*, policy: WeekendFlatPolicy | None = None):
         weekend_flat=policy if policy is not None else gold_policy(),
     )
     runner.slots.append(strategy_slot)
-    runner._by_subject[("XAUUSD", "M15")].append(strategy_slot)
+    runner.decisions.by_subject[("XAUUSD", "M15")].append(strategy_slot)
     return runner, strategy_slot
 
 

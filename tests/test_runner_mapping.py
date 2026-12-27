@@ -245,7 +245,7 @@ def test_the_mapped_symbols_reach_the_signal_factory(runner, monkeypatch, tmp_pa
     slot = runner.slots[0]
     assert slot.symbol == "BTCUSDT", "the table may be lower case; the wire is not"
     assert slot.key == ("GOLD_SCALP", "BTCUSDT")
-    assert runner._by_subject[("BTCUSDT", "M15")] == [slot]
+    assert runner.decisions.by_subject[("BTCUSDT", "M15")] == [slot]
 
 
 def test_an_empty_mapping_object_is_falsy_but_a_read_one_is_not():

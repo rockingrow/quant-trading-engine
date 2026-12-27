@@ -292,7 +292,7 @@ async def test_unreadable_exits_do_not_cost_the_decision(monkeypatch, caplog):
     runner.signals.recent_exits = unreadable
     slot.buffer.append(bar_at(MOMENT))
     with caplog.at_level(logging.ERROR):
-        assert await runner._recent_exits(slot) == ()
+        assert await runner.decisions.recent_exits(slot) == ()
     assert "cooldown" in caplog.text
 
 

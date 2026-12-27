@@ -155,11 +155,13 @@ async def test_runner_drops_unattributed_and_foreign_bus_prices(monkeypatch):
     try:
         for origin in (None, StateScope("dev", "dev", "simulator").origin()):
             candle = bar_at(datetime.now(UTC)).model_copy(update={"origin": origin})
-            await runner._feed_candle(strategy_slot, candle)
+            await runner.decisions.feed_candle(strategy_slot, candle)
             strategy_slot.started = True
             tick = Tick(symbol="XAUUSD", ts=datetime.now(UTC), last=100, origin=origin)
             event = TickEvent(symbol="XAUUSD", tick=tick)
-            await runner._on_tick_message(SimpleNamespace(data=event.model_dump_json().encode()))
+            await runner.decisions.on_tick_message(
+                SimpleNamespace(data=event.model_dump_json().encode())
+            )
         assert not strategy_slot.buffer
         assert strategy.decided_on == []
         assert ticks_seen == []
@@ -167,7 +169,7 @@ async def test_runner_drops_unattributed_and_foreign_bus_prices(monkeypatch):
             symbol="XAUUSD", ts=datetime.now(UTC), last=100, origin=settings.state_scope.origin()
         )
         trusted_event = TickEvent(symbol="XAUUSD", tick=trusted_tick)
-        await runner._on_tick_message(
+        await runner.decisions.on_tick_message(
             SimpleNamespace(data=trusted_event.model_dump_json().encode())
         )
         assert ticks_seen == [100]

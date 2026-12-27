@@ -172,7 +172,7 @@ async def test_a_tick_entry_is_blocked_too():
         "origin": candle.origin.model_dump(mode="json"),
     }
     event = TickEvent.model_validate({"symbol": "XAUUSD", "tick": tick})
-    await runner._on_tick_message(SimpleNamespace(data=event.model_dump_json().encode()))
+    await runner.decisions.on_tick_message(SimpleNamespace(data=event.model_dump_json().encode()))
     assert runner.events.names == ["entry_refused_by_operator"]
     assert _open_cycles(slot) == []
 

@@ -515,7 +515,7 @@ async def test_the_context_reports_every_cycle_a_pair_holds():
     strategy_slot = multi_slot()
     for uxid in ("A000000000000001", "B000000000000002"):
         strategy_slot.factory.restore_position(stored(uxid, 10))
-    context = _runner()._strategy_context(strategy_slot, MOMENT)
+    context = _runner().decisions.strategy_context(strategy_slot, MOMENT)
     assert context.open_uxids == ("A000000000000001", "B000000000000002")
     assert context.open_uxid == "B000000000000002"
 

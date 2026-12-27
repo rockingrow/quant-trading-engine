@@ -75,7 +75,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
@@ -88,33 +87,19 @@ from qte_shared.db import EventRepository
 from qte_shared.logging_setup import get_logger
 from qte_shared.models import (
     Candle,
-    CandleClosedEvent,
     SignalAction,
-    TickEvent,
 )
 from qte_shared.notifications import ServiceStatusNotifier, TelegramErrorNotifier
 from qte_shared.strategies.strategy_base import (
-    EndedCycle,
     SignalIntent,
-    StrategyContext,
-    as_intents,
-    candles_to_frame,
-    held_cycles,
     overrides_on_tick,
-)
-from qte_shared.strategies.strategy_settings import (
-    gate_entries,
-)
-from qte_shared.timeframes import (
-    CLOCK_TOLERANCE,
-    bucket_close,
-    normalize_timeframe,
 )
 from qte_strategy_engine.admission import AdmissionGate
 from qte_strategy_engine.bracket_watch import BracketWatch
 from qte_strategy_engine.broker_sink import BrokerSink
 from qte_strategy_engine.control_plane import ControlPlane, RunnerIdentity
 from qte_strategy_engine.db import OpenPositionRepository, SignalRepository
+from qte_strategy_engine.decision import DecisionPath
 from qte_strategy_engine.delivery import DeliveryPipeline
 from qte_strategy_engine.history_sync import HistorySync
 from qte_strategy_engine.ownership import OwnershipGuard
@@ -192,7 +177,6 @@ class StrategyRunner:
         self._market_zone = settings.engine.market_zone
         #: Whether this process may send: the claim and the shadow switch.
         self.ownership = OwnershipGuard(self.context, self, settings_for_runner=self._settings)
-        self._by_subject: dict[tuple[str, str], list[StrategySlot]] = defaultdict(list)
         self._tasks: list[asyncio.Task[Any]] = []
         self._started_at = datetime.now(UTC)
         self._cleaned = False
@@ -209,6 +193,16 @@ class StrategyRunner:
             self,
             self.delivery,
             settings_for_runner=self._settings,
+            market_zone=self._market_zone,
+        )
+        self.decisions = DecisionPath(
+            self.context,
+            self,
+            delivery=self.delivery,
+            history=self.history,
+            bracket_watch=self.bracket_watch,
+            admission=self.admission,
+            weekend=self.weekend,
             market_zone=self._market_zone,
         )
         self.slot_builder = SlotBuilder(
@@ -347,7 +341,7 @@ class StrategyRunner:
     def _add_slot(self, slot: StrategySlot) -> None:
         """Take a slot the builder made, and index it by what feeds it."""
         self.slots.append(slot)
-        self._by_subject[(slot.symbol, slot.timeframe)].append(slot)
+        self.decisions.by_subject[(slot.symbol, slot.timeframe)].append(slot)
 
     async def refresh_shadow_mode(self) -> None:
         """Read the durable shadow switch; see :class:`OwnershipGuard`."""
@@ -417,187 +411,27 @@ class StrategyRunner:
             )
 
     async def _subscribe(self) -> None:
-        for symbol, timeframe in sorted(self._by_subject):
+        for symbol, timeframe in sorted(self.decisions.by_subject):
             await self.bus.subscribe(
                 self.subjects.candle_closed(symbol, timeframe),
-                self._on_candle_message,
+                self.decisions.on_candle_message,
                 queue=self._settings.queue_group,
             )
         await self.bus.subscribe(self.subjects.engine_control(), self._on_control_message)
 
         if self._wants_ticks():
-            await self.bus.subscribe(self.subjects.tick_wildcard(), self._on_tick_message)
+            await self.bus.subscribe(self.subjects.tick_wildcard(), self.decisions.on_tick_message)
             log.info("Tick subscription active — tick publication is required")
 
     # ── Message handlers ──────────────────────────────────────────────
 
-    async def _on_candle_message(self, msg: Msg) -> None:
-        event = CandleClosedEvent.model_validate_json(msg.data)
-        if (event.symbol, event.timeframe) != (event.candle.symbol, event.candle.timeframe):
-            raise ValueError("Candle envelope does not match its market data")
-        slots = self._by_subject.get((event.symbol, normalize_timeframe(event.timeframe)), [])
-        for slot in slots:
-            await self._feed_candle(slot, event.candle)
-
-    async def _feed_candle(self, slot: StrategySlot, candle: Candle) -> None:
-        if not self._scope.accepts(candle.origin):
-            log.warning("Ignored candle with missing or foreign provenance")
-            return
-        async with slot.lock:
-            if slot.buffer and candle.open_time <= slot.buffer[-1].open_time:
-                return
-            await self.history.sync_history(slot, before_open=candle.open_time)
-            await self.history.feed_if_current(slot, candle)
-
     async def feed_candle_serialized(self, slot: StrategySlot, candle: Candle) -> None:
-        if not self._scope.accepts(candle.origin):
-            return
-        await self.check_ownership()
-        if slot.buffer and candle.open_time <= slot.buffer[-1].open_time:
-            # A redelivery or a duplicate close. Acting on it twice would open a
-            # second position on a signal the strategy already made once.
-            log.debug(
-                "Ignoring non-advancing candle %s %s at %s",
-                slot.strategy.name,
-                slot.symbol,
-                candle.open_time,
-            )
-            return
-        slot.buffer.append(candle)
-        # Recorded before the strategy runs, not after it: a crash in between
-        # costs this one decision, where recording afterwards would let the next
-        # start's catch-up decide the same bar a second time.
-        await self.history.record_decided(slot, candle)
-        # Before the warm-up, the bar gate and the paused-delivery checks: the
-        # broker fills its resting orders whatever this runner is doing, and the
-        # strategy must be asked with a filled cycle already gone.
-        await self.bracket_watch.apply_bar(slot, candle)
-
-        if not slot.is_warm:
-            log.debug(
-                "Still warming %s/%s: %d/%d",
-                slot.strategy.name,
-                slot.symbol,
-                len(slot.buffer),
-                slot.warmup,
-            )
-            return
-
-        # After the window was stored and the bar recorded, before the strategy
-        # is consulted: a paused pair keeps a window it can trade on the moment
-        # it is allowed again. See :mod:`qte_strategy_engine.bar_gate`.
-        if await self.admission.bar_is_gated(slot):
-            return
-
-        if slot.key in self.delivery.uncertain_pairs or await self.live_delivery_paused():
-            return
-
-        context = self._strategy_context(slot, candle.open_time)
-        if not slot.started:
-            # Read here and not with the cycles: the catch-up books bracket
-            # fills after those are restored, and they are exits too.
-            context.recent_exits = await self._recent_exits(slot)
-            slot.strategy.on_start(context)
-            slot.started = True
-
-        frame = candles_to_frame(list(slot.buffer))
-        try:
-            result = slot.strategy.on_candle_closed(frame, context)
-        except Exception:
-            # A crashing plugin must not take the runner down with it — the
-            # other strategies are still trading.
-            log.exception(
-                "Strategy %s raised on %s %s", slot.strategy.name, slot.symbol, candle.open_time
-            )
-            await self.events.record_event(
-                service=SERVICE_NAME,
-                event="strategy_error",
-                level="ERROR",
-                payload={"strategy": slot.strategy.name, "symbol": slot.symbol},
-            )
-            return
-
-        # When the decision was made, and so what the payload carries. A bar is
-        # keyed by the time it *opened*, so stamping that put a signal on the
-        # wire already one whole timeframe old — and the broker's replay to a
-        # reconnecting worker drops anything older than its retry window (60s
-        # by default), which meant a missed M15 signal could never be caught
-        # up. The tick path already stamps the tick's own time; this is the
-        # bar path catching up with it.
-        #
-        # `context.now` deliberately stays the bar's open time: the frame is
-        # indexed on open times and the weekend gate below is calibrated
-        # against them in both drivers, so moving it would shift every
-        # strategy's calendar and change backtest results.
-        decided_at = bucket_close(candle.open_time, slot.timeframe)
-
-        # The market this pair trades shuts before the next bar the strategy
-        # could manage a position on, so its entries are dropped here rather
-        # than in the strategy: the gate belongs to the calendar, and without
-        # it the FLAT below and the next entry would take turns every bar until
-        # the close. The replay calls the same function.
-        entry_gate = gate_entries(
-            as_intents(result), slot.weekend_flat, context.now, self._market_zone
-        )
-        for blocked in entry_gate.blocked:
-            log.info(
-                "Blocked %s for %s %s at %s: inside the weekend-flat window %s (%s)",
-                blocked.action.value,
-                slot.strategy.name,
-                slot.symbol,
-                context.now,
-                slot.weekend_flat.describe(),
-                self._market_zone.key,
-            )
-        for intent in entry_gate.allowed:
-            await self.emit(slot, intent, candle.close, decided_at)
-
-        if entry_gate.market_is_shut:
-            # After the strategy's own exits, not before them: a bar that hit
-            # the stop stopped out, and the flat is what is left over.
-            await self.weekend.flatten(slot, candle.close, decided_at)
+        """Feed one closed bar to its slot and let the strategy decide on it."""
+        await self.decisions.feed_candle_serialized(slot, candle)
 
     async def apply_bracket(self, slot: StrategySlot, candle: Candle) -> None:
         """Book the resting-order fills of a bar that joins the window undecided."""
         await self.bracket_watch.apply_bar(slot, candle)
-
-    @staticmethod
-    def _strategy_context(slot: StrategySlot, moment: datetime) -> StrategyContext:
-        """What the strategy is told on one decision: the pair, the clock and its cycles."""
-        positions = slot.factory.positions_for(slot.symbol)
-        open_uxids = tuple(position.signal_uxid for position in positions)
-        return StrategyContext(
-            symbol=slot.symbol,
-            timeframe=slot.timeframe,
-            now=moment,
-            mode="live",
-            params=slot.strategy.params,
-            open_uxid=open_uxids[-1] if open_uxids else None,
-            open_uxids=open_uxids,
-            open_positions=held_cycles(positions),
-        )
-
-    async def _recent_exits(self, slot: StrategySlot) -> tuple[EndedCycle, ...]:
-        """The pair's cycles that ended inside the window it is about to be shown.
-
-        An unreadable table costs the strategy its memory of them — a cooldown
-        may be missing — and is reported; it must not cost it the decision, which
-        may be an exit.
-        """
-        try:
-            return tuple(
-                await self.signals.recent_exits(
-                    slot.strategy.name, slot.symbol, since=slot.buffer[0].open_time
-                )
-            )
-        except Exception:
-            log.exception(
-                "Could not read the recent exits of %s %s: it starts without the cooldown "
-                "and losing streak they would have left",
-                slot.strategy.name,
-                slot.symbol,
-            )
-            return ()
 
     async def flatten_cycle(
         self, slot: StrategySlot, uxid: str, price: float, moment: datetime, *, reason: str
@@ -630,59 +464,6 @@ class StrategyRunner:
     async def _on_control_message(self, msg: Msg) -> None:
         """The control subject's handler; :class:`ControlPlane` answers it."""
         await self.control.dispatch(msg)
-
-    async def _on_tick_message(self, msg: Msg) -> None:
-        event = TickEvent.model_validate_json(msg.data)
-        if event.symbol != event.tick.symbol or not self._scope.accepts(event.tick.origin):
-            log.warning("Ignored tick with missing or foreign provenance")
-            return
-        if event.tick.ts.tzinfo is None or (
-            not event.tick.origin.synthetic and event.tick.ts > datetime.now(UTC) + CLOCK_TOLERANCE
-        ):
-            return
-        price = event.tick.price
-        for slot in self.slots:
-            if (
-                slot.symbol != event.symbol
-                or not slot.started
-                or slot.key in self.delivery.uncertain_pairs
-            ):
-                continue
-            if self._bar_gate.blocks(symbol=slot.symbol, strategy=slot.strategy.name):
-                # `/prevent` pauses the pair, not only its closed bars: a
-                # tick-driven strategy must not go on trading behind it. The
-                # gate held in memory is read, refreshed on every bar and on
-                # the control broadcast — a Redis GET per tick would cost more
-                # than everything else this handler does.
-                continue
-            async with slot.lock:
-                await self.check_ownership()
-                if await self.live_delivery_paused():
-                    continue
-                context = self._strategy_context(slot, event.tick.ts)
-                try:
-                    result = slot.strategy.on_tick(price, context)
-                except Exception:
-                    log.exception(
-                        "Strategy %s raised on tick for %s", slot.strategy.name, slot.symbol
-                    )
-                    continue
-                # The same calendar gate the candle path applies. A tick-driven
-                # entry into a market that is shutting is the same mistake, and
-                # exits still pass so a position can always be got out of.
-                entry_gate = gate_entries(
-                    as_intents(result), slot.weekend_flat, event.tick.ts, self._market_zone
-                )
-                for blocked in entry_gate.blocked:
-                    log.info(
-                        "Blocked tick %s for %s %s: inside the weekend-flat window %s",
-                        blocked.action.value,
-                        slot.strategy.name,
-                        slot.symbol,
-                        slot.weekend_flat.describe(),
-                    )
-                for intent in entry_gate.allowed:
-                    await self.emit(slot, intent, price, event.tick.ts)
 
     # ── Emission ──────────────────────────────────────────────────────
 
