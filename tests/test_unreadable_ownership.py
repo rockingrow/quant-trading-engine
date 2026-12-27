@@ -27,7 +27,7 @@ from qte_strategy_engine.settings import RunnerSettings, runner_settings
 def live_book_read_quickly(monkeypatch):
     monkeypatch.setattr(settings, "env", "prod")
     monkeypatch.setattr(settings.state_config, "execution_mode", "live")
-    monkeypatch.setattr("qte_strategy_engine.runner.OWNERSHIP_REREAD_SECONDS", 0.01)
+    monkeypatch.setattr("qte_strategy_engine.ownership.OWNERSHIP_REREAD_SECONDS", 0.01)
 
 
 class FlakyClaim:
@@ -70,8 +70,8 @@ async def test_one_failed_read_costs_the_sync_loop_nothing(monkeypatch):
     candle_store = CandleStore(completed_bars(2))
     runner, strategy_slot, _ = build_runner(monkeypatch, candle_store)
     runner.slots.append(strategy_slot)
-    candle_store.owner_id = runner._owner_id
-    runner._ownership_acquired = True
+    candle_store.owner_id = runner.ownership.owner_id
+    runner.ownership.acquired = True
     monkeypatch.setattr(runner_settings, "history_sync_interval", 0.01)
     claim = FlakyClaim(candle_store)
     claim.failures_left = 1
@@ -153,7 +153,7 @@ async def test_the_forced_pause_ends_on_the_stored_switch(
     configured, stored_before, stored_after, expected
 ):
     runner = _runner()
-    runner._configured_shadow_mode = configured
+    runner.ownership.configured_shadow_mode = configured
     if stored_before is not None:
         runner.state.flags["shadow_mode"] = stored_before
     await runner.refresh_shadow_mode()
@@ -212,10 +212,10 @@ async def test_the_grace_starts_again_after_a_recovery():
         claim = FlakyClaim(runner.state)
         waiting = asyncio.create_task(runner.check_ownership())
         await claim.failed(times=2)
-        outage_starts.append(runner._ownership_unreadable_since)
+        outage_starts.append(runner.ownership.unreadable_since)
         claim.is_down = False
         await asyncio.wait_for(waiting, timeout=2)
-        assert runner._ownership_unreadable_since is None
+        assert runner.ownership.unreadable_since is None
         await asyncio.sleep(0.05)
     assert outage_starts[1] > outage_starts[0]
     assert not runner._stopping.is_set()
@@ -237,7 +237,7 @@ async def test_a_claim_taken_during_the_outage_stops_the_runner_on_the_next_read
 
 
 async def test_a_stop_request_ends_the_wait(monkeypatch):
-    monkeypatch.setattr("qte_strategy_engine.runner.OWNERSHIP_REREAD_SECONDS", 60.0)
+    monkeypatch.setattr("qte_strategy_engine.ownership.OWNERSHIP_REREAD_SECONDS", 60.0)
     runner = _runner()
     claim = FlakyClaim(runner.state)
     waiting = [asyncio.create_task(runner.check_ownership()) for _ in range(3)]
@@ -256,4 +256,4 @@ async def test_callers_waiting_together_all_go_on():
     claim.is_down = False
     await asyncio.wait_for(asyncio.gather(*waiting), timeout=2)
     assert runner.sink.shadow_mode is False
-    assert runner._ownership_unreadable_since is None
+    assert runner.ownership.unreadable_since is None

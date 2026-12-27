@@ -270,8 +270,8 @@ async def test_recent_exits_reach_the_first_live_decision_only(monkeypatch):
         return decide(frame, context)
 
     monkeypatch.setattr(strategy, "on_candle_closed", remember)
-    runner._build_slots()
-    runner._ownership_acquired = True
+    runner.slot_builder.build()
+    runner.ownership.acquired = True
     runner.state.owns_runner = still_owned
     bars = [bar_at(first_bar + timedelta(minutes=15 * offset)) for offset in range(8)]
     for candle in bars:
@@ -292,7 +292,7 @@ async def test_unreadable_exits_do_not_cost_the_decision(monkeypatch, caplog):
     runner.signals.recent_exits = unreadable
     slot.buffer.append(bar_at(MOMENT))
     with caplog.at_level(logging.ERROR):
-        assert await runner._recent_exits(slot) == ()
+        assert await runner.decisions.recent_exits(slot) == ()
     assert "cooldown" in caplog.text
 
 

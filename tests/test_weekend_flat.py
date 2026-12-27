@@ -572,10 +572,10 @@ def weekend_runner(*, policy: WeekendFlatPolicy | None = None):
     runner.signals = RecordingSignals()
     runner.bus = RecordingBus()
     runner.state = WatermarkState()
-    runner.state.owner_id = runner._owner_id
-    runner._ownership_acquired = True
+    runner.state.owner_id = runner.ownership.owner_id
+    runner.ownership.acquired = True
     runner.positions = FakePositions()
-    runner._by_subject = defaultdict(list)
+    runner.decisions.by_subject = defaultdict(list)
     strategy = EntryEveryBar()
     strategy_slot = StrategySlot(
         strategy,
@@ -589,7 +589,7 @@ def weekend_runner(*, policy: WeekendFlatPolicy | None = None):
         weekend_flat=policy if policy is not None else gold_policy(),
     )
     runner.slots.append(strategy_slot)
-    runner._by_subject[("XAUUSD", "M15")].append(strategy_slot)
+    runner.decisions.by_subject[("XAUUSD", "M15")].append(strategy_slot)
     return runner, strategy_slot
 
 
@@ -616,7 +616,7 @@ async def test_an_open_position_is_flattened_on_the_cut_off_bar():
     await open_a_position(runner, strategy_slot)
     runner.signals.rows.clear()
 
-    await runner._flatten_for_the_weekend(strategy_slot, 2001.0, moment_at("2026-09-18 17:00"))
+    await runner.weekend.flatten(strategy_slot, 2001.0, moment_at("2026-09-18 17:00"))
 
     assert emitted_actions(runner) == ["FLAT"]
     assert emitted_signals(runner)[0].position.quantity is None, "a FLAT carries no size"
@@ -627,7 +627,7 @@ async def test_flattening_a_pair_that_is_already_flat_sends_nothing():
     """Safe to call on every bar inside the window, and from the sweep."""
     runner, strategy_slot = weekend_runner()
 
-    await runner._flatten_for_the_weekend(strategy_slot, 2001.0, moment_at("2026-09-18 17:00"))
+    await runner.weekend.flatten(strategy_slot, 2001.0, moment_at("2026-09-18 17:00"))
 
     assert emitted_actions(runner) == []
 
@@ -730,8 +730,8 @@ async def test_the_sweep_flattens_without_a_candle_close(monkeypatch):
     assert strategy_slot.factory.open_cycle("XAUUSD") is not None
 
     SweepClock.current_time = moment_at("2026-09-18 17:05")
-    monkeypatch.setattr("qte_strategy_engine.runner.datetime", SweepClock)
-    await runner._sweep_one_slot(strategy_slot)
+    monkeypatch.setattr("qte_strategy_engine.weekend_sweep.datetime", SweepClock)
+    await runner.weekend.sweep_one_slot(strategy_slot)
 
     assert emitted_actions(runner) == ["FLAT"]
     assert strategy_slot.factory.open_cycle("XAUUSD") is None
@@ -743,8 +743,8 @@ async def test_the_sweep_does_nothing_before_the_cut_off(monkeypatch):
     runner.signals.rows.clear()
 
     SweepClock.current_time = moment_at("2026-09-18 16:50")
-    monkeypatch.setattr("qte_strategy_engine.runner.datetime", SweepClock)
-    await runner._sweep_one_slot(strategy_slot)
+    monkeypatch.setattr("qte_strategy_engine.weekend_sweep.datetime", SweepClock)
+    await runner.weekend.sweep_one_slot(strategy_slot)
 
     assert emitted_actions(runner) == []
     assert strategy_slot.factory.open_cycle("XAUUSD") is not None
@@ -756,9 +756,9 @@ async def test_the_sweep_honors_an_early_holiday_cutoff_without_new_bars(monkeyp
     runner.signals.rows.clear()
 
     SweepClock.current_time = moment_at("2026-06-19 13:00")
-    monkeypatch.setattr("qte_strategy_engine.runner.datetime", SweepClock)
-    await runner._sweep_one_slot(strategy_slot)
-    await runner._sweep_one_slot(strategy_slot)
+    monkeypatch.setattr("qte_strategy_engine.weekend_sweep.datetime", SweepClock)
+    await runner.weekend.sweep_one_slot(strategy_slot)
+    await runner.weekend.sweep_one_slot(strategy_slot)
 
     assert emitted_actions(runner) == ["FLAT"]
     assert strategy_slot.factory.open_cycle("XAUUSD") is None

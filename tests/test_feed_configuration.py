@@ -134,7 +134,7 @@ async def test_tick_requirement_is_checked_before_restoring_or_recovering_orders
         with pytest.raises(RuntimeError, match="QTE_INGESTION__PUBLISH_TICKS"):
             await runner.start()
         assert restored == []
-        assert not runner._ownership_acquired
+        assert not runner.ownership.acquired
     else:
         await runner.start()
         try:

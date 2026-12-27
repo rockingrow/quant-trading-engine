@@ -27,7 +27,7 @@ from qte_shared.models import SignalAction, TickEvent
 from qte_shared.strategies.mapping import Pairing, SymbolMapping
 from qte_shared.strategies.strategy_base import SignalIntent, StrategyBase
 from qte_shared.timeframes import floor_to_bucket
-from qte_strategy_engine.runner import ENTRY_GATE_REREAD_SECONDS
+from qte_strategy_engine.admission import ENTRY_GATE_REREAD_SECONDS
 
 STRATEGY = "DELIVERY_PROBE"
 OTHER = "OTHER_PROBE"
@@ -172,7 +172,7 @@ async def test_a_tick_entry_is_blocked_too():
         "origin": candle.origin.model_dump(mode="json"),
     }
     event = TickEvent.model_validate({"symbol": "XAUUSD", "tick": tick})
-    await runner._on_tick_message(SimpleNamespace(data=event.model_dump_json().encode()))
+    await runner.decisions.on_tick_message(SimpleNamespace(data=event.model_dump_json().encode()))
     assert runner.events.names == ["entry_refused_by_operator"]
     assert _open_cycles(slot) == []
 
@@ -190,7 +190,7 @@ async def test_a_tick_strategy_is_refused_once_a_bar_in_the_audit_trail():
     runner.state.flags[ENTRY_GATE_FLAG] = EntryGate().to_payload()
     await runner.emit(slot, entry, 2340.0, datetime.now(UTC))
     assert _open_cycles(slot) == []
-    runner._entry_gate_read_at -= ENTRY_GATE_REREAD_SECONDS
+    runner.admission._entry_gate_read_at -= ENTRY_GATE_REREAD_SECONDS
     await runner.emit(slot, entry, 2340.0, datetime.now(UTC))
     assert len(_open_cycles(slot)) == 1
 

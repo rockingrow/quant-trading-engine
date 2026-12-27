@@ -1214,8 +1214,8 @@ go unheard is one made while QTE's own NATS connection was down, and that is
 covered by checking once when the connection returns — which is why there is no
 timer anywhere in this path.
 
-The replayed-batch reader is still in `qte_ingestion.service`, so an older
-ingester that pushes a numbered window is understood and merged. It is kept for
+The replayed-batch reader is still there, in `qte_ingestion.warmup_batches`, so
+an older ingester that pushes a numbered window is understood and merged. It is kept for
 compatibility, not as a second mechanism: nothing in the current pair of
 services emits one.
 

@@ -11,8 +11,10 @@ from qte_shared.models import SignalAction
 from qte_shared.strategies.sizing import PositionSizer
 from qte_shared.strategies.strategy_base import SignalIntent, StrategyBase, candles_to_frame
 from qte_shared.timeframes import bucket_close, timeframe_seconds
+from qte_strategy_engine import decision as decision_module
 from qte_strategy_engine import history_sync as history_module
 from qte_strategy_engine import runner as runner_module
+from qte_strategy_engine import weekend_sweep as sweep_module
 
 
 @pytest.mark.parametrize("required_bars,extra_bars", [(1, 0), (1, 2), (3, 0), (3, 2), (5, 0)])
@@ -32,9 +34,9 @@ async def test_first_decision_and_benchmark_match_live_warmup(
         def now(cls, timezone=None):
             return cls.current_time.astimezone(timezone)
 
-    # The runner reads the clock, and so does the history sync it delegates
-    # catch-up to; both have to see the market's time.
-    for clocked_module in (runner_module, history_module):
+    # The runner and the collaborators it delegates to read the clock; all of
+    # them have to see the market's time.
+    for clocked_module in (runner_module, history_module, decision_module, sweep_module):
         monkeypatch.setattr(clocked_module, "datetime", MarketClock)
     runner, strategy_slot, live_strategy = build_runner(
         monkeypatch, CandleStore([]), provider="simulator"
