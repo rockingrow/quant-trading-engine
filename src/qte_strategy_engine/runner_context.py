@@ -1,12 +1,9 @@
 """What the runner's collaborators share, and what they may ask of the runner.
 
-:class:`~qte_strategy_engine.runner.StrategyRunner` is a coordinator over four
-collaborators — :class:`~qte_strategy_engine.delivery.DeliveryPipeline`,
-:class:`~qte_strategy_engine.recovery.PositionRecovery`,
-:class:`~qte_strategy_engine.history_sync.HistorySync` and
-:class:`~qte_strategy_engine.control_plane.ControlPlane`. Each one used to be a
-region of a 2,300-line class; they are objects now so the safety-critical parts
-(the delivery state machine above all) can be read and tested on their own.
+:class:`~qte_strategy_engine.runner.StrategyRunner` is a coordinator over
+collaborators that were each a region of it once; its docstring lists them. They
+are objects so the safety-critical parts (the delivery state machine above all)
+can be read and tested on their own.
 
 Two things connect them, both defined here:
 
@@ -15,10 +12,10 @@ Two things connect them, both defined here:
   repository on the runner (``runner.signals = ...``, which a test or a future
   driver does) reaches every collaborator at once instead of leaving stale
   copies behind.
-* :class:`RunnerHooks` — the few things only the runner can do: guard the
-  ownership claim and the shadow switch, and decide on a bar. Collaborators
-  depend on this protocol, not on the runner class, so the dependency points one
-  way and each collaborator can be driven by a stand-in.
+* :class:`RunnerHooks` — what goes through the runner: the ownership and shadow
+  checks, emitting, deciding on a bar, stopping. Collaborators depend on this
+  protocol, not on the runner class, so the dependency points one way and each
+  collaborator can be driven by a stand-in.
 """
 
 from __future__ import annotations

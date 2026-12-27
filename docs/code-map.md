@@ -53,8 +53,9 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | What the vendor feeds: symbols, markets, timeframes, vendor knobs | `src/qte_shared/market_data_plan.py`, `config/data_providers/{tiingo,mt5}.example.toml` |
 | Market data interface and vendors | `src/qte_shared/interfaces/market_data.py`, `providers/` (`registry.py`, `tiingo/`, `mt5/`, `simulator/`) |
 | Closed MT5 bars from `algo-trading-ingester` over NATS | `src/qte_shared/providers/mt5/` (`feed.py`, `protocol.py`), `config/data_providers/mt5.example.toml` |
-| The indicator window asked of the ingester (request/reply): on its `online` announcement, retry, gap top-up | `src/qte_shared/providers/mt5/history.py`, `src/qte_ingestion/{backfill,service}.py`, `tests/test_mt5_history.py` |
+| The indicator window asked of the ingester (request/reply): on its `online` announcement, retry, gap top-up | `src/qte_shared/providers/mt5/history.py`, `src/qte_ingestion/{backfill,vendor_history,warmup_batches}.py`, `tests/test_mt5_history.py` |
 | Live feed, resampling, Redis and NATS | `src/qte_ingestion/{service,resampler}.py` |
+| Publishing the staged closes (candle outbox drain); what ingestion's collaborators share | `src/qte_ingestion/{candle_outbox,context}.py`, `tests/test_candle_outbox.py` |
 | A bar ingestion saw only part of, completed from vendor history | `src/qte_ingestion/repair.py`, `tests/test_partial_repair.py` |
 | Vendor history kept on disk so a dev restart spends no request | `src/qte_shared/history_cache.py` |
 | Dev-only WebSocket simulator | `src/qte_simulator/` (refuses to run unless `QTE_ENV=dev`) |
@@ -64,15 +65,18 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | Task or concept | Primary location |
 | --- | --- |
 | Live loop, broker delivery, control CLI | `src/qte_strategy_engine/{runner,broker_sink,preflight,control}.py` |
+| A bar or a tick to a strategy's intents; the slots built from the mapping | `src/qte_strategy_engine/{decision,slot_builder}.py` |
+| The ownership claim and the shadow switch | `src/qte_strategy_engine/ownership.py`, `tests/test_unreadable_ownership.py` |
+| The weekend flat, on a bar and between bars | `src/qte_strategy_engine/weekend_sweep.py`, `tests/test_weekend_flat.py` |
 | The runner's collaborators: the signal outbox, restore/stale/orphan, warm-up and catch-up, the control plane; what they share | `src/qte_strategy_engine/{delivery,recovery,history_sync,control_plane,runner_context,slot}.py`, `tests/test_runner_collaborators.py` |
 | Open positions across a restart: settling Redis against Postgres, the periodic book check (`QTE_RUNNER__BOOK_CHECK_INTERVAL`), what the strategy is told (`open_positions`, `recent_exits`) | `src/qte_strategy_engine/recovery.py`, `src/qte_strategy_engine/db/repository.py`, `src/qte_shared/strategies/strategy_base.py`, `tests/test_book_restore.py` |
 | The broker's resting stop/target fills, inferred from closed bars and booked without sending (`bracket_filled`, `QTE_RUNNER__BRACKET_WATCH`) | `src/qte_shared/strategies/brackets.py`, `src/qte_strategy_engine/bracket_watch.py`, `tests/test_{brackets,bracket_watch}.py` |
 | Outbox statuses and the transitions `mark_delivery` allows | `src/qte_strategy_engine/delivery_status.py`, `tests/test_delivery_status.py` |
 | `make status` / `qte-control status`: read-only probes of Redis, Postgres, NATS, runner, ingestion, forecast service, MT5 ingester, broker | `src/qte_strategy_engine/connectivity.py`, `tests/test_connectivity.py` |
 | `make demo-signal` / `qte-control demo-signal`: one open cycle per mounted strategy on the broker's demo subject (Telegram only, never a worker) | `src/qte_strategy_engine/demo_signal.py`, `tests/test_demo_signal.py` |
-| Control plane the bot and `qte-control` both call (NATS request/reply) | `src/qte_shared/bus/control_router.py`, `src/qte_strategy_engine/control_plane.py`, `_build_control_router` in `src/qte_ingestion/service.py`, `Subjects.{engine,ingestion}_control` |
-| Pausing decisions per symbol/strategy (`/prevent`, `/allow`) | `src/qte_shared/bar_gate.py` |
-| Stopping new positions while open ones run on (`/entries`, `/weekend`) | `src/qte_shared/entry_gate.py`, `_entry_is_blocked` in `src/qte_strategy_engine/runner.py`, `_switch_entries` in `src/qte_bot/handlers.py`, `tests/test_entry_gate.py` |
+| Control plane the bot and `qte-control` both call (NATS request/reply) | `src/qte_shared/bus/control_router.py`, `src/qte_strategy_engine/control_plane.py`, `src/qte_ingestion/operator_control.py`, `Subjects.{engine,ingestion}_control` |
+| Pausing decisions per symbol/strategy (`/prevent`, `/allow`) | `src/qte_shared/bar_gate.py`, `src/qte_strategy_engine/admission.py` |
+| Stopping new positions while open ones run on (`/entries`, `/weekend`) | `src/qte_shared/entry_gate.py`, `src/qte_strategy_engine/admission.py`, `_switch_entries` in `src/qte_bot/handlers.py`, `tests/test_entry_gate.py` |
 | Optional Tailscale node: tailnet forwards, signals to the broker over the tailnet | `docker-compose.yml` (`tailscale`, `broker-nats-relay`), `config/tailscale/{serve.json,policy.hujson}`, `TAILSCALE_ENABLED` in the `Makefile` |
 
 ## Telegram: bot, notifications, charts

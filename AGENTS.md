@@ -85,8 +85,9 @@ the digest. Before a commit, a pull request or a report, read the section that a
 
 ### High-risk paths
 
-- `src/qte_strategy_engine/{broker_sink,runner,delivery,delivery_status,recovery}.py`: the
-  live delivery path. A mistake sends or loses real orders.
+- `src/qte_strategy_engine/{broker_sink,runner,delivery,delivery_status,recovery}.py` and
+  `{admission,decision,ownership,slot_builder,weekend_sweep}.py`: the live delivery path.
+  A mistake sends or loses real orders.
 - `migrations/versions/`: one Alembic chain for every engine.
 - `src/qte_shared/models.py`, `src/qte_shared/strategies/strategy_base.py`: a contract with
   every private strategy repository.

@@ -74,6 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The strategy runner and the ingestion service are split by responsibility.**
+  Slot building, the decision path, the gates, the weekend flat and ownership now
+  have their own modules in `qte_strategy_engine`, and the candle outbox, vendor
+  history, warm-up batches and operator control in `qte_ingestion`. No behaviour
+  or log message changed; lines from the moved code carry their new logger name.
 - **The instructions for coding agents cost about half as many tokens.**
   `AGENTS.md` and `CLAUDE.md` are loaded on every request, so they now hold only
   what an agent would otherwise get wrong, with one list of the actions that need

@@ -8,12 +8,21 @@ The runner is the only component that knows this is *live*. Strategies see the
 same frame and the same context object the backtest hands them, which is what
 makes a backtested edge and a traded edge the same code path.
 
-This class is the coordinator: it owns the lifecycle, the ownership claim, the
-slots and the decision path, and hands the rest to four collaborators that share
-one :class:`~qte_strategy_engine.runner_context.RunnerContext` and reach back
-only through the :class:`~qte_strategy_engine.runner_context.RunnerHooks` it
-implements:
+This class is the coordinator: it owns the lifecycle, the subscriptions and
+:meth:`StrategyRunner.emit`, and hands the rest to collaborators that share one
+:class:`~qte_strategy_engine.runner_context.RunnerContext`. What one of them
+needs from the runner it asks for through
+:class:`~qte_strategy_engine.runner_context.RunnerHooks`:
 
+* :class:`~qte_strategy_engine.ownership.OwnershipGuard` — the ownership claim
+  and the shadow switch;
+* :class:`~qte_strategy_engine.slot_builder.SlotBuilder` — one slot per mapped
+  pair;
+* :class:`~qte_strategy_engine.decision.DecisionPath` — a bar or a tick to the
+  intents a strategy asked for;
+* :class:`~qte_strategy_engine.admission.AdmissionGate` — the operator's gates
+  and the account ceiling;
+* :class:`~qte_strategy_engine.weekend_sweep.WeekendSweep` — the weekend flat;
 * :class:`~qte_strategy_engine.delivery.DeliveryPipeline` — the signal outbox;
 * :class:`~qte_strategy_engine.recovery.PositionRecovery` — restore, stale flush,
   orphan settlement;
