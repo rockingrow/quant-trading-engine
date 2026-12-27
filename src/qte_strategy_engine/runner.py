@@ -131,6 +131,7 @@ from qte_strategy_engine.settings import RunnerSettings, runner_settings
 from qte_strategy_engine.slot import StrategySlot
 from qte_strategy_engine.slot_builder import SlotBuilder
 from qte_strategy_engine.telegram_notify import TelegramLifecycleNotifier
+from qte_strategy_engine.weekend_sweep import WeekendSweep
 
 log = get_logger(__name__)
 
@@ -220,6 +221,13 @@ class StrategyRunner:
         self.history = HistorySync(self.context, self, settings=self._settings)
         self.bracket_watch = BracketWatch(self.context, self.delivery, settings=self._settings)
         self.admission = AdmissionGate(self.context, account_settings=account_settings)
+        self.weekend = WeekendSweep(
+            self.context,
+            self,
+            self.delivery,
+            settings_for_runner=self._settings,
+            market_zone=self._market_zone,
+        )
         self.slot_builder = SlotBuilder(
             self.context,
             self.history,
@@ -317,7 +325,7 @@ class StrategyRunner:
                 strategy_slot.weekend_flat.enabled for strategy_slot in self.slots
             ):
                 self._tasks.append(
-                    asyncio.create_task(self._weekend_flat_loop(), name="runner-weekend-flat")
+                    asyncio.create_task(self.weekend.run_sweep_loop(), name="runner-weekend-flat")
                 )
 
             await self.events.record_event(
@@ -693,7 +701,7 @@ class StrategyRunner:
         if entry_gate.market_is_shut:
             # After the strategy's own exits, not before them: a bar that hit
             # the stop stopped out, and the flat is what is left over.
-            await self._flatten_for_the_weekend(slot, candle.close, decided_at)
+            await self.weekend.flatten(slot, candle.close, decided_at)
 
     async def apply_bracket(self, slot: StrategySlot, candle: Candle) -> None:
         """Book the resting-order fills of a bar that joins the window undecided."""
@@ -737,22 +745,6 @@ class StrategyRunner:
             )
             return ()
 
-    async def _flatten_for_the_weekend(
-        self, slot: StrategySlot, price: float, moment: datetime
-    ) -> None:
-        """Close whatever is open on *slot*, because its market is shutting."""
-        for uxid in slot.factory.open_cycles(slot.symbol):
-            log.warning(
-                "Weekend flat: closing %s on %s uxid=%s at %s — window %s (%s)",
-                slot.strategy.name,
-                slot.symbol,
-                uxid,
-                moment,
-                slot.weekend_flat.describe(),
-                self._market_zone.key,
-            )
-            await self.flatten_cycle(slot, uxid, price, moment, reason="WEEKEND_FLAT")
-
     async def flatten_cycle(
         self, slot: StrategySlot, uxid: str, price: float, moment: datetime, *, reason: str
     ) -> None:
@@ -780,58 +772,6 @@ class StrategyRunner:
             price,
             moment,
         )
-
-    async def _weekend_flat_loop(self) -> None:
-        """Flatten a shut market even when no candle closes to prompt it.
-
-        The bar-driven path in :meth:`feed_candle_serialized` is the one the
-        backtest also takes, so the two drivers decide alike on every bar. It is
-        not enough on its own: a feed that stalls at 16:50 on a Friday delivers
-        no further close, and the position rides through the weekend. This loop
-        covers exactly the moments a backtest has no bar for, which is why it
-        can exist without the replay drifting from the runner.
-
-        ``QTE_RUNNER__WEEKEND_FLAT_SWEEP_INTERVAL=0`` turns it off and leaves
-        only the bar-driven path.
-        """
-        while not self._stopping.is_set():
-            await asyncio.sleep(self._settings.weekend_flat_sweep_interval)
-            for strategy_slot in self.slots:
-                if not strategy_slot.weekend_flat.enabled or not strategy_slot.buffer:
-                    continue
-                try:
-                    async with strategy_slot.lock:
-                        await self._sweep_one_slot(strategy_slot)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    # One pair whose ownership check or delivery failed must not
-                    # stop the sweep reaching the others; the next interval
-                    # retries it, and the window is open for hours.
-                    log.exception(
-                        "Weekend-flat sweep failed for %s %s; retrying at the next interval",
-                        strategy_slot.strategy.name,
-                        strategy_slot.symbol,
-                    )
-
-    async def _sweep_one_slot(self, strategy_slot: StrategySlot) -> None:
-        """One slot's share of :meth:`_weekend_flat_loop`, under its lock.
-
-        The moment tested is the wall clock and not a bar time: the whole point
-        is that no bar arrived. The price on the intent is the last close this
-        pair saw, which is the only price the runner has when the feed is the
-        thing that stopped — a ``FLAT`` carries no size or level to the broker,
-        so it is the audit trail that reads it rather than the fill.
-        """
-        moment = datetime.now(UTC)
-        if not strategy_slot.weekend_flat.covers(moment, self._market_zone):
-            return
-        if strategy_slot.key in self.delivery.uncertain_pairs:
-            return
-        await self.check_ownership()
-        if await self.live_delivery_paused():
-            return
-        await self._flatten_for_the_weekend(strategy_slot, strategy_slot.buffer[-1].close, moment)
 
     async def _on_control_message(self, msg: Msg) -> None:
         """The control subject's handler; :class:`ControlPlane` answers it."""

@@ -525,7 +525,7 @@ async def test_the_runner_weekend_flat_names_every_cycle():
     strategy_slot = multi_slot()
     for uxid in ("A000000000000001", "B000000000000002"):
         await runner.emit(strategy_slot, entry(uxid), 2000.0, MOMENT)
-    await runner._flatten_for_the_weekend(strategy_slot, 2001.0, MOMENT)
+    await runner.weekend.flatten(strategy_slot, 2001.0, MOMENT)
     flats = [
         signal for signal, _ in runner.signals.rows if signal.position.action is SignalAction.FLAT
     ]
