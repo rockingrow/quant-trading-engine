@@ -111,7 +111,7 @@ async def test_start_up_guards_restores_closes_backfills_then_listens(monkeypatc
     service._repairer = None
     service._flush_task = None
     service._stopping = asyncio.Event()
-    service._outbox_lock = asyncio.Lock()
+    service.outbox._outbox_lock = asyncio.Lock()
     service._cleaned = False
 
     async def record_guard(*guard_arguments, **guard_keywords) -> bool:
@@ -150,7 +150,7 @@ async def test_start_up_guards_restores_closes_backfills_then_listens(monkeypatc
     monkeypatch.setattr("qte_ingestion.service.discard_foreign_candle_state", record_guard)
     monkeypatch.setattr("qte_ingestion.service.HistoryBackfiller", JournalledBackfiller)
     monkeypatch.setattr("qte_ingestion.service.ingestion_settings.flush_interval", 60.0)
-    service._drain_candle_outbox = record_drain
+    service.outbox.drain = record_drain
     service._restore_open_candles = record_restore
     service._emit_candles = record_close
     service._build_repairer = record_repairer

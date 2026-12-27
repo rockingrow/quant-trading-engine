@@ -1,0 +1,25 @@
+"""What the ingestion service's collaborators read, held by reference.
+
+One mutable object, as the strategy runner's
+:class:`~qte_strategy_engine.runner_context.RunnerContext` is: assigning
+``service.state`` or ``service.bus`` reaches every collaborator at once instead
+of leaving them on the old one.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from qte_shared.bus import NatsBus, Subjects
+from qte_shared.cache import RedisState
+from qte_shared.state_scope import StateScope
+
+
+@dataclass(slots=True)
+class IngestionContext:
+    """The connections and scope the service and its collaborators share."""
+
+    bus: NatsBus
+    state: RedisState
+    subjects: Subjects
+    scope: StateScope

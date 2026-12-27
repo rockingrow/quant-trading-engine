@@ -70,17 +70,18 @@ import contextlib
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import uuid4
 
-from nats.errors import Error as NatsError
-
 from qte_ingestion.backfill import HistoryBackfiller, open_history_source
+from qte_ingestion.candle_outbox import CandleOutbox
+from qte_ingestion.context import IngestionContext
 from qte_ingestion.repair import PartialBarRepairer, RoutedBarRepairer
 from qte_ingestion.resampler import Resampler
 from qte_ingestion.settings import ingestion_settings
 from qte_ingestion.state_guard import discard_foreign_candle_state
 from qte_shared.bus import ControlRouter, NatsBus, Subjects
-from qte_shared.cache import RedisState, StagedCandle
+from qte_shared.cache import RedisState
 from qte_shared.config import market_data_plan, settings
 from qte_shared.db import EventRepository
 from qte_shared.instance import container_instance_token
@@ -96,7 +97,7 @@ from qte_shared.interfaces.market_data import (
 )
 from qte_shared.logging_setup import get_logger
 from qte_shared.market_data_plan import SymbolFeed
-from qte_shared.models import Candle, CandleClosedEvent, Tick, TickEvent
+from qte_shared.models import Candle, Tick, TickEvent
 from qte_shared.notifications import ServiceStatusNotifier, TelegramErrorNotifier
 from qte_shared.providers import create_provider
 from qte_shared.state_scope import MarketDataOrigin, StateScope, stamp_market_data
@@ -107,12 +108,17 @@ log = get_logger(__name__)
 
 SERVICE_NAME = "data-ingestion"
 
-#: Closes published per confirmation round trip when the outbox drains.
-OUTBOX_BATCH_SIZE = 100
 
-#: Drains between two reports of an outbox that is still holding its closes.
-#: At the default one-second flush interval that is about a minute apart.
-OUTBOX_HOLD_LOG_EVERY = 60
+def _context_attribute(field_name: str) -> property:
+    """A service attribute that reads and writes the shared :class:`IngestionContext`."""
+
+    def read_attribute(service: IngestionService) -> Any:
+        return getattr(service.context, field_name)
+
+    def write_attribute(service: IngestionService, replacement: Any) -> None:
+        setattr(service.context, field_name, replacement)
+
+    return property(read_attribute, write_attribute, doc=f"The shared context's ``{field_name}``.")
 
 
 @dataclass
@@ -166,16 +172,19 @@ class IngestionService:
         self.timeframes = list(
             dict.fromkeys(tf for feed in self.subscriptions for tf in feed.timeframes)
         )
-        self.bus = bus if bus is not None else NatsBus(name="qte-ingestion", recover=True)
-        self.state = state if state is not None else RedisState()
-        self.subjects = Subjects()
+        #: What the collaborators read; the properties below write through to it.
+        self.context = IngestionContext(
+            bus=bus if bus is not None else NatsBus(name="qte-ingestion", recover=True),
+            state=state if state is not None else RedisState(),
+            subjects=Subjects(),
+            scope=scope if scope is not None else settings.state_scope,
+        )
         self.events = events if events is not None else EventRepository()
         #: Telegram, if it is configured: the service's own UP/DOWN message and
         #: its ERROR logs. Both are no-ops without a token and a chat, and
         #: neither is ever on the bar path.
         self.status = ServiceStatusNotifier(SERVICE_NAME)
         self.telegram_errors = TelegramErrorNotifier()
-        self._scope = scope if scope is not None else settings.state_scope
         #: Every configured provider, by name, in the order configured.
         self.providers: dict[str, MarketDataProvider] = (
             dict(providers)
@@ -205,7 +214,6 @@ class IngestionService:
         self._repairer: RoutedBarRepairer | None = None
         self._flush_task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
-        self._outbox_lock = asyncio.Lock()
         self._processing_lock = asyncio.Lock()
         self._retired_candles: dict[tuple[str, str, datetime], RetiredCandle] = {}
         #: Replayed warm-up bars per (symbol, timeframe), keyed by open time so
@@ -222,13 +230,8 @@ class IngestionService:
         self._vendor_offline = False
         #: When each series last had a gap topped up inline.
         self._gap_asked_at: dict[tuple[str, str], datetime] = {}
-        #: True while the outbox is holding its closes back; with the two
-        #: fields below it decides how often that is logged — see
-        #: :meth:`_note_outbox_held`.
-        self._outbox_waiting_for_nats = False
-        #: Consecutive drains that have held, and why the last one did.
-        self._outbox_holds = 0
-        self._outbox_hold_reason: str | None = None
+        #: Publishes what :meth:`_emit_candles` staged.
+        self.outbox = CandleOutbox(self.context)
         self._control = self._build_control_router()
         #: Set only for a container's PID 1, whose stale claim is provably dead.
         self._instance_token = (
@@ -242,6 +245,13 @@ class IngestionService:
         self._ownership_acquired = False
         self._cleaned = False
 
+    # ── The shared context, as attributes ─────────────────────────────
+
+    bus = _context_attribute("bus")
+    state = _context_attribute("state")
+    subjects = _context_attribute("subjects")
+    _scope = _context_attribute("scope")
+
     # ── Lifecycle ─────────────────────────────────────────────────────
 
     async def _acquire_ownership(self) -> None:
@@ -254,9 +264,10 @@ class IngestionService:
 
         Deliberately not re-checked on every candle the way the runner re-checks
         before every trade decision. The claim is what keeps a second process
-        out; :meth:`_drain_candle_outbox` does not trust it anyway, because its
-        acknowledgement compares the outbox head against what it published
-        rather than counting entries.
+        out; the outbox drain
+        (:meth:`~qte_ingestion.candle_outbox.CandleOutbox.drain`) does not trust
+        it anyway, because its acknowledgement compares the outbox head against
+        what it published rather than counting entries.
         """
         if await self.state.claim_service(SERVICE_NAME, self._owner_id):
             self._ownership_acquired = True
@@ -323,7 +334,7 @@ class IngestionService:
             )
             # Drain before accepting fresh ticks so a candle delayed by a restart
             # cannot arrive after a newer close for the same strategy window.
-            await self._drain_candle_outbox()
+            await self.outbox.drain()
             self._repairer = self._build_repairer()
             await self._restore_open_candles()
             # A restored bar whose bucket ended while this process was down closes
@@ -1188,7 +1199,7 @@ class IngestionService:
             if not retired.partial:
                 await self.state.stage_closed_candle(retired.candle)
                 del self._retired_candles[marker]
-        await self._drain_candle_outbox()
+        await self.outbox.drain()
         had_partial_bars = bool(self._retired_candles)
         for marker, retired in list(self._retired_candles.items()):
             if self._repairer is not None:
@@ -1202,149 +1213,4 @@ class IngestionService:
             await self.state.stage_closed_candle(retired.candle)
             del self._retired_candles[marker]
         if had_partial_bars:
-            await self._drain_candle_outbox()
-
-    async def _drain_candle_outbox(self) -> None:
-        """Publish staged closes oldest-first, removing them only once NATS has them.
-
-        "Has them" is the server's word, not the client's: nats-py buffers a
-        publish while it reconnects and returns as if it had gone, so removing
-        the rows on that return would lose them to a restart mid-outage — the
-        exact case this outbox exists for. So the drain stops while there is no
-        connection, publishes a batch, confirms the whole batch with one flush
-        (a PING/PONG round trip), and only then removes it. A publish or a flush
-        that fails or times out leaves the batch staged for the next interval,
-        and :meth:`_note_outbox_held` reports the hold without repeating it on
-        every flush.
-
-        A crash between the confirmation and the removal replays the batch,
-        which the runner rejects by candle open time. Deleting before publish
-        and losing a strategy decision is never allowed.
-
-        A head that can never be published — it does not decode, or it belongs
-        to another state scope — is moved to the dead-letter list with an
-        ERROR rather than left to block every candle behind it.
-        """
-        # Several live feeds call this method concurrently. Without a single
-        # consumer lock, two callbacks can peek A, both publish A, then pop A
-        # and B — silently acknowledging B without ever publishing it.
-        async with self._outbox_lock:
-            while True:
-                staged_batch = await self.state.pending_candle_batch(OUTBOX_BATCH_SIZE)
-                if not staged_batch:
-                    self._note_outbox_drained()
-                    return
-                publishable = self._publishable_prefix(staged_batch)
-                if not publishable:
-                    oldest_entry = staged_batch[0].candle
-                    await self._quarantine_outbox_head(
-                        "it does not decode"
-                        if oldest_entry is None
-                        else f"{oldest_entry.symbol} {oldest_entry.timeframe} "
-                        f"{oldest_entry.open_time.isoformat()} "
-                        "belongs to another state scope"
-                    )
-                    continue
-                # Both lists come from the same pairs, so what is published and
-                # what is acknowledged cannot drift apart. Publishing fewer than
-                # we acknowledge is how a staged close gets deleted unpublished,
-                # and the staging watermark would never admit it again.
-                acknowledged = [entry for entry, _ in publishable]
-                candles = [candle for _, candle in publishable]
-                if not await self._publish_confirmed(candles):
-                    return
-                if not await self.state.ack_pending_candles(acknowledged):
-                    # The head is no longer what went out, so nothing was
-                    # removed and the batch is published again next drain. On a
-                    # healthy namespace this cannot happen: the ownership claim
-                    # allows one ingestion, and staging only ever appends.
-                    log.error(
-                        "The candle outbox head changed under this drain, so %d published "
-                        "close(s) were not acknowledged. Another writer is on namespace %s "
-                        "— check for a second data-ingestion process.",
-                        len(publishable),
-                        self._scope.namespace,
-                    )
-                    return
-                self._note_outbox_drained()
-                for candle in candles:
-                    log.info(
-                        "Candle closed %s %s open_time=%s o=%s h=%s l=%s c=%s ticks=%d",
-                        candle.symbol,
-                        candle.timeframe,
-                        candle.open_time.isoformat(),
-                        candle.open,
-                        candle.high,
-                        candle.low,
-                        candle.close,
-                        candle.tick_count,
-                    )
-
-    def _publishable_prefix(
-        self, staged_batch: list[StagedCandle]
-    ) -> list[tuple[StagedCandle, Candle]]:
-        """The leading run of *staged_batch* that can go out, up to the first that cannot.
-
-        Each one paired with its decoded candle: the publish needs the candle
-        and the acknowledgement needs the bytes it was stored as, and pairing
-        them here is what stops the two lists from ever differing in length.
-        """
-        publishable: list[tuple[StagedCandle, Candle]] = []
-        for entry in staged_batch:
-            if entry.candle is None or not self._scope.accepts(entry.candle.origin):
-                break
-            publishable.append((entry, entry.candle))
-        return publishable
-
-    async def _publish_confirmed(self, candles: list[Candle]) -> bool:
-        """Publish *candles* and wait for the server; ``False`` leaves them staged."""
-        if not self.bus.is_connected:
-            self._note_outbox_held("NATS is not connected")
-            return False
-        try:
-            for candle in candles:
-                await self.bus.publish(
-                    self.subjects.candle_closed(candle.symbol, candle.timeframe),
-                    CandleClosedEvent(
-                        symbol=candle.symbol, timeframe=candle.timeframe, candle=candle
-                    ).model_dump(mode="json"),
-                )
-            await self.bus.confirm_published(timeout=ingestion_settings.publish_confirm_timeout)
-        except (ConnectionError, TimeoutError, NatsError) as failure:
-            self._note_outbox_held(f"{type(failure).__name__}: {failure}")
-            return False
-        return True
-
-    def _note_outbox_held(self, reason: str) -> None:
-        """Report an outbox that is holding its closes back, and keep reporting it.
-
-        Once per outage is not enough. A connection that answers but never
-        confirms — a half-open socket, a server that accepts and stalls — makes
-        every drain fail the same way, and a single line would leave an engine
-        that is delivering no candles at all looking healthy for hours. So the
-        first hold is logged, a hold for a *different* reason is logged, and a
-        hold that simply persists is logged again every
-        :data:`OUTBOX_HOLD_LOG_EVERY` drains.
-        """
-        self._outbox_holds = self._outbox_holds + 1 if self._outbox_waiting_for_nats else 1
-        changed_reason = reason != self._outbox_hold_reason
-        if changed_reason or self._outbox_holds % OUTBOX_HOLD_LOG_EVERY == 1:
-            log.warning(
-                "Staged candle closes stay in the outbox until NATS confirms them (%s); "
-                "%d drain(s) held so far",
-                reason,
-                self._outbox_holds,
-            )
-        self._outbox_waiting_for_nats = True
-        self._outbox_hold_reason = reason
-
-    def _note_outbox_drained(self) -> None:
-        """Forget a hold, so the next outage is reported from its first drain."""
-        self._outbox_waiting_for_nats = False
-        self._outbox_holds = 0
-        self._outbox_hold_reason = None
-
-    async def _quarantine_outbox_head(self, reason: str) -> None:
-        """Move the outbox head aside so the candles behind it can go out."""
-        log.error("Moved an unpublishable candle to the outbox dead-letter list: %s", reason)
-        await self.state.quarantine_pending_candle()
+            await self.outbox.drain()
