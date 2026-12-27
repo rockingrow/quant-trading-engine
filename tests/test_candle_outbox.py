@@ -69,7 +69,7 @@ async def test_nothing_is_popped_while_nats_is_disconnected(caplog):
     service = outbox_service(bus)
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.WARNING, logger="qte_ingestion.service"):
+    with caplog.at_level(logging.WARNING, logger="qte_ingestion.candle_outbox"):
         await service.outbox.drain()
         await service.outbox.drain()
 
@@ -92,7 +92,7 @@ async def test_an_undecodable_head_is_moved_aside_and_the_rest_go_out(caplog):
     await service.state.client.rpush(outbox_key, "{not a candle")
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.ERROR, logger="qte_ingestion.service"):
+    with caplog.at_level(logging.ERROR, logger="qte_ingestion.candle_outbox"):
         await service.outbox.drain()
 
     assert len(bus.confirmed) == 1
@@ -193,7 +193,7 @@ async def test_an_outage_with_nothing_staged_does_not_mute_the_next_one(caplog):
     bus.is_connected = False
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.WARNING, logger="qte_ingestion.service"):
+    with caplog.at_level(logging.WARNING, logger="qte_ingestion.candle_outbox"):
         await service.outbox.drain()
 
     assert any("stay in the outbox" in record.message for record in caplog.records)
@@ -245,7 +245,7 @@ async def test_a_held_outbox_keeps_reporting_itself(caplog):
     service = outbox_service(bus)
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.WARNING, logger="qte_ingestion.service"):
+    with caplog.at_level(logging.WARNING, logger="qte_ingestion.candle_outbox"):
         for _ in range(OUTBOX_HOLD_LOG_EVERY + 1):
             await service.outbox.drain()
 
@@ -259,7 +259,7 @@ async def test_a_hold_for_a_new_reason_is_reported_at_once(caplog):
     service = outbox_service(bus)
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.WARNING, logger="qte_ingestion.service"):
+    with caplog.at_level(logging.WARNING, logger="qte_ingestion.candle_outbox"):
         await service.outbox.drain()
         bus.is_connected = False
         await service.outbox.drain()
