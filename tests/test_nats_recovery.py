@@ -18,7 +18,7 @@ import logging
 import pytest
 from ingestion_support import bare_ingestion_service
 
-from qte_shared.bus import NatsBus, connection_keeper
+from qte_shared.bus import NatsBus, connection_keeper, nats_bus
 from qte_shared.config import settings
 
 INFO_LINE = (
@@ -40,6 +40,8 @@ class FakeNatsServer:
         #: How many of the next logins are refused during the handshake.
         self.refusals = 0
         self.url = ""
+        #: Connections whose client has not hung up.
+        self.open_peers = 0
         self._listener: asyncio.Server | None = None
 
     async def start(self) -> None:
@@ -54,8 +56,12 @@ class FakeNatsServer:
     async def _accept(self, reader, writer) -> None:
         peer = Peer(self, reader, writer)
         self.peers.append(peer)
-        with contextlib.suppress(ConnectionError, asyncio.IncompleteReadError):
-            await peer.serve()
+        self.open_peers += 1
+        try:
+            with contextlib.suppress(ConnectionError, asyncio.IncompleteReadError):
+                await peer.serve()
+        finally:
+            self.open_peers -= 1
 
 
 class Peer:
@@ -231,6 +237,104 @@ async def test_a_server_that_says_nothing_is_reported_as_silence(server, monkeyp
     monkeypatch.setitem(globals(), "INFO_LINE", b"")
     with pytest.raises(ConnectionError, match="did not answer"):
         await NatsBus(url=server.url, token="secret").connect()
+
+
+@pytest.fixture
+def silent_server(server, monkeypatch):
+    """Accepts the connection and never speaks."""
+    monkeypatch.setitem(globals(), "INFO_LINE", b"")
+    return server
+
+
+async def test_a_dial_that_timed_out_leaves_no_socket_open(silent_server, monkeypatch, caplog):
+    monkeypatch.setattr(settings.nats, "connect_timeout", 0.1)
+    bus = NatsBus(url=silent_server.url, token="secret")
+    for _ in range(3):
+        with pytest.raises(ConnectionError):
+            await bus.connect()
+    await until(lambda: len(silent_server.peers) >= 3 and silent_server.open_peers == 0)
+    assert "disconnected" not in caplog.text, "it never was connected"
+
+
+async def test_a_dial_that_was_cancelled_leaves_no_socket_open(silent_server, monkeypatch):
+    monkeypatch.setattr(settings.nats, "connect_timeout", 3.0)
+    dialling = asyncio.create_task(NatsBus(url=silent_server.url, token="secret").connect())
+    await until(lambda: silent_server.open_peers == 1)
+    dialling.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await dialling
+    await until(lambda: silent_server.open_peers == 0)
+
+
+async def test_a_client_that_drops_as_soon_as_it_connected_is_kept(server, monkeypatch):
+    genuine_connect = nats_bus.NATSClient.connect
+
+    async def connect_and_drop(client, **options) -> None:
+        await genuine_connect(client, **options)
+        server.peers[-1].writer.close()
+        await until(lambda: not client.is_connected)
+
+    monkeypatch.setattr(nats_bus.NATSClient, "connect", connect_and_drop)
+    bus = NatsBus(url=server.url, token="secret")
+    await bus.connect()
+    assert not bus.nc.is_closed
+    await until(lambda: bus.is_connected)
+    await bus.close()
+
+
+async def test_a_close_that_cancels_itself_does_not_end_the_recovery(server, monkeypatch):
+    """nats-py was seen to do this when ``close`` interrupts its own reconnecting."""
+    async with connected_bus(server, recover=True) as bus:
+        genuine_close = nats_bus.NATSClient.close
+        closed = []
+
+        async def cancelled_close(client) -> None:
+            await genuine_close(client)
+            closed.append(client)
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(settings.nats, "connect_timeout", 0.05)
+        monkeypatch.setattr(nats_bus.NATSClient, "close", cancelled_close)
+        server.refusals = 1000
+        server.peers[0].refuse("Authorization Violation")
+        await until(lambda: len(closed) >= 2)
+        monkeypatch.setattr(nats_bus.NATSClient, "close", genuine_close)
+        monkeypatch.setattr(settings.nats, "connect_timeout", 0.5)
+        server.refusals = 0
+        await until(lambda: bus.is_connected)
+
+
+def error_levels(caplog, wanted: str) -> list[int]:
+    return [entry.levelno for entry in caplog.records if wanted in entry.getMessage()]
+
+
+async def test_a_long_drop_reports_an_error_once(server, caplog):
+    caplog.set_level(logging.WARNING)
+    async with connected_bus(server, recover=True) as bus:
+        for _ in range(2):
+            caplog.clear()
+            server.refusals = 6
+            server.peers[-1].writer.close()
+            await until(lambda: server.refusals == 0 and bus.is_connected)
+            levels = error_levels(caplog, "Authorization")
+            assert levels[0] == logging.ERROR, "each outage is reported anew"
+            assert set(levels[1:]) == {logging.WARNING}
+
+
+async def test_an_error_that_lasts_is_repeated_as_a_reminder(caplog, monkeypatch):
+    bus = NatsBus(url="nats://nowhere:4222", token="secret")
+    for _ in range(2):
+        await bus._on_error(TimeoutError())
+    monkeypatch.setattr(connection_keeper, "REMINDER_SECONDS", 0.0)
+    await bus._on_error(TimeoutError())
+    assert error_levels(caplog, "TimeoutError") == [logging.ERROR, logging.WARNING, logging.ERROR]
+
+
+async def test_an_error_on_a_live_connection_is_always_an_error(server, caplog):
+    async with connected_bus(server) as bus:
+        for _ in range(2):
+            await bus._on_error(ValueError("slow consumer"))
+    assert error_levels(caplog, "slow consumer") == [logging.ERROR, logging.ERROR]
 
 
 async def test_a_login_refused_during_an_ordinary_reconnect_is_survived(server):
