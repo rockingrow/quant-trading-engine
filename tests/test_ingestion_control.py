@@ -104,12 +104,12 @@ def _service(*, bars=None, backfiller=None, symbols=("XAUUSD", "EURUSD")):
     service.providers = {"mt5": object()}
     service.state = WindowStore(bars)
     service.bus = ReplyBus()
-    service._history_owed = {}
-    service._gap_asked_at = {}
-    service._vendor_offline = False
+    service.vendor.owed = {}
+    service.vendor.gap_asked_at = {}
+    service.vendor.offline = False
     service._resamplers = {symbol: RecordingResampler() for symbol in symbols}
     service._backfiller = backfiller or RecordingBackfiller()
-    service._backfiller_for = lambda symbol: service._backfiller
+    service.vendor.backfiller_for = lambda symbol: service._backfiller
     return service
 
 
@@ -189,7 +189,7 @@ async def test_flush_drops_the_window_and_owes_it_again():
     [flushed] = answer["flushed"]
     assert flushed == {"symbol": "XAUUSD", "timeframe": "M15", "dropped": 420}
     # Owed again, so the history loop asks for it without being told twice.
-    assert ("XAUUSD", "M15") in service._history_owed
+    assert ("XAUUSD", "M15") in service.vendor.owed
 
 
 async def test_flush_re_marks_the_resampler_so_no_half_built_bar_survives():

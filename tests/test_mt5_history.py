@@ -622,12 +622,12 @@ def history_service(state, source) -> IngestionService:
     service._origins = {"mt5": settings.state_scope.origin()}
     service._processing_lock = asyncio.Lock()
     service.state = state
-    service._backfillers = {"mt5": make_backfiller(state, source)}
+    service.vendor.backfillers = {"mt5": make_backfiller(state, source)}
     service.providers = {"mt5": object()}
-    service._history_owed = {}
-    service._history_wake = asyncio.Event()
-    service._vendor_offline = False
-    service._gap_asked_at = {}
+    service.vendor.owed = {}
+    service.vendor.wake = asyncio.Event()
+    service.vendor.offline = False
+    service.vendor.gap_asked_at = {}
     return service
 
 
@@ -644,7 +644,7 @@ def capture_emits(service, monkeypatch) -> list[Candle]:
 
 
 async def run_history_loop(service):
-    task = asyncio.create_task(service._history_loop())
+    task = asyncio.create_task(service.vendor.run_history_loop())
 
     async def stop() -> None:
         task.cancel()
@@ -672,8 +672,8 @@ async def test_with_the_ingester_offline_nothing_is_asked_on_a_timer(monkeypatch
     source = ScriptedSource(range(20))
     source.failure = nats.errors.NoRespondersError()
     service = history_service(state, source)
-    service._history_owed[("XAUUSD", "M15")] = service.subscriptions[0].spec
-    service._vendor_offline = True
+    service.vendor.owed[("XAUUSD", "M15")] = service.subscriptions[0].spec
+    service.vendor.offline = True
 
     stop = await run_history_loop(service)
     try:
@@ -696,8 +696,8 @@ async def test_the_ingester_announcing_itself_is_what_gets_a_short_window_reques
     source = ScriptedSource(range(20))
     source.failure = nats.errors.NoRespondersError()
     service = history_service(state, source)
-    service._history_owed[("XAUUSD", "M15")] = service.subscriptions[0].spec
-    service._vendor_offline = True
+    service.vendor.owed[("XAUUSD", "M15")] = service.subscriptions[0].spec
+    service.vendor.offline = True
 
     stop = await run_history_loop(service)
     try:
@@ -705,13 +705,13 @@ async def test_the_ingester_announcing_itself_is_what_gets_a_short_window_reques
         assert source.counts == []
 
         source.failure = None  # the ingester connects…
-        await service._handle_vendor_online("mt5")  # …and says so
-        await settle(lambda: not service._history_owed)
+        await service.vendor.handle_vendor_online("mt5")  # …and says so
+        await settle(lambda: not service.vendor.owed)
     finally:
         await stop()
 
     assert len(source.counts) == 1
-    assert service._vendor_offline is False
+    assert service.vendor.offline is False
     assert await stored_opens(state) == [FIRST_BAR + STEP * index for index in range(20)]
 
 
@@ -724,12 +724,12 @@ async def test_an_announcement_checks_every_window_and_requests_only_the_short_o
     now = FIRST_BAR + STEP * 150 + timedelta(minutes=4)
     source = ScriptedSource(range(150), now=now)
     service = history_service(state, source)
-    service._backfillers["mt5"].utc_clock = lambda: now
+    service.vendor.backfillers["mt5"].utc_clock = lambda: now
 
     stop = await run_history_loop(service)
     try:
-        await service._handle_vendor_online("mt5")
-        await settle(lambda: not service._history_owed)
+        await service.vendor.handle_vendor_online("mt5")
+        await settle(lambda: not service.vendor.owed)
     finally:
         await stop()
 
@@ -744,15 +744,15 @@ async def test_an_ingester_that_is_connected_but_not_ready_is_asked_again_shortl
     source = ScriptedSource(range(20))
     source._bus_factory = lambda: FakeBus([refusal("unavailable", "MT5 terminal is not connected")])
     service = history_service(state, source)
-    service._history_owed[("XAUUSD", "M15")] = service.subscriptions[0].spec
-    service._history_wake.set()
+    service.vendor.owed[("XAUUSD", "M15")] = service.subscriptions[0].spec
+    service.vendor.wake.set()
 
     stop = await run_history_loop(service)
     try:
         await settle(lambda: len(source.counts) >= 2)
-        assert service._vendor_offline is False
+        assert service.vendor.offline is False
         source._bus_factory = source._bus  # the terminal is up
-        await settle(lambda: not service._history_owed)
+        await settle(lambda: not service.vendor.owed)
     finally:
         await stop()
 
@@ -863,9 +863,9 @@ async def test_a_hole_that_cannot_be_filled_never_holds_the_bar_back(monkeypatch
     assert [bar.open_time for bar in emitted] == [FIRST_BAR + STEP * 9]
     # Owed, not forgotten — and with nobody to ask, not retried on a timer:
     # the ingester's announcement is what gets it requested.
-    assert ("XAUUSD", "M15") in service._history_owed
-    assert service._vendor_offline is True
-    assert not service._history_wake.is_set()
+    assert ("XAUUSD", "M15") in service.vendor.owed
+    assert service.vendor.offline is True
+    assert not service.vendor.wake.is_set()
 
 
 async def test_a_session_break_costs_one_request_not_one_per_bar(monkeypatch):
@@ -886,7 +886,7 @@ async def test_a_session_break_costs_one_request_not_one_per_bar(monkeypatch):
 async def test_a_provider_with_no_history_to_ask_is_left_exactly_as_it_was(monkeypatch):
     state = redis_state()
     service = history_service(state, ScriptedSource([]))
-    service._backfillers = {}
+    service.vendor.backfillers = {}
     emitted = capture_emits(service, monkeypatch)
 
     await service._handle_closed_bar(candle(9))

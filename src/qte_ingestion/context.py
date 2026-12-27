@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from qte_shared.bus import NatsBus, Subjects
 from qte_shared.cache import RedisState
+from qte_shared.market_data_plan import SymbolFeed
 from qte_shared.state_scope import StateScope
 
 
@@ -23,3 +24,6 @@ class IngestionContext:
     state: RedisState
     subjects: Subjects
     scope: StateScope
+    subscriptions: list[SymbolFeed]
+    #: Symbol to the provider that feeds it.
+    symbol_providers: dict[str, str]
