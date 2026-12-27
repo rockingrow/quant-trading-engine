@@ -1,8 +1,8 @@
 {
-  "strategy": "MT5_GOLD_SCALP",
+  "strategy": "MT5_GOLD_M5_V1",
   "symbol": "OANDA:XAUUSD",
   "timeframe": "5",
-  "timestamp": "2026-04-11 15:05:00",
+  "timestamp": "2026-04-11T15:05:00Z",
   "signal_uxid": "9f2c4b7e18a3d605",
   "position": {
     "action": "TP1",
@@ -11,6 +11,7 @@
     "is_running": true,
     "risk_percent": 3.0,
     "tp1_percent": 50.0,
+    "use_equity_sizing": true,
     "move_sl_to_be": false,
     "is_scale_position": false,
     "scale_strategy": "LOW_RR_TIER",

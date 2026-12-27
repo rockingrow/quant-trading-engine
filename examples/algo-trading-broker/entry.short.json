@@ -1,5 +1,5 @@
 {
-  "strategy": "MT5_GOLD_SCALP",
+  "strategy": "MT5_GOLD_M5_V1",
   "inputs": {},
   "symbol": "OANDA:XAUUSD",
   "position": {
@@ -12,8 +12,8 @@
     "is_running": null,
     "risk_percent": 3.0,
     "tp1_percent": 50.0,
+    "use_equity_sizing": true,
     "move_sl_to_be": false,
-    "use_equity_sizing": false,
     "is_scale_position": false,
     "scale_strategy": "LOW_RR_TIER",
     "scaling": {
@@ -23,7 +23,7 @@
     }
   },
   "timeframe": "5",
-  "timestamp": "2026-04-22T03:25:00",
+  "timestamp": "2026-04-22T03:25:00Z",
   "signal_uxid": "5c1e7a08b6d34f92",
   "indicators": {},
   "token": "secret_token_tu_tradingview"

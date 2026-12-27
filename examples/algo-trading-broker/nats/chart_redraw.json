@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "strategy": "EXAMPLE_GOLD_M15_V1",
+  "symbol": "XAUUSD",
+  "signal_uxid": "9F2C4B7E18A3D605",
+  "action": "TP2",
+  "exit_at": "2026-12-05T18:30:00Z",
+  "exit_price": 2358.5
+}

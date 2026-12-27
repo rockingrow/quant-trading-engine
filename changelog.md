@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The sample messages are the ones the broker and the ingester keep.** The files
+  under `examples/algo-trading-broker/` and `examples/nats/` now match theirs
+  exactly, chart and drill messages included, and a test fails when QTE sends a
+  field no sample shows. No message changed.
 - **QTE's own NATS can run one login per role** (`QTE_NATS__USER=qte`, blank by
   default). The ingester then logs in as `ingester` with
   `QTE_NATS__INGESTER_TOKEN` and may only publish bars and answer history
