@@ -74,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The docs say that no worker is needed.** QTE and the broker are a complete
+  signal service whose signals are read on Telegram, so a signal that no worker
+  takes is a normal outcome. Nothing in the engine changed.
 - **The strategy runner and the ingestion service are split by responsibility.**
   Slot building, the decision path, the gates, the weekend flat and ownership now
   have their own modules in `qte_strategy_engine`, and the candle outbox, vendor
