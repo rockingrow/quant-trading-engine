@@ -282,6 +282,6 @@ async def test_a_refused_entry_gives_its_reservation_back(monkeypatch):
         moment=MOMENT,
     )
 
-    assert runner._entries_in_flight == 0
+    assert runner.admission.entries_in_flight == 0
     await _enter(runner, slot)
     assert len(slot.factory.open_cycles("XAUUSD")) == 1

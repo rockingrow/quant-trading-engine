@@ -75,7 +75,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import math
 import time
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -84,12 +83,10 @@ from uuid import uuid4
 
 from nats.aio.msg import Msg
 
-from qte_shared.bar_gate import BAR_GATE_FLAG, BarGate
 from qte_shared.bus import NatsBus, Subjects
 from qte_shared.cache import RedisState
 from qte_shared.config import AccountSettings, settings
 from qte_shared.db import EventRepository
-from qte_shared.entry_gate import ENTRY_GATE_FLAG, EntryGate
 from qte_shared.instance import container_instance_token
 from qte_shared.logging_setup import get_logger
 from qte_shared.models import (
@@ -116,6 +113,7 @@ from qte_shared.timeframes import (
     bucket_close,
     normalize_timeframe,
 )
+from qte_strategy_engine.admission import AdmissionGate
 from qte_strategy_engine.bracket_watch import BracketWatch
 from qte_strategy_engine.broker_sink import BrokerSink
 from qte_strategy_engine.control_plane import ControlPlane, RunnerIdentity
@@ -135,10 +133,6 @@ from qte_strategy_engine.slot_builder import SlotBuilder
 from qte_strategy_engine.telegram_notify import TelegramLifecycleNotifier
 
 log = get_logger(__name__)
-
-#: Seconds a blocked strategy may be refused from the gate in memory before the
-#: stored one is read again. Only a strategy deciding on ticks asks that often.
-ENTRY_GATE_REREAD_SECONDS = 5.0
 
 #: Seconds between two attempts to read an ownership claim that could not be read.
 OWNERSHIP_REREAD_SECONDS = 1.0
@@ -188,9 +182,6 @@ class StrategyRunner:
             telegram=TelegramLifecycleNotifier(),
             scope=scope,
         )
-        #: An override for this runner alone; without one, :attr:`_account`
-        #: reads the process settings at each decision.
-        self._account_override = account_settings
         self._settings = settings_for_runner or runner_settings
         #: ERROR logs forwarded to the same bot, de-duplicated. Also a no-op
         #: unless QTE_TELEGRAM__LOG_ERRORS_ENABLED is on.
@@ -219,14 +210,6 @@ class StrategyRunner:
         self._ownership_unreadable_since: float | None = None
         self._by_subject: dict[tuple[str, str], list[StrategySlot]] = defaultdict(list)
         self._tasks: list[asyncio.Task[Any]] = []
-        #: Entries past the account ceiling but not yet in any slot's book.
-        #: See :meth:`emit`; without it two pairs closing a bar on the same
-        #: boundary would each read the book before the other had grown.
-        self._entries_in_flight = 0
-        #: The newest bar each pair held when an operator's block last refused it.
-        self._refused_on_bar: dict[tuple[str, str], datetime] = {}
-        #: When the entry gate was last asked of Redis, on the monotonic clock.
-        self._entry_gate_read_at = -math.inf
         self._started_at = datetime.now(UTC)
         self._cleaned = False
 
@@ -236,6 +219,7 @@ class StrategyRunner:
         self.recovery = PositionRecovery(self.context, self, self.delivery, settings=self._settings)
         self.history = HistorySync(self.context, self, settings=self._settings)
         self.bracket_watch = BracketWatch(self.context, self.delivery, settings=self._settings)
+        self.admission = AdmissionGate(self.context, account_settings=account_settings)
         self.slot_builder = SlotBuilder(
             self.context,
             self.history,
@@ -250,11 +234,6 @@ class StrategyRunner:
             self.recovery,
             RunnerIdentity(owner_id=self._owner_id, started_at=self._started_at),
         )
-
-    @property
-    def _account(self) -> AccountSettings:
-        """The account settings, read at each decision rather than held."""
-        return self._account_override or settings.account
 
     # ── The shared context, as attributes ─────────────────────────────
 
@@ -520,6 +499,14 @@ class StrategyRunner:
         self.slots.append(slot)
         self._by_subject[(slot.symbol, slot.timeframe)].append(slot)
 
+    async def refresh_bar_gate(self) -> None:
+        """Re-read the stored gate. A Redis failure keeps the last known one."""
+        await self.admission.refresh_bar_gate()
+
+    async def refresh_entry_gate(self) -> None:
+        """Re-read the stored entry gate. A Redis failure keeps the last known one."""
+        await self.admission.refresh_entry_gate()
+
     async def _restore_state(self) -> None:
         """Refill candle buffers and the open cycle each slot was holding.
 
@@ -637,7 +624,7 @@ class StrategyRunner:
         # After the window was stored and the bar recorded, before the strategy
         # is consulted: a paused pair keeps a window it can trade on the moment
         # it is allowed again. See :mod:`qte_strategy_engine.bar_gate`.
-        if await self._bar_is_gated(slot):
+        if await self.admission.bar_is_gated(slot):
             return
 
         if slot.key in self.delivery.uncertain_pairs or await self.live_delivery_paused():
@@ -711,44 +698,6 @@ class StrategyRunner:
     async def apply_bracket(self, slot: StrategySlot, candle: Candle) -> None:
         """Book the resting-order fills of a bar that joins the window undecided."""
         await self.bracket_watch.apply_bar(slot, candle)
-
-    async def _bar_is_gated(self, slot: StrategySlot) -> bool:
-        """Whether this pair is paused, re-read from Redis for this bar.
-
-        One GET per closed bar per pair, which on an M15 book is a handful an
-        hour — cheap enough to buy the property that matters: a ``/prevent``
-        takes effect on the next bar even if the NATS broadcast was missed.
-        """
-        await self.refresh_bar_gate()
-        if not self._bar_gate.blocks(symbol=slot.symbol, strategy=slot.strategy.name):
-            return False
-        log.info(
-            "Paused: not deciding %s on %s %s (gate: %s)",
-            slot.strategy.name,
-            slot.symbol,
-            slot.timeframe,
-            self._bar_gate.describe(),
-        )
-        return True
-
-    async def refresh_bar_gate(self) -> None:
-        """Re-read the stored gate. A Redis failure keeps the last known one."""
-        try:
-            stored = await self.state.get_flag(BAR_GATE_FLAG, None)
-        except Exception:  # noqa: BLE001 - an unreadable gate keeps the last one
-            log.warning("Could not read the bar gate; keeping %s", self._bar_gate.describe())
-            return
-        self._bar_gate = BarGate.from_payload(stored)
-
-    async def refresh_entry_gate(self) -> None:
-        """Re-read the stored entry gate. A Redis failure keeps the last known one."""
-        self._entry_gate_read_at = time.monotonic()
-        try:
-            stored = await self.state.get_flag(ENTRY_GATE_FLAG, None)
-        except Exception:  # noqa: BLE001 - an unreadable gate keeps the last one
-            log.warning("Could not read the entry gate; keeping %s", self._entry_gate.describe())
-            return
-        self._entry_gate = EntryGate.from_payload(stored)
 
     @staticmethod
     def _strategy_context(slot: StrategySlot, moment: datetime) -> StrategyContext:
@@ -975,121 +924,17 @@ class StrategyRunner:
         # quiet behind a full book.
         await self.check_ownership()
         if intent.action.is_entry:
-            if await self._entry_is_blocked(slot, intent):
+            if await self.admission.entry_is_blocked(slot, intent):
                 return
-            if await self._account_is_full(slot, intent):
+            if await self.admission.account_is_full(slot, intent):
                 return
-            self._entries_in_flight += 1
+            self.admission.entries_in_flight += 1
             try:
                 await self.delivery.emit_intent(slot, intent, fallback_price, moment)
             finally:
-                self._entries_in_flight -= 1
+                self.admission.entries_in_flight -= 1
             return
         await self.delivery.emit_intent(slot, intent, fallback_price, moment)
-
-    async def _entry_is_blocked(self, slot: StrategySlot, intent: SignalIntent) -> bool:
-        """Whether an operator stopped this strategy from opening positions.
-
-        Re-read from Redis for each entry, so ``/entries`` and ``/weekend`` hold
-        from the next one even if the NATS broadcast was missed. A blocked strategy
-        that decides on ticks asks again on every one of them, so its repeats
-        within a bar add no audit row and read Redis every few seconds only.
-        """
-        newest_bar = slot.buffer[-1].open_time if slot.buffer else None
-        is_repeat = newest_bar is not None and self._refused_on_bar.get(slot.key) == newest_bar
-        gate_age = time.monotonic() - self._entry_gate_read_at
-        if (
-            is_repeat
-            and gate_age < ENTRY_GATE_REREAD_SECONDS
-            and self._entry_gate.blocks(slot.strategy.name)
-        ):
-            return True
-        await self.refresh_entry_gate()
-        if not self._entry_gate.blocks(slot.strategy.name):
-            return False
-        if is_repeat:
-            return True
-        if newest_bar is not None:
-            self._refused_on_bar[slot.key] = newest_bar
-        log.warning(
-            "Refused %s for %s %s: an operator stopped new positions (%s)",
-            intent.action.value,
-            slot.strategy.name,
-            slot.symbol,
-            self._entry_gate.describe(),
-        )
-        await self.events.record_event(
-            service=SERVICE_NAME,
-            event="entry_refused_by_operator",
-            level="WARNING",
-            payload={
-                "strategy": slot.strategy.name,
-                "symbol": slot.symbol,
-                "action": intent.action.value,
-                "weekend_mode": self._entry_gate.weekend,
-            },
-        )
-        return True
-
-    async def _account_is_full(self, slot: StrategySlot, intent: SignalIntent) -> bool:
-        """Whether one more position would exceed what the account will hold.
-
-        ``QTE_ACCOUNT__MAX_OPEN_POSITIONS`` is the engine's copy of a limit the
-        broker account enforces across every strategy and symbol *together* —
-        the worker that places the orders counts them all as one budget. Zero,
-        the default, means the engine was never told the number and does not
-        invent one.
-
-        It is a ceiling on the account and not on a pair. A per-pair cap would
-        not help: the pairs in a mapping each stay inside their own book and
-        overrun the account between them.
-
-        The count is this process's own book, summed over every slot in memory
-        — the same source :meth:`PositionRecovery.flush_stale_positions` treats as
-        authoritative, and no database round trip on the trade path. So it
-        counts what *this engine* opened, not what the account holds: a
-        position placed by hand, or an entry the worker refused for some other
-        reason, is invisible here. This keeps the engine inside its own budget;
-        it does not prove the two books equal. Only execution feedback could,
-        and the engine deliberately does not subscribe to it — see
-        ``docs/broker-contract.md``.
-
-        Refused out loud, deliberately. The per-pair cap that used to live
-        upstream of here skipped its bar in silence, which made a book that had
-        quietly stopped trading unreadable in the logs.
-        """
-        ceiling = self._account.max_open_positions
-        if ceiling <= 0:
-            return False
-        held = (
-            sum(len(other.factory.open_cycles(other.symbol)) for other in self.slots)
-            + self._entries_in_flight
-        )
-        if held < ceiling:
-            return False
-        log.warning(
-            "Refused %s for %s %s: the account already holds %d position(s) against a "
-            "ceiling of %d (QTE_ACCOUNT__MAX_OPEN_POSITIONS), counted across every "
-            "strategy and symbol together",
-            intent.action.value,
-            slot.strategy.name,
-            slot.symbol,
-            held,
-            ceiling,
-        )
-        await self.events.record_event(
-            service=SERVICE_NAME,
-            event="entry_refused_account_full",
-            level="WARNING",
-            payload={
-                "strategy": slot.strategy.name,
-                "symbol": slot.symbol,
-                "action": intent.action.value,
-                "open_positions": held,
-                "ceiling": ceiling,
-            },
-        )
-        return True
 
     # ── Shutdown ──────────────────────────────────────────────────────
 
