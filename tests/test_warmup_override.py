@@ -141,7 +141,7 @@ def mapped_runner(monkeypatch, tmp_path):
     from qte_shared.strategies.plugin_loader import LoadedStrategy, StrategyDirectory
 
     monkeypatch.setattr(
-        "qte_strategy_engine.runner.read_strategy_directory",
+        "qte_strategy_engine.slot_builder.read_strategy_directory",
         lambda *args, **kwargs: StrategyDirectory(
             loaded=[LoadedStrategy(name=Edge.name, cls=Edge, source=tmp_path / "edge.py")],
             disabled={},
@@ -171,7 +171,7 @@ def test_the_strategies_table_sets_the_warmup_for_every_symbol(
         ),
     )
 
-    mapped_runner._build_slots()
+    mapped_runner.slot_builder.build()
 
     assert [slot.warmup for slot in mapped_runner.slots] == [25, 25]
     assert all(slot.strategy.warmup == 10 for slot in mapped_runner.slots), (
@@ -201,7 +201,7 @@ def test_a_pair_can_restate_the_warmup_for_one_symbol(mapped_runner, monkeypatch
         ),
     )
 
-    mapped_runner._build_slots()
+    mapped_runner.slot_builder.build()
 
     assert {(slot.symbol, slot.warmup) for slot in mapped_runner.slots} == {
         ("XAUUSD", 25),
@@ -228,7 +228,7 @@ def test_an_unusable_warmup_stops_the_start_and_names_the_pair(
     )
 
     with pytest.raises(ValueError, match="GOLD_M15 on XAUUSD"):
-        mapped_runner._build_slots()
+        mapped_runner.slot_builder.build()
 
 
 # ── Both drivers, one number ──────────────────────────────────────────

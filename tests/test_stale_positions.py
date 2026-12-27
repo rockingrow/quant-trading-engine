@@ -701,7 +701,7 @@ async def test_disabled_strategy_settlement_follows_mapping(monkeypatch, tmp_pat
     monkeypatch.setattr(settings.engine, "mapping_file", mapping_file)
     record_entry_timeframe(runner, RETIRED_UXID)
 
-    runner._build_slots()
+    runner.slot_builder.build()
     await runner.recovery.settle_orphan_positions()
 
     expected_actions = [SignalAction.FLAT] if mapping_state == "retired" else []

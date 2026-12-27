@@ -177,7 +177,7 @@ def build_runner(monkeypatch, candle_store: CandleStore, *, provider: str = "tii
         runner.slots.append(strategy_slot)
         runner._by_subject[("XAUUSD", "M15")].append(strategy_slot)
 
-    monkeypatch.setattr(runner, "_build_slots", build_slots)
+    monkeypatch.setattr(runner.slot_builder, "build", build_slots)
     return runner, strategy_slot, strategy
 
 
