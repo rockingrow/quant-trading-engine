@@ -60,7 +60,11 @@ from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from qte_shared.logging_setup import get_logger
-from qte_shared.strategies.sizing import DYNAMIC_RISK_KEY, MAX_RISK_PERCENT_KEY
+from qte_shared.strategies.sizing import (
+    DYNAMIC_RISK_KEY,
+    MAX_RISK_PERCENT_KEY,
+    RISK_LEVEL_EXPONENT_KEY,
+)
 
 log = get_logger(__name__)
 
@@ -380,7 +384,8 @@ WARMUP_PARAM = "warmup"
 #: switch and ceiling that decided the ``risk_percent`` the payload already
 #: states, and the broker contract stays as ``docs/broker-contract.md`` documents it.
 PORT_ONLY_PARAMS = (
-    frozenset({WARMUP_PARAM, DYNAMIC_RISK_KEY, MAX_RISK_PERCENT_KEY}) | RETIRED_CYCLE_PARAMS
+    frozenset({WARMUP_PARAM, DYNAMIC_RISK_KEY, MAX_RISK_PERCENT_KEY, RISK_LEVEL_EXPONENT_KEY})
+    | RETIRED_CYCLE_PARAMS
 )
 
 

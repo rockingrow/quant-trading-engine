@@ -166,6 +166,11 @@ def lifecycle_event(
         "tp2": position.tp2,
         "tp": position.tp,
         "risk_percent": position.risk_percent,
+        "risk_levels": (
+            {name: level.model_dump() for name, level in position.risk_levels.items()}
+            if position.risk_levels
+            else None
+        ),
         "tp1_percent": position.tp1_percent,
         "move_sl_to_be": position.move_sl_to_be,
         "is_running": position.is_running,
@@ -312,6 +317,27 @@ def _entry_block(event: dict) -> str:
     return "\n".join(lines)
 
 
+def _risk_levels_block(event: dict) -> str:
+    """The entry at every risk level a worker's owner may pick, or ``""``.
+
+    One line each, the pair's default marked. The broker lists them in its private
+    chats too; its public broadcast shows the default alone.
+    """
+    stored = event.get("risk_levels")
+    if not isinstance(stored, dict):
+        return ""
+    lines = []
+    for name, level in sorted(stored.items()):
+        if not isinstance(level, dict):
+            continue
+        fields = (("SL", "sl"), ("TP", "tp"), ("TP1", "tp1"), ("TP2", "tp2"), ("Qty", "quantity"))
+        risk = format_number(level.get("risk_percent"))
+        is_default = level.get("risk_percent") == event.get("risk_percent")
+        mark = " (default)" if is_default else ""
+        lines.append(f"L{escaped(name)} {risk}%{mark} | {_joined_fields(level, fields)}")
+    return "\n".join(["Risk options:", *lines]) if lines else ""
+
+
 def _action_block(event: dict) -> str:
     action = _event_action(event)
     icon = ACTION_ICONS.get(action, DEFAULT_ICON) if action is not None else DEFAULT_ICON
@@ -429,6 +455,20 @@ def _forecast_block(event: dict, max_chars: int) -> str:
 
 
 def format_cycle(record: TelegramCycleRecord, *, audience: str, include_raw: bool = False) -> str:
+    """Render the cycle, with the entry's risk options when the message has room.
+
+    A body over the limit is rejected whole. The options are the part a long cycle
+    can spare: its reader has chosen by then.
+    """
+    body = _render_cycle(record, audience=audience, include_raw=include_raw, risk_options=True)
+    if _telegram_length(boxed(body)) <= MAX_MESSAGE_CHARS:
+        return body
+    return _render_cycle(record, audience=audience, include_raw=include_raw, risk_options=False)
+
+
+def _render_cycle(
+    record: TelegramCycleRecord, *, audience: str, include_raw: bool, risk_options: bool
+) -> str:
     """Render the whole cycle, from its first event to its latest.
 
     Re-rendered in full on every update rather than appended to, because the
@@ -458,6 +498,10 @@ def format_cycle(record: TelegramCycleRecord, *, audience: str, include_raw: boo
     entry_block = _entry_block(entry_event)
     if entry_block:
         position_lines.append(entry_block)
+        position_lines.append(DIVIDER)
+    levels_block = _risk_levels_block(entry_event) if risk_options else ""
+    if levels_block:
+        position_lines.append(levels_block)
         position_lines.append(DIVIDER)
     body = "\n".join(position_lines)
 

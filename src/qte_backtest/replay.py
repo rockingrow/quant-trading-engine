@@ -156,6 +156,8 @@ class BacktestResult:
     dynamic_risk: bool = False
     #: The ceiling on any one entry's ``risk_percent``; ``None`` when uncapped.
     max_risk_percent: float | None = None
+    #: The risk level every entry was traded at; ``None`` for the pair's default.
+    risk_level: int | None = None
     #: The fallback size an entry that could not be risk-sized — no stop, or a
     #: stop on the entry — was filled at. Also what sizes the buy-and-hold
     #: benchmark, rather than comparing one unit of the market against
@@ -213,6 +215,7 @@ class BacktestEngine:
         default_quantity: float = 1.0,
         sizer: PositionSizer | None = None,
         weekend_flat: WeekendFlatPolicy | None = None,
+        risk_level: int | None = None,
     ) -> None:
         self.strategy = strategy
         self.symbol = symbol.upper()
@@ -237,6 +240,7 @@ class BacktestEngine:
             inputs=strategy.params,
             sizer=sizer or PositionSizer.from_settings(strategy.params),
             default_quantity=default_quantity,
+            risk_level=risk_level,
         )
         self.positions: list[SimulatedPosition] = []
         self.signals: list[BrokerSignal] = []
@@ -364,6 +368,7 @@ class BacktestEngine:
             risk_percent=self.factory.sizer.risk_percent,
             dynamic_risk=self.factory.sizer.dynamic_risk,
             max_risk_percent=self.factory.sizer.max_risk_percent,
+            risk_level=self.factory.risk_level,
             quantity=self.default_quantity,
             market=sample_market(frame, warmup, self.timeframe),
         )

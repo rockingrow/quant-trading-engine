@@ -66,6 +66,11 @@ DYNAMIC_RISK_KEY = "dynamic_risk"
 #: at. Unset, it is the pair's own ``risk_percent``: lower only.
 MAX_RISK_PERCENT_KEY = "max_risk_percent"
 
+#: Params key for how far a risk level moves the bracket rather than the size —
+#: see :mod:`qte_shared.strategies.risk_levels`.
+RISK_LEVEL_EXPONENT_KEY = "risk_level_exponent"
+DEFAULT_RISK_LEVEL_EXPONENT = 0.5
+
 
 @dataclass(frozen=True, slots=True)
 class PositionSizer:
@@ -86,6 +91,12 @@ class PositionSizer:
     #: Size each entry at the ``risk_percent`` its intent states, within
     #: :attr:`max_risk_percent`, rather than at :attr:`risk_percent`.
     dynamic_risk: bool = False
+    #: From 0 (a risk level changes the size only) to 1 (the bracket only).
+    level_exponent: float = DEFAULT_RISK_LEVEL_EXPONENT
+    #: Highest risk a risk level is offered at: the account's ceiling. Not
+    #: :attr:`max_risk_percent`, which on a dynamic pair limits what its *strategy*
+    #: may ask for; a level is the choice of the account's owner.
+    level_ceiling: float | None = None
 
     def __post_init__(self) -> None:
         for setting_name in ("capital", "risk_percent", "contract_size"):
@@ -102,6 +113,10 @@ class PositionSizer:
             not isfinite(self.max_risk_percent) or self.max_risk_percent <= 0
         ):
             raise ValueError("max_risk_percent must be finite and positive")
+        if not 0 <= self.level_exponent <= 1:
+            raise ValueError(f"{RISK_LEVEL_EXPONENT_KEY} must be between 0 and 1")
+        if self.level_ceiling is not None and not self.level_ceiling > 0:
+            raise ValueError("level_ceiling must be positive")
         if isinstance(self.precision, bool) or not isinstance(self.precision, int):
             raise ValueError("quantity precision must be an integer")
         if not 0 <= self.precision <= 12:
@@ -150,6 +165,8 @@ class PositionSizer:
                 account_ceiling=account.max_risk_percent or None,
             ),
             dynamic_risk=dynamic_risk,
+            level_exponent=resolve_risk_level_exponent(pair_params),
+            level_ceiling=account.max_risk_percent or None,
         )
 
     # ── The rule ──────────────────────────────────────────────────────
@@ -283,6 +300,17 @@ def resolve_dynamic_risk(params: dict[str, Any] | None) -> bool:
     raise ValueError(f"{DYNAMIC_RISK_KEY} must be true or false, not {switch_value!r}")
 
 
+def resolve_risk_level_exponent(params: dict[str, Any] | None) -> float:
+    """The pair's ``risk_level_exponent``, strict like every key that decides a risk."""
+    stated = (params or {}).get(RISK_LEVEL_EXPONENT_KEY)
+    if stated is None:
+        return DEFAULT_RISK_LEVEL_EXPONENT
+    exponent = _as_float(stated)
+    if exponent is None or not 0 <= exponent <= 1:
+        raise ValueError(f"{RISK_LEVEL_EXPONENT_KEY} must be between 0 and 1, not {stated!r}")
+    return exponent
+
+
 def resolve_risk_ceiling(
     params: dict[str, Any] | None,
     *,
@@ -342,12 +370,15 @@ def _as_float(value: Any) -> float | None:
 
 
 __all__ = [
+    "DEFAULT_RISK_LEVEL_EXPONENT",
     "DYNAMIC_RISK_KEY",
     "EQUITY_SIZING_KEY",
     "MAX_RISK_PERCENT_KEY",
+    "RISK_LEVEL_EXPONENT_KEY",
     "RISK_PERCENT_KEY",
     "PositionSizer",
     "resolve_dynamic_risk",
     "resolve_risk_ceiling",
+    "resolve_risk_level_exponent",
     "resolve_use_equity_sizing",
 ]

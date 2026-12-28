@@ -22,7 +22,8 @@ The factory owns four things a strategy is deliberately not allowed to:
   settled here too — the pair's own, or on a ``dynamic_risk`` pair the one the
   strategy stated, within the ceiling — and written back onto the payload and
   every close of the cycle, so the figure a worker reads is always the one the
-  quantity was sized at.
+  quantity was sized at. Beside that default an entry offers itself at the risk
+  levels 1 to 5 — see :mod:`qte_shared.strategies.risk_levels`.
 * **Timeframe spelling.** QTE says ``M15``; the broker's contract says ``"15"``.
 
 **As many cycles per (strategy, symbol) as the strategy fires.** The factory
@@ -52,9 +53,11 @@ from qte_shared.models import (
     TERMINAL_ACTIONS,
     BrokerSignal,
     OpenPosition,
+    PositionBlock,
     SignalAction,
     new_uxid,
 )
+from qte_shared.strategies.risk_levels import RISK_LEVELS, build_risk_levels
 from qte_shared.strategies.sizing import PositionSizer, resolve_use_equity_sizing
 from qte_shared.strategies.strategy_base import SignalIntent
 from qte_shared.strategies.strategy_settings import PORT_ONLY_PARAMS
@@ -142,7 +145,10 @@ class SignalFactory:
         inputs: dict[str, Any] | None = None,
         sizer: PositionSizer | None = None,
         default_quantity: float | None = None,
+        risk_level: int | None = None,
     ) -> None:
+        if risk_level is not None and risk_level not in RISK_LEVELS:
+            raise ValueError(f"risk_level must be one of {RISK_LEVELS}, not {risk_level!r}")
         self.strategy_name = strategy_name
         self.timeframe = timeframe
         # Explicit tokens remain supported for broker contract fixtures. Live
@@ -165,6 +171,9 @@ class SignalFactory:
         #: Size when sizing inputs are missing. Rejected sizes never fall back.
         #: ``None`` keeps the strategy proposal, subject to the account ceiling.
         self.default_quantity = default_quantity
+        #: Trade every entry at this risk level instead of the pair's default. For
+        #: a replay that measures one; live, the level is the worker's choice.
+        self.risk_level = risk_level
         #: What the pair's configuration says about equity sizing, mirrored
         #: onto every payload. It never changes the number above.
         self.use_equity_sizing = resolve_use_equity_sizing(self.inputs)
@@ -343,13 +352,22 @@ class SignalFactory:
         if intent.use_equity_sizing is None:
             intent.use_equity_sizing = self.use_equity_sizing
 
+        # Set on the block, not carried on the intent: a plugin repository keeps its
+        # own copy of the intent's shape, and the levels are none of its business.
+        position = intent.to_position_block()
+        if intent.action.is_entry:
+            position.risk_levels = build_risk_levels(position, self.sizer)
+            if self.risk_level is not None:
+                self._trade_at_level(intent, position, target_symbol)
+                position = intent.to_position_block()
+
         signal = BrokerSignal(
             strategy=self.strategy_name,
             symbol=target_symbol,
             timeframe=to_broker_timeframe(self.timeframe),
             timestamp=moment,
             signal_uxid=uxid,
-            position=intent.to_position_block(),
+            position=position,
             indicators={**(indicators or {}), **intent.indicators},
             inputs=_without_port_only({**self.inputs, **intent.inputs}),
             token=self.token,
@@ -419,6 +437,18 @@ class SignalFactory:
 
         intent.quantity = sized
         self._pending_scale[symbol] = sized / proposed if proposed else 1.0
+
+    def _trade_at_level(self, intent: SignalIntent, position: PositionBlock, symbol: str) -> None:
+        """Put :attr:`risk_level`'s bracket and size on *intent*."""
+        chosen = (position.risk_levels or {}).get(str(self.risk_level))
+        if chosen is None:
+            raise ValueError(f"Entry for {symbol} cannot be traded at risk level {self.risk_level}")
+        # Closes are rescaled by sent / proposed, so that ratio follows the size.
+        self._pending_scale[symbol] = (
+            self._pending_scale.get(symbol, 1.0) * chosen.quantity / position.quantity
+        )
+        for name in ("price", "quantity", "sl", "tp1", "tp2", "tp", "risk_percent"):
+            setattr(intent, name, getattr(chosen, name))
 
     # ── Closes ────────────────────────────────────────────────────────
 

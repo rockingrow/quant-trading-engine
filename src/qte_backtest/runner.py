@@ -58,6 +58,9 @@ class BacktestRequest:
     #: the mapping table's entry for this pair, then from
     #: ``QTE_ACCOUNT__RISK_PERCENT``.
     risk_percent: float | None = None
+    #: Trade every entry at this risk level (1-5) instead of the pair's default,
+    #: as a worker does whose owner picked it.
+    risk_level: int | None = None
     persist: bool = False
     #: Where to write the machine-readable report. ``None`` skips writing it;
     #: the report object is built either way, because the diagnostics are worth
@@ -148,6 +151,7 @@ async def run_backtest(
             capital=request.starting_equity, contract_size=request.contract_size
         ),
         weekend_flat=weekend_flat,
+        risk_level=request.risk_level,
     )
     result = engine.run(frame)
     report = build_report(result, cost_origin=costs.origin)

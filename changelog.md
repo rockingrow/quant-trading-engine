@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Every entry carries the same trade at risk levels 1 to 5.** The pair's
+  `risk_percent` stays the default and fills the same fields as before; the new
+  `position.risk_levels` holds price, quantity, SL and TP for each level, nearer to
+  the entry below the default and wider above it. A worker takes one when its owner
+  picked it with `/risk` in the broker's bot or in its own `.env`. QTE's Telegram
+  message lists all of them. `risk_level_exponent` in the mapping sets how far the
+  bracket moves (0.5 by default), `QTE_ACCOUNT__MAX_RISK_PERCENT` caps every level,
+  and `qte-backtest run --risk-level N` replays one. Update the workers and the
+  broker first. A worker with `USE_CUSTOM_RISK_PERCENTAGE=true` and a whole
+  `RISK_PERCENTAGE` from 1 to 5 takes that level's SL and TP as soon as this runs.
 - **The sample messages are the ones the broker and the ingester keep.** The files
   under `examples/algo-trading-broker/` and `examples/nats/` now match theirs
   exactly, chart and drill messages included, and a test fails when QTE sends a

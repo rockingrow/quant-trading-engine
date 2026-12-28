@@ -22,7 +22,8 @@ QTE emits the broker's `WebhookPayload` (`broker/schemas/webhook_schema.py`):
     "action": "LONG",
     "price": 2334.5, "quantity": 0.01,
     "sl": 2329.5, "tp1": 2340.0, "tp2": 2345.0,
-    "risk_percent": 3.0, "tp1_percent": 50.0, "move_sl_to_be": false,
+    "risk_percent": 3.0, "risk_levels": { "1": { … }, … "5": { … } },
+    "tp1_percent": 50.0, "move_sl_to_be": false,
     "use_equity_sizing": false,
     "is_running": null, "is_scale_position": false,
     "scale_strategy": null, "scaling": null
@@ -128,6 +129,39 @@ dynamic pair so is one that is not positive. It is not sized at a default
 instead. Neither key reaches the payload's `inputs`, even when a strategy echoes
 its params there. A worker that sizes from `risk_percent` itself, and not from
 `quantity`, therefore lands on the same size QTE computed.
+
+### Risk levels
+
+The pair's `risk_percent` is the book's default. Every entry also offers itself at
+the levels 1 to 5, where level N risks N percent, for a worker whose owner picked
+one (`/risk` in the broker's bot, or the worker's own `.env`):
+
+```json
+"price": 2334.5, "quantity": 6.0, "sl": 2329.5, "tp": 2345.0, "risk_percent": 3.0,
+"risk_levels": {
+  "1": { "price": 2334.5, "quantity": 3.4638, "sl": 2331.613, "tp": 2340.562, "risk_percent": 1.0 },
+  "5": { "price": 2334.5, "quantity": 7.7459, "sl": 2328.045, "tp": 2348.055, "risk_percent": 5.0 }
+}
+```
+
+- The distances to the stop and to every target are the default's times
+  `(level / default) ^ risk_level_exponent`, so the reward-to-risk ratio stays. The
+  exponent is a mapping key of the pair, from `0` (only the size changes) to `1`
+  (only the bracket does); `0.5` when omitted. It does not reach `inputs`.
+- `quantity` is the rule above at the level's risk and stop.
+- `price` is the same on every level: workers fill at market.
+- A level equal to the default repeats it exactly. A level above
+  `QTE_ACCOUNT__MAX_RISK_PERCENT` is offered at that ceiling. One whose size is
+  below a step, or whose bracket collapses onto the entry, is left out.
+- `risk_levels` is `null` on a close, and on an entry that has no stop to size from.
+- **QTE follows the default bracket only.** When the default stop or target is hit,
+  QTE closes the cycle and sends no further exit, so a worker on a wider level has
+  from then on only the stop and target resting on its platform. On a narrower level
+  a later exit finds nothing left to close.
+
+A level is another bracket, not the tested trade with less money on it. Measure one
+with `qte-backtest run --risk-level N`. That run is an approximation: its strategy
+sees the level's fills, while live it sees the default's.
 
 The capital is **fixed** — it does not compound as the account moves. Sizing off
 running equity would make a backtest's later trades depend on its own earlier

@@ -69,8 +69,8 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 #: fixed-count downsampling of them. A reader that fed ``t`` to a date parser
 #: would get a number it cannot parse, which is what a major bump is for.
 #:
-#: Two sets of keys have been added since, and neither bumped this constant,
-#: because both are purely additive — every 1.0 key is still there with the
+#: Three sets of keys have been added since, and neither bumped this constant,
+#: because all are purely additive — every 1.0 key is still there with the
 #: same meaning, so a reader written against 1.0 is still correct:
 #:
 #: * the ``costs`` block also states ``profile``, ``profile_file`` and
@@ -79,7 +79,9 @@ load_dotenv(REPO_ROOT / ".env", override=False)
 #: * every trade states the ``risk_percent`` it was sized at, and the ``run``
 #:   block says whether the pair sized per entry (``dynamic_risk``) and under
 #:   which ceiling (``max_risk_percent``). ``run.risk_percent`` keeps its
-#:   meaning as the pair's base risk.
+#:   meaning as the pair's base risk;
+#: * the ``run`` block states the ``risk_level`` every entry was traded at, or
+#:   ``null`` for the pair's default.
 #:
 #: So a consumer must read this as a floor, not an inventory: a key it does not
 #: know may be present, and a key it needs may be absent on an older report.

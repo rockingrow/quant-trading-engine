@@ -20,7 +20,7 @@ from qte_shared import emoji_constants
 from qte_shared.cache import RedisState
 from qte_shared.config import settings
 from qte_shared.forecasts import ForecastResult, ForecastState, ForecastTrigger
-from qte_shared.models import BrokerSignal, PositionBlock, SignalAction
+from qte_shared.models import BrokerSignal, PositionBlock, RiskLevel, SignalAction
 from qte_shared.notifications.telegram_sink import (
     ChatTarget,
     EditOutcome,
@@ -806,3 +806,46 @@ def test_forecasts_are_attached_only_when_asked_for(configured_chats, monkeypatc
     assert TelegramLifecycleNotifier(sink=FakeSink(), cycles=FakeCycles())._forecasts is None
     monkeypatch.setattr(settings.telegram, "attach_forecasts", True)
     assert TelegramLifecycleNotifier(sink=FakeSink(), cycles=FakeCycles())._forecasts is not None
+
+
+# ── Risk options ──────────────────────────────────────────────────────────
+
+
+def _levels_record(action_count: int = 0) -> TelegramCycleRecord:
+    signal = build_signal(SignalAction.LONG, sl=2330.0, tp=2360.0)
+    signal.position.risk_levels = {
+        "1": RiskLevel(price=2340.0, quantity=0.05, sl=2330.0, tp=2360.0, risk_percent=1.0),
+        "2": RiskLevel(price=2340.0, quantity=0.0707, sl=2325.9, tp=2368.3, risk_percent=2.0),
+    }
+    partial = queued_event(
+        build_signal(SignalAction.TP1), delivery_status="failed", detail="x" * 400
+    )
+    record = TelegramCycleRecord(
+        strategy=signal.strategy, symbol=signal.symbol, signal_uxid=signal.signal_uxid
+    )
+    record.events = [queued_event(signal), *[partial] * action_count]
+    return record
+
+
+@pytest.mark.parametrize("audience", [BROADCAST_AUDIENCE, PRIVATE_AUDIENCE])
+def test_the_entry_lists_every_risk_option_and_marks_the_default(audience):
+    body = format_cycle(_levels_record(), audience=audience)
+    assert "L1 1% (default) | SL: 2330 | TP: 2360 | Qty: 0.05" in body
+    assert "L2 2% | SL: 2325.9 | TP: 2368.3 | Qty: 0.0707" in body
+
+
+def test_an_entry_without_levels_has_no_empty_list():
+    record = _levels_record()
+    record.events[0].pop("risk_levels")  # as an older build stored it
+    assert "Risk options" not in format_cycle(record, audience=BROADCAST_AUDIENCE)
+
+
+def test_a_message_that_would_not_fit_drops_the_risk_options_first():
+    record = _levels_record(12)
+    record.events[0]["risk_levels"] = {
+        str(level): {"risk_percent": level, "sl": 1.0, "tp": 2.0, "quantity": "9" * 200}
+        for level in range(1, 9)
+    }
+    assert "Risk options" in format_cycle(_levels_record(2), audience=BROADCAST_AUDIENCE)
+    body = format_cycle(record, audience=BROADCAST_AUDIENCE)
+    assert "Risk options" not in body and "NOT DELIVERED" in body

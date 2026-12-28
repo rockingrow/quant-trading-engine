@@ -23,6 +23,7 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | Intent to broker payload | `src/qte_shared/strategies/signal_factory.py` |
 | Signal records without the broker credential, and where delivery adds it | `src/qte_shared/strategies/signal_serialization.py` |
 | Position sizing and account risk | `src/qte_shared/strategies/sizing.py` |
+| The same entry at risk levels 1 to 5 | `src/qte_shared/strategies/risk_levels.py` |
 | Indicators (pure, arrays in and out) | `src/qte_shared/indicators.py` |
 | Timeframes, candle buckets, symbol markets | `src/qte_shared/{timeframes,symbols}.py` |
 | Settings and `QTE_*` environment variables | `src/qte_shared/config.py`, each service's `settings.py`, `.env.example` |

@@ -167,6 +167,20 @@ class Scaling(BaseModel):
     quantity: float | None = None
 
 
+class RiskLevel(BaseModel):
+    """One entry at another risk — see :mod:`qte_shared.strategies.risk_levels`."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    price: float
+    quantity: float
+    sl: float
+    tp1: float | None = None
+    tp2: float | None = None
+    tp: float | None = None
+    risk_percent: float
+
+
 class PositionBlock(BaseModel):
     """The ``position`` block of a broker webhook payload.
 
@@ -191,6 +205,9 @@ class PositionBlock(BaseModel):
     #: The broker rests it as it rests ``tp2``; the trade's exit is ``TP``.
     tp: float | None = None
     risk_percent: float | None = None
+    #: The same entry at the risks ``"1"`` to ``"5"`` (percent), for a worker whose
+    #: owner picked one. Entries only; the fields above are the pair's default.
+    risk_levels: dict[str, RiskLevel] | None = None
     tp1_percent: float | None = None
     move_sl_to_be: bool | None = None
     #: Mirrors ``inputs.use_equity_sizing`` so the broker sees the pair's
