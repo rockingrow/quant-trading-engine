@@ -22,6 +22,11 @@ Quantity: 0.05 | Risk: 1%
 SL: 2330 | TP1: 2350 | TP2: 2360
 2026-10-08 12:00:00 UTC
 -----------
+Risk options:
+L1 1% (default) | SL: 2330 | TP1: 2350 | TP2: 2360 | Qty: 0.05
+L2 2% | SL: 2325.858 | TP1: 2354.142 | TP2: 2368.284 | Qty: 0.0707
+…
+-----------
 Actions:
 -----------
 🎯 TP1
@@ -29,6 +34,11 @@ Price: 2350 | Quantity: 0.025
 2026-10-08 12:30:00 UTC
 -----------
 ```
+
+*Risk options* lists the entry at every [risk level](broker-contract.md#risk-levels)
+a worker's owner may pick. The broker lists them in its private chats too; its
+public broadcast shows the default alone. A cycle
+too long for one Telegram message drops this list first.
 
 A single-target entry (`tp`) shows `SL: 2330 | TP: 2360` instead, and its
 close is a `🚀 TP` action that flips the header to `CLOSED`.

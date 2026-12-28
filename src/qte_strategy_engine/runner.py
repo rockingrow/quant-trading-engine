@@ -124,6 +124,7 @@ from qte_strategy_engine.slot import StrategySlot
 from qte_strategy_engine.slot_builder import SlotBuilder
 from qte_strategy_engine.telegram_notify import TelegramLifecycleNotifier
 from qte_strategy_engine.weekend_sweep import WeekendSweep
+from qte_strategy_engine.wider_levels import WiderLevelWatch
 
 log = get_logger(__name__)
 
@@ -195,12 +196,16 @@ class StrategyRunner:
         self.delivery = DeliveryPipeline(self.context, self, settings=self._settings)
         self.recovery = PositionRecovery(self.context, self, self.delivery, settings=self._settings)
         self.history = HistorySync(self.context, self, settings=self._settings)
-        self.bracket_watch = BracketWatch(self.context, self.delivery, settings=self._settings)
+        self.wider_levels = WiderLevelWatch(self.context, self.recovery, settings=self._settings)
+        self.bracket_watch = BracketWatch(
+            self.context, self.delivery, self.wider_levels, settings=self._settings
+        )
         self.admission = AdmissionGate(self.context, account_settings=account_settings)
         self.weekend = WeekendSweep(
             self.context,
             self,
             self.delivery,
+            self.wider_levels,
             settings_for_runner=self._settings,
             market_zone=self._market_zone,
         )
@@ -226,6 +231,7 @@ class StrategyRunner:
             self,
             self.delivery,
             self.recovery,
+            self.wider_levels,
             RunnerIdentity(owner_id=self.ownership.owner_id, started_at=self._started_at),
         )
 
@@ -395,6 +401,8 @@ class StrategyRunner:
             if restored_ids and self.bracket_watch.enabled:
                 staged_at = await self.signals.entry_staged_at(restored_ids)
                 await self.bracket_watch.walk_restored(strategy_slot, staged_at)
+            if self.bracket_watch.enabled:
+                await self.wider_levels.restore(strategy_slot)
             log.info(
                 "Warm-up %s/%s %s: %d/%d candles from Redis",
                 strategy_slot.strategy.name,

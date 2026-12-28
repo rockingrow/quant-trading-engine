@@ -33,6 +33,7 @@ from qte_strategy_engine.delivery import DeliveryPipeline
 from qte_strategy_engine.recovery import PositionRecovery
 from qte_strategy_engine.runner_context import SERVICE_NAME, RunnerContext, RunnerHooks
 from qte_strategy_engine.slot import StrategySlot
+from qte_strategy_engine.wider_levels import WiderLevelWatch
 
 log = get_logger(__name__)
 
@@ -54,12 +55,14 @@ class ControlPlane:
         hooks: RunnerHooks,
         delivery: DeliveryPipeline,
         recovery: PositionRecovery,
+        wider_levels: WiderLevelWatch,
         identity: RunnerIdentity,
     ) -> None:
         self._context = context
         self._hooks = hooks
         self._delivery = delivery
         self._recovery = recovery
+        self._wider_levels = wider_levels
         self._identity = identity
         self._router = ControlRouter(SERVICE_NAME)
         self._router.register("set_shadow_mode", self._on_shadow_mode_changed)
@@ -230,6 +233,7 @@ class ControlPlane:
                 # is empty: what is unknown may be an entry the broker did take.
                 if (
                     not slot.factory.open_cycles(slot.symbol)
+                    and not self._wider_levels.cycles(slot)
                     and slot.key not in self._delivery.uncertain_pairs
                 ):
                     continue
@@ -267,6 +271,17 @@ class ControlPlane:
                         refused.append({**record, "reason": "the close was not delivered"})
                     else:
                         closed.append(record)
+                # Closed in this book, but a worker on a wider risk level may hold it.
+                for uxid, failure in (await self._wider_levels.flatten(slot, moment)).items():
+                    record = {
+                        "strategy": slot.strategy.name,
+                        "symbol": slot.symbol,
+                        "signal_uxid": uxid,
+                    }
+                    if failure is None:
+                        closed.append(record)
+                    else:
+                        refused.append({**record, "reason": failure})
 
         for position in await self._recovery.orphan_positions(everything, symbol, strategy):
             record = {

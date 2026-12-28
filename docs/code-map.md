@@ -23,6 +23,7 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | Intent to broker payload | `src/qte_shared/strategies/signal_factory.py` |
 | Signal records without the broker credential, and where delivery adds it | `src/qte_shared/strategies/signal_serialization.py` |
 | Position sizing and account risk | `src/qte_shared/strategies/sizing.py` |
+| The same entry at risk levels 1 to 5 | `src/qte_shared/strategies/risk_levels.py` |
 | Indicators (pure, arrays in and out) | `src/qte_shared/indicators.py` |
 | Timeframes, candle buckets, symbol markets | `src/qte_shared/{timeframes,symbols}.py` |
 | Settings and `QTE_*` environment variables | `src/qte_shared/config.py`, each service's `settings.py`, `.env.example` |
@@ -71,6 +72,7 @@ decision: `rg -n '^## ' docs/architecture.md`.
 | The runner's collaborators: the signal outbox, restore/stale/orphan, warm-up and catch-up, the control plane; what they share | `src/qte_strategy_engine/{delivery,recovery,history_sync,control_plane,runner_context,slot}.py`, `tests/test_runner_collaborators.py` |
 | Open positions across a restart: settling Redis against Postgres, the periodic book check (`QTE_RUNNER__BOOK_CHECK_INTERVAL`), what the strategy is told (`open_positions`, `recent_exits`) | `src/qte_strategy_engine/recovery.py`, `src/qte_strategy_engine/db/repository.py`, `src/qte_shared/strategies/strategy_base.py`, `tests/test_book_restore.py` |
 | The broker's resting stop/target fills, inferred from closed bars and booked without sending (`bracket_filled`, `QTE_RUNNER__BRACKET_WATCH`) | `src/qte_shared/strategies/brackets.py`, `src/qte_strategy_engine/bracket_watch.py`, `tests/test_{brackets,bracket_watch}.py` |
+| Cycles the book closed while a worker on a wider risk level may hold them (`wider_levels_filled`) | `src/qte_strategy_engine/wider_levels.py`, `tests/test_wider_levels.py` |
 | Outbox statuses and the transitions `mark_delivery` allows | `src/qte_strategy_engine/delivery_status.py`, `tests/test_delivery_status.py` |
 | `make status` / `qte-control status`: read-only probes of Redis, Postgres, NATS, runner, ingestion, forecast service, MT5 ingester, broker | `src/qte_strategy_engine/connectivity.py`, `tests/test_connectivity.py` |
 | `make demo-signal` / `qte-control demo-signal`: one open cycle per mounted strategy on the broker's demo subject (Telegram only, never a worker) | `src/qte_strategy_engine/demo_signal.py`, `tests/test_demo_signal.py` |

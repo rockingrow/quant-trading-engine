@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -16,6 +16,7 @@ from qte_shared.db.models import EngineEvent
 from qte_shared.db.session import Database, get_database
 from qte_shared.logging_setup import get_logger
 from qte_shared.models import TERMINAL_ACTIONS, BrokerSignal, OpenPosition, SignalAction
+from qte_shared.strategies.risk_levels import widest_bracket
 from qte_shared.strategies.signal_serialization import signal_record
 from qte_shared.strategies.strategy_base import EndedCycle
 from qte_strategy_engine.db.models import (
@@ -31,6 +32,9 @@ OUTBOX_CONTEXT_KEY = "__qte_outbox__"
 #: The engine event :mod:`qte_strategy_engine.bracket_watch` writes for each
 #: fill it books — the only record of a close QTE did not send.
 BRACKET_FILLED_EVENT = "bracket_filled"
+#: Written by :mod:`qte_strategy_engine.wider_levels` once the widest risk level of
+#: such a cycle has filled too, and no worker can hold it any more.
+WIDER_LEVELS_FILLED_EVENT = "wider_levels_filled"
 
 #: Final statuses of a signal that took effect, live or on the paper book.
 _DELIVERED = (DeliveryStatus.SENT.value, DeliveryStatus.SHADOW.value)
@@ -319,6 +323,55 @@ class SignalRepository:
             filled = (await session.execute(fills)).scalars().all()
         return {*closed, *filled}
 
+    async def wider_level_cycles(self, strategy: str, symbol: str) -> list[OpenPosition]:
+        """The pair's cycles a worker on a wider risk level may still hold, oldest first.
+
+        Each ended in the book by its own bracket, offered a wider one, and has had
+        neither a close sent nor that wider bracket filled since. Rebuilt from the
+        entry that was sent; ``bracket_checked_through`` is the bar that filled it.
+        Raises when the tables cannot be read.
+        """
+        fill_uxid = EngineEvent.payload["signal_uxid"].astext
+        fills = select(fill_uxid, EngineEvent.payload["bar_open_time"].astext).where(
+            EngineEvent.namespace == self._namespace,
+            EngineEvent.event == BRACKET_FILLED_EVENT,
+            EngineEvent.payload["strategy"].astext == strategy,
+            EngineEvent.payload["symbol"].astext == symbol.upper(),
+            EngineEvent.payload["terminal"].astext == "true",
+        )
+        settled = select(fill_uxid).where(
+            EngineEvent.namespace == self._namespace,
+            EngineEvent.event == WIDER_LEVELS_FILLED_EVENT,
+            # A NULL in the list would make NOT IN exclude every cycle.
+            fill_uxid.is_not(None),
+        )
+        closed = select(SignalAudit.signal_uxid).where(
+            SignalAudit.namespace == self._namespace,
+            SignalAudit.action.in_(_TERMINAL_ACTIONS),
+            SignalAudit.delivery_status.in_(_DELIVERED),
+        )
+        entries = (
+            select(SignalAudit.payload)
+            .where(
+                SignalAudit.namespace == self._namespace,
+                SignalAudit.strategy == strategy,
+                SignalAudit.symbol == symbol.upper(),
+                SignalAudit.action.in_(_ENTRY_ACTIONS),
+                SignalAudit.delivery_status.in_(_DELIVERED),
+                SignalAudit.payload["payload"]["position"]["risk_levels"].astext.is_not(None),
+                SignalAudit.signal_uxid.in_(fills.with_only_columns(fill_uxid)),
+                SignalAudit.signal_uxid.not_in(settled),
+                SignalAudit.signal_uxid.not_in(closed),
+            )
+            .order_by(SignalAudit.created_at.asc())
+        )
+        async with self._db.session() as session:
+            records = (await session.execute(entries)).scalars().all()
+            if not records:
+                return []
+            filled_on = {uxid: opened for uxid, opened in (await session.execute(fills)).all()}
+        return _as_wider_level_cycles(records, filled_on, namespace=self._namespace)
+
     async def recent_exits(
         self, strategy: str, symbol: str, *, since: datetime
     ) -> list[EndedCycle]:
@@ -329,6 +382,13 @@ class SignalRepository:
         broker's resting bracket an event; each is dated by the close of the bar
         it was decided or inferred on. Raises when the tables cannot be read.
         """
+        bracket_uxid = EngineEvent.payload["signal_uxid"].astext
+        bracket_ended = select(bracket_uxid).where(
+            EngineEvent.namespace == self._namespace,
+            EngineEvent.event == BRACKET_FILLED_EVENT,
+            EngineEvent.payload["terminal"].astext == "true",
+            bracket_uxid.is_not(None),
+        )
         closes = (
             select(SignalAudit.signal_uxid, SignalAudit.action, SignalAudit.signal_time)
             .where(
@@ -338,6 +398,9 @@ class SignalRepository:
                 SignalAudit.action.not_in(_ENTRY_ACTIONS),
                 SignalAudit.delivery_status.in_(_DELIVERED),
                 SignalAudit.signal_time >= since,
+                # A cycle its own bracket ended may still get a FLAT for the workers
+                # on a wider risk level. For the strategy it ended with the fill.
+                SignalAudit.signal_uxid.not_in(bracket_ended),
             )
             .order_by(SignalAudit.created_at.asc())
         )
@@ -703,8 +766,8 @@ def _as_closed_cycle(
     """Fold one cycle's rows, oldest first, into the row a table prints.
 
     *fills* are the cycle's ``bracket_filled`` payloads, oldest first. A
-    terminal one is the close: once the runner books it the cycle is gone, so
-    no row QTE sent can follow it.
+    terminal one is the close: once the runner books it the cycle is gone. A
+    ``FLAT`` sent after it was for the workers on a wider risk level.
     """
     entry = next((row for row in rows if row.action in {"LONG", "SHORT"}), rows[0])
     closing = rows[-1]
@@ -733,6 +796,38 @@ def _as_closed_cycle(
         quantity=entry.quantity,
         actions=len(rows) + len(fills),
     )
+
+
+def _as_wider_level_cycles(
+    records: Sequence[dict], filled_on: Mapping[str, str], *, namespace: str
+) -> list[OpenPosition]:
+    """The stored entries as cycles, minus those no level of which was wider."""
+    cycles = []
+    for record in records:
+        try:
+            signal = BrokerSignal.model_validate(record["payload"])
+            checked_through = datetime.fromisoformat(filled_on[signal.signal_uxid])
+        except (KeyError, TypeError, ValueError) as unreadable:
+            log.error("Skipped an unreadable entry with risk levels: %r", unreadable)
+            continue
+        widest = widest_bracket(signal.position)
+        if widest.sl is None:
+            continue
+        cycles.append(
+            OpenPosition(
+                state_namespace=namespace,
+                signal_uxid=signal.signal_uxid,
+                strategy=signal.strategy,
+                symbol=signal.symbol.upper(),
+                action=signal.position.action,
+                opened_at=signal.timestamp,
+                price=signal.position.price,
+                widest_sl=widest.sl,
+                widest_tp=widest.target,
+                bracket_checked_through=checked_through,
+            )
+        )
+    return cycles
 
 
 def _as_ended_cycles(

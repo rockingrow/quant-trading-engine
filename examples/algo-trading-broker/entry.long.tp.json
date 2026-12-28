@@ -11,6 +11,13 @@
     "sl": 2329.50,
     "tp": 2345.00,
     "risk_percent": 3.0,
+    "risk_levels": {
+      "1": {"price": 2334.5, "quantity": 3.4638, "sl": 2331.613, "tp": 2340.562, "risk_percent": 1.0},
+      "2": {"price": 2334.5, "quantity": 4.8995, "sl": 2330.418, "tp": 2343.073, "risk_percent": 2.0},
+      "3": {"price": 2334.5, "quantity": 6.0, "sl": 2329.5, "tp": 2345.0, "risk_percent": 3.0},
+      "4": {"price": 2334.5, "quantity": 6.9276, "sl": 2328.726, "tp": 2346.624, "risk_percent": 4.0},
+      "5": {"price": 2334.5, "quantity": 7.7459, "sl": 2328.045, "tp": 2348.055, "risk_percent": 5.0}
+    },
     "use_equity_sizing": false,
     "is_scale_position": false
   },

@@ -16,6 +16,7 @@ from qte_strategy_engine.delivery import DeliveryPipeline
 from qte_strategy_engine.runner_context import RunnerContext, RunnerHooks
 from qte_strategy_engine.settings import RunnerSettings
 from qte_strategy_engine.slot import StrategySlot
+from qte_strategy_engine.wider_levels import WiderLevelWatch
 
 log = get_logger(__name__)
 
@@ -28,6 +29,7 @@ class WeekendSweep:
         context: RunnerContext,
         hooks: RunnerHooks,
         delivery: DeliveryPipeline,
+        wider_levels: WiderLevelWatch,
         *,
         settings_for_runner: RunnerSettings,
         market_zone: ZoneInfo,
@@ -35,11 +37,16 @@ class WeekendSweep:
         self._context = context
         self._hooks = hooks
         self.delivery = delivery
+        self._wider_levels = wider_levels
         self._settings = settings_for_runner
         self._market_zone = market_zone
 
     async def flatten(self, slot: StrategySlot, price: float, moment: datetime) -> None:
-        """Close whatever is open on *slot*, because its market is shutting."""
+        """Close whatever is open on *slot*, because its market is shutting.
+
+        Then what only a worker on a wider risk level may still hold: the book closed
+        it, but the gap is that worker's too.
+        """
         for uxid in slot.factory.open_cycles(slot.symbol):
             log.warning(
                 "Weekend flat: closing %s on %s uxid=%s at %s — window %s (%s)",
@@ -51,6 +58,7 @@ class WeekendSweep:
                 self._market_zone.key,
             )
             await self._hooks.flatten_cycle(slot, uxid, price, moment, reason="WEEKEND_FLAT")
+        await self._wider_levels.flatten(slot, moment)
 
     async def run_sweep_loop(self) -> None:
         """Flatten a shut market even when no candle closes to prompt it.

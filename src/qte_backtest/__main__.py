@@ -23,6 +23,7 @@ from qte_shared.interfaces.market_data import Capability
 from qte_shared.logging_setup import configure_logging, get_logger
 from qte_shared.market_data_plan import SymbolFeed
 from qte_shared.providers import create_provider
+from qte_shared.strategies.risk_levels import RISK_LEVELS
 
 log = get_logger(__name__)
 
@@ -128,6 +129,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Percent of --equity risked per entry. Defaults to this pair's "
         "risk_percent in config/strategies_mapping.toml, then QTE_ACCOUNT__RISK_PERCENT",
+    )
+    run.add_argument(
+        "--risk-level",
+        type=int,
+        choices=RISK_LEVELS,
+        default=None,
+        help="Trade every entry at this risk level instead of the pair's default: "
+        "another stop, targets and size, as a worker with that level does. An entry "
+        "too small for the level at --equity counts as rejected. The strategy sees "
+        "the level's fills, where live it sees the default's",
     )
     run.add_argument("--persist", action="store_true", help="Write the run into Postgres")
     run.add_argument(
@@ -309,6 +320,7 @@ async def _run(args: argparse.Namespace) -> None:
             quantity=args.quantity,
             starting_equity=args.equity,
             risk_percent=args.risk_percent,
+            risk_level=args.risk_level,
             persist=args.persist,
             report_dir=report_dir,
             report_formats=_report_formats(args),

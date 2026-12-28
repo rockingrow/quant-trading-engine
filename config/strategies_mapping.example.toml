@@ -46,6 +46,10 @@ use_equity_sizing = false
 # this. Applies to the backtest too.
 #dynamic_risk = true
 #max_risk_percent = 4.0
+# Read by the engine, not the strategy: how far a risk level (1-5, picked by a
+# worker's owner) moves the stop and targets away from this pair's own, from 0
+# (only the size changes) to 1 (only the bracket does). 0.5 when omitted.
+#risk_level_exponent = 0.5
 # Read by the engine, not the strategy: whether the weekend window the strategy's
 # repository declares (settings.py) is enforced. Omit it to keep the repository's
 # declared default; true on a strategy that declares no window stops the pair

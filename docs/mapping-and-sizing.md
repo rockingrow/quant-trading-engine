@@ -96,6 +96,11 @@ its strategy states on each entry instead, never above the pair's
 `max_risk_percent` (unset, the pair's own `risk_percent`) or the account
 ceiling — see [the broker contract, *Sizing*](broker-contract.md#sizing).
 
+Every entry also offers itself at the risk levels 1 to 5 for workers whose owner
+picked one; the pair's `risk_percent` is the default. `risk_level_exponent` (0 to 1,
+default 0.5) sets how far a level moves the stop and targets rather than the size —
+see [the broker contract, *Risk levels*](broker-contract.md#risk-levels).
+
 Those three costs are the *last* layer: one spread for the whole engine is
 wrong as soon as a second symbol is replayed, so state them per symbol in
 `config/costs.toml` instead — see [the cost profiles](backtesting.md#cost-profiles).
