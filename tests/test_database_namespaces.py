@@ -213,3 +213,6 @@ async def test_the_cycles_a_wider_risk_level_may_hold_are_read_from_the_audit_tr
     assert (found.signal_uxid, found.widest_sl, found.widest_tp) == (listed, 1980.0, 2060.0)
     assert found.bracket_checked_through.isoformat() == bar_open
     assert await signals.wider_level_cycles("ANOTHER", "XAUUSD") == []
+    assert [each.signal_uxid for each in await signals.wider_level_cycles()] == [listed]
+    assert await signals.newest_close_status(flattened) == "sent"
+    assert await signals.newest_close_status(listed) is None

@@ -117,8 +117,16 @@ class RecordingSignals:
     async def recent_exits(self, strategy, symbol, *, since):
         return []
 
-    async def wider_level_cycles(self, strategy, symbol):
+    async def wider_level_cycles(self, strategy=None, symbol=None):
         return []
+
+    async def newest_close_status(self, signal_uxid):
+        closes = [
+            metadata["delivery_status"]
+            for signal, metadata in self.rows
+            if signal.signal_uxid == signal_uxid and signal.position.action in TERMINAL_ACTIONS
+        ]
+        return closes[-1] if closes else None
 
     @staticmethod
     def recovery_context(row):
@@ -419,9 +427,13 @@ class RecordingTelegram:
 
     def __init__(self) -> None:
         self.noted = []
+        self.drawn = []
 
-    def note_signal(self, signal, *, delivery_id, delivery_status, transport, detail=None):
+    def note_signal(
+        self, signal, *, delivery_id, delivery_status, transport, detail=None, draw_chart=True
+    ):
         self.noted.append((signal.position.action, delivery_status, delivery_id, detail))
+        self.drawn.append(draw_chart)
 
 
 async def test_every_delivered_action_is_handed_to_the_telegram_notifier():

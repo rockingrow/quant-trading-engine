@@ -417,8 +417,9 @@ async def test_history_orders_a_bracket_close_by_its_fill_on_postgres():
     assert (cycles, total) == ([], 0)
     page = database.statements[-1]
     assert "engine_events.payload ->> " in page
-    assert "greatest(max(signals.created_at), max(anon_1.filled_at))" in page
-    assert "ORDER BY greatest(" in page
+    # The fill that ended a cycle dates it, not a FLAT sent later for wider levels.
+    order = page.split("ORDER BY ")[1]
+    assert order.startswith("coalesce(max(anon_1.ended_at), greatest(max(signals.created_at)")
 
 
 async def test_a_window_arriving_after_start_still_skips_a_legacy_entry_bar():

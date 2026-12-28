@@ -219,11 +219,13 @@ class ControlPlane:
         closed: list[dict[str, str]] = []
         refused: list[dict[str, str]] = []
         moment = datetime.now(UTC)
+
         # Pairs known to hold something go first, so that waiting on a busy pair
         # that holds nothing never delays a close.
-        for slot in sorted(
-            self._context.slots, key=lambda each: not each.factory.open_cycles(each.symbol)
-        ):
+        def holds_nothing(slot: StrategySlot) -> bool:
+            return not (slot.factory.open_cycles(slot.symbol) or self._wider_levels.cycles(slot))
+
+        for slot in sorted(self._context.slots, key=holds_nothing):
             if not everything and slot.symbol != symbol and slot.strategy.name != strategy:
                 continue
             # The lock first: an entry still being delivered is in no book yet, and
@@ -231,11 +233,7 @@ class ControlPlane:
             async with slot.lock:
                 # A pair with an unreconciled delivery is reported even when its book
                 # is empty: what is unknown may be an entry the broker did take.
-                if (
-                    not slot.factory.open_cycles(slot.symbol)
-                    and not self._wider_levels.cycles(slot)
-                    and slot.key not in self._delivery.uncertain_pairs
-                ):
+                if holds_nothing(slot) and slot.key not in self._delivery.uncertain_pairs:
                     continue
                 refusal = _flat_refusal(
                     slot,
@@ -283,13 +281,17 @@ class ControlPlane:
                     else:
                         refused.append({**record, "reason": failure})
 
-        for position in await self._recovery.orphan_positions(everything, symbol, strategy):
+        orphans = await self._recovery.orphan_positions(everything, symbol, strategy)
+        left_book = await self._recovery.orphan_wider_cycles(everything, symbol, strategy)
+        for position in (*orphans, *left_book):
             record = {
                 "strategy": position.strategy,
                 "symbol": position.symbol,
                 "signal_uxid": position.signal_uxid,
             }
-            refusal = await self._recovery.flatten_orphan_cycle(position, moment)
+            refusal = await self._recovery.flatten_orphan_cycle(
+                position, moment, left_book=position in left_book
+            )
             if refusal is None:
                 closed.append(record)
             else:

@@ -451,9 +451,21 @@ def scope_text(scope: dict[str, Any]) -> str:
     return f"strategy <code>{escaped(scope.get('strategy'))}</code>"
 
 
-def flat_confirmation(scope: dict[str, Any], namespace: str, open_count: int) -> str:
+def flat_confirmation(
+    scope: dict[str, Any], namespace: str, open_count: int, wider_count: int | None = 0
+) -> str:
+    """*wider_count* is ``None`` when it could not be read."""
+    wider = ""
+    if wider_count is None:
+        wider = "Closed trades that workers on a wider risk level may still hold: unknown.\n"
+    elif wider_count:
+        wider = (
+            f"Also {wider_count} closed trade(s) that workers on a wider risk level may "
+            "still hold.\n"
+        )
     return (
         f"{em.WARNING} Close {open_count} position(s) on {scope_text(scope)}?\n"
+        f"{wider}"
         f"Book: <code>{escaped(namespace)}</code>\n\n"
         "This sends a FLAT through the broker, the same as any other exit."
     )
