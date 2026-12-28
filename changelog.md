@@ -91,6 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The ecosystem picture in the README is redrawn.** Every service has a torch logo in its own
+  colour, QTE and the broker are the largest, and MT5 and Binance are two separate paths into
+  the ingester and out of the worker (`docs/assets/ecosystem-landscape.png`).
 - **The docs say that no worker is needed.** QTE and the broker are a complete
   signal service whose signals are read on Telegram, so a signal that no worker
   takes is a normal outcome. Nothing in the engine changed.
