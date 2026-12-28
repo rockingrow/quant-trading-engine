@@ -307,7 +307,18 @@ def record_report(
     strategies_dir: Path | None = None,
     audits_dir: Path | None = None,
 ) -> Path | None:
-    """Point this strategy's concept document at the report just written."""
+    """Point this strategy's concept document at the report just written.
+
+    Not for a run at a risk level: it traded another bracket and size than the pair,
+    so it is no evidence for the defaults the document describes.
+    """
+    if report.result.risk_level is not None:
+        log.info(
+            "%s ran at risk level %d; its concept document keeps the last default run",
+            report.result.strategy,
+            report.result.risk_level,
+        )
+        return None
     try:
         reference = reference_from_report(report, written, audits_dir=audits_dir)
     except Exception as error:  # noqa: BLE001 - never fail a finished replay
@@ -332,6 +343,8 @@ def reference_from_report_file(
     strategy = run.get("strategy")
     if not strategy:
         raise ValueError(f"{path} has no run.strategy; it is not a backtest report")
+    if run.get("risk_level") is not None:
+        raise ValueError(f"{path} is a run at risk level {run['risk_level']}, not the default")
     data = document.get("data", {})
     siblings = [path.with_suffix(suffix) for suffix in (".json", ".md", ".html")]
     generated = document.get("generated_at")

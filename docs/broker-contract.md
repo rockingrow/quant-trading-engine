@@ -163,7 +163,9 @@ one (`/risk` in the broker's bot, or the worker's own `.env`):
   worker on a wider level then has the stop and target resting on its platform. QTE
   keeps following such a cycle until the widest level is hit too
   (`src/qte_strategy_engine/wider_levels.py`), and sends a `FLAT` for it at the weekend
-  cut-off and on an operator's `/flat`. It is not counted against
+  cut-off and on an operator's `/flat`. After a restart without that pair in the
+  mapping, `QTE_RUNNER__CLOSE_ORPHAN_POSITIONS=close` ends it like any other cycle of
+  an unmapped strategy, without a `price`. It is not counted against
   `QTE_ACCOUNT__MAX_OPEN_POSITIONS`, and needs `QTE_RUNNER__BRACKET_WATCH=on`. On a
   narrower level a later exit finds nothing left to close.
 

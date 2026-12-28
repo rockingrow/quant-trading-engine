@@ -326,10 +326,9 @@ class PositionRecovery:
         """
         mode = self._settings.close_orphan_positions
         orphans = await self.orphan_positions(True, None, None)
-        if not orphans:
-            return
+        left_book = await self.orphan_wider_cycles(True, None, None)
         moment = datetime.now(UTC)
-        for position in orphans:
+        for position in (*orphans, *left_book):
             pair = (position.strategy, position.symbol.upper())
             if self._context.declared_pairs is None:
                 log.error(
@@ -390,11 +389,13 @@ class PositionRecovery:
             )
             if mode != "close":
                 continue
-            refusal = await self.flatten_orphan_cycle(position, moment)
+            refusal = await self.flatten_orphan_cycle(
+                position, moment, left_book=position in left_book
+            )
             if refusal is not None:
                 log.error(
-                    "Could not close orphan cycle %s on %s %s: %s. The row stays, so the "
-                    "next start tries again.",
+                    "Could not close orphan cycle %s on %s %s: %s. It stays on record, so "
+                    "the next start tries again.",
                     position.signal_uxid,
                     position.strategy,
                     position.symbol,
@@ -505,22 +506,50 @@ class PositionRecovery:
         through the strategy's own factory and keeps the backtest and the live
         loop deciding alike.
         """
+        stored = await self._context.positions.list_open()
+        return self._undriven(stored, everything, symbol, strategy)
+
+    async def orphan_wider_cycles(
+        self, everything: bool, symbol: str | None, strategy: str | None
+    ) -> list[OpenPosition]:
+        """The same for cycles only a worker on a wider risk level may still hold.
+
+        Those have no stored row: their own bracket ended them in the book, and
+        :class:`~qte_strategy_engine.wider_levels.WiderLevelWatch` follows only the
+        pairs a slot drives. Without a price, because no slot knows one. An unreadable
+        audit trail is reported and costs only these.
+        """
+        try:
+            cycles = await self._context.signals.wider_level_cycles()
+        except Exception:
+            log.exception(
+                "Could not read which closed cycles of unmapped strategies a worker on a "
+                "wider risk level may still hold: none of them is closed"
+            )
+            return []
+        return [
+            position.model_copy(update={"price": None})
+            for position in self._undriven(cycles, everything, symbol, strategy)
+        ]
+
+    def _undriven(
+        self,
+        positions: Sequence[OpenPosition],
+        everything: bool,
+        symbol: str | None,
+        strategy: str | None,
+    ) -> list[OpenPosition]:
+        """Those of *positions* inside the scope whose pair no slot drives."""
         driven = {slot.key for slot in self._context.slots}
-        orphans: list[OpenPosition] = []
-        for position in await self._context.positions.list_open():
-            if (position.strategy, position.symbol.upper()) in driven:
-                continue
-            if (
-                not everything
-                and position.symbol.upper() != symbol
-                and position.strategy != strategy
-            ):
-                continue
-            orphans.append(position)
-        return orphans
+        return [
+            position
+            for position in positions
+            if (position.strategy, position.symbol.upper()) not in driven
+            and (everything or position.symbol.upper() == symbol or position.strategy == strategy)
+        ]
 
     async def flatten_orphan_cycle(
-        self, position: OpenPosition, moment: datetime, *, subject: str = "an unmapped strategy"
+        self, position: OpenPosition, moment: datetime, *, left_book: bool = False
     ) -> str | None:
         """Send the ``FLAT`` that ends a cycle this runner drives no strategy for.
 
@@ -539,7 +568,9 @@ class PositionRecovery:
         Three callers land here: the operator's ``/flat``; on start,
         :meth:`settle_orphan_positions`; and
         :class:`~qte_strategy_engine.wider_levels.WiderLevelWatch`, for a cycle that
-        has left its strategy's factory. *subject* names the kind for the log.
+        has left its strategy's factory. *left_book* marks a cycle its own bracket
+        ended: only a worker on a wider risk level may hold it, and its closing
+        picture has been sent.
 
         Local state is dropped only on a confirmed ``sent`` whose outbox
         checkpoint also landed. A failed or ambiguous delivery, or a checkpoint
@@ -594,7 +625,7 @@ class PositionRecovery:
             return "the stored position cannot be expressed as a broker payload"
         log.warning(
             "FLAT on %s: closing %s on %s uxid=%s",
-            subject,
+            "a cycle only a wider risk level may hold" if left_book else "an unmapped strategy",
             position.strategy,
             position.symbol,
             position.signal_uxid,
@@ -615,6 +646,7 @@ class PositionRecovery:
             delivery_status=outcome.status,
             transport=outcome.transport,
             detail=outcome.detail or None,
+            draw_chart=not left_book,
         )
         # Checkpointed before the local writes and only then finalised, the
         # same order `DeliveryPipeline.finish_delivery` keeps. A checkpoint that cannot be

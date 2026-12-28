@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import DateTime, cast, delete, func, or_, select, tuple_, update
+from sqlalchemy import DateTime, case, cast, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 
 from qte_shared.config import settings
@@ -323,9 +323,31 @@ class SignalRepository:
             filled = (await session.execute(fills)).scalars().all()
         return {*closed, *filled}
 
-    async def wider_level_cycles(self, strategy: str, symbol: str) -> list[OpenPosition]:
-        """The pair's cycles a worker on a wider risk level may still hold, oldest first.
+    async def newest_close_status(self, signal_uxid: str) -> DeliveryStatus | None:
+        """How the last terminal action sent for the cycle fared, ``None`` without one.
 
+        Raises when the table cannot be read.
+        """
+        newest = (
+            select(SignalAudit.delivery_status)
+            .where(
+                SignalAudit.namespace == self._namespace,
+                SignalAudit.signal_uxid == signal_uxid,
+                SignalAudit.action.in_(_TERMINAL_ACTIONS),
+            )
+            .order_by(SignalAudit.created_at.desc())
+            .limit(1)
+        )
+        async with self._db.session() as session:
+            status = (await session.execute(newest)).scalars().first()
+        return DeliveryStatus(status) if status else None
+
+    async def wider_level_cycles(
+        self, strategy: str | None = None, symbol: str | None = None
+    ) -> list[OpenPosition]:
+        """The cycles a worker on a wider risk level may still hold, oldest first.
+
+        Those of one pair, or of every pair, mapped or not, when none is named.
         Each ended in the book by its own bracket, offered a wider one, and has had
         neither a close sent nor that wider bracket filled since. Rebuilt from the
         entry that was sent; ``bracket_checked_through`` is the bar that filled it.
@@ -335,8 +357,6 @@ class SignalRepository:
         fills = select(fill_uxid, EngineEvent.payload["bar_open_time"].astext).where(
             EngineEvent.namespace == self._namespace,
             EngineEvent.event == BRACKET_FILLED_EVENT,
-            EngineEvent.payload["strategy"].astext == strategy,
-            EngineEvent.payload["symbol"].astext == symbol.upper(),
             EngineEvent.payload["terminal"].astext == "true",
         )
         settled = select(fill_uxid).where(
@@ -354,8 +374,6 @@ class SignalRepository:
             select(SignalAudit.payload)
             .where(
                 SignalAudit.namespace == self._namespace,
-                SignalAudit.strategy == strategy,
-                SignalAudit.symbol == symbol.upper(),
                 SignalAudit.action.in_(_ENTRY_ACTIONS),
                 SignalAudit.delivery_status.in_(_DELIVERED),
                 SignalAudit.payload["payload"]["position"]["risk_levels"].astext.is_not(None),
@@ -365,11 +383,17 @@ class SignalRepository:
             )
             .order_by(SignalAudit.created_at.asc())
         )
+        if strategy is not None:
+            entries = entries.where(SignalAudit.strategy == strategy)
+        if symbol is not None:
+            entries = entries.where(SignalAudit.symbol == symbol.upper())
         async with self._db.session() as session:
             records = (await session.execute(entries)).scalars().all()
             if not records:
                 return []
-            filled_on = {uxid: opened for uxid, opened in (await session.execute(fills)).all()}
+            named = [record["payload"]["signal_uxid"] for record in records]
+            filled = await session.execute(fills.where(fill_uxid.in_(named)))
+            filled_on = {uxid: opened for uxid, opened in filled.all()}
         return _as_wider_level_cycles(records, filled_on, namespace=self._namespace)
 
     async def recent_exits(
@@ -484,15 +508,18 @@ class SignalRepository:
         # A cycle the broker's own bracket closed has no closing row here — QTE
         # sent nothing — so its close is read from the `bracket_filled` events
         # the runner wrote, or it would sort by its entry and show no exit.
+        # The fill that ended a cycle is its close, whatever was sent later: a FLAT
+        # after it was for the workers on a wider risk level.
         bracket_uxid = EngineEvent.payload["signal_uxid"].astext
+        filled_by = cast(EngineEvent.payload["filled_by"].astext, DateTime(timezone=True))
+        ended_it = EngineEvent.payload["terminal"].astext == "true"
         bracket_closes = (
             select(
                 bracket_uxid.label("signal_uxid"),
                 # When the bar closed, not when the event was written: a fill
                 # the start-up walk books days late still sorts where it happened.
-                func.max(
-                    cast(EngineEvent.payload["filled_by"].astext, DateTime(timezone=True))
-                ).label("filled_at"),
+                func.max(filled_by).label("filled_at"),
+                func.max(case((ended_it, filled_by))).label("ended_at"),
             )
             .where(
                 EngineEvent.namespace == self._namespace,
@@ -501,8 +528,9 @@ class SignalRepository:
             .group_by(bracket_uxid)
             .subquery()
         )
-        closed_at = func.greatest(
-            func.max(SignalAudit.created_at), func.max(bracket_closes.c.filled_at)
+        closed_at = func.coalesce(
+            func.max(bracket_closes.c.ended_at),
+            func.greatest(func.max(SignalAudit.created_at), func.max(bracket_closes.c.filled_at)),
         )
         closed = (
             select(

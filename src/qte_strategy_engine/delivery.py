@@ -249,6 +249,12 @@ class DeliveryPipeline:
         *is_still_unknown* is a resend that settled nothing: the chat already says
         so, and one is tried every few seconds for up to an hour.
         """
+        # A close of a cycle this book is done with is the FLAT for the workers on a
+        # wider risk level. Its closing picture is the one its bracket fill drew.
+        is_in_book = (
+            signal.position.action.is_entry
+            or strategy_slot.factory.open_position(signal.symbol, signal.signal_uxid) is not None
+        )
         if not is_still_unknown:
             self._context.telegram.note_signal(
                 signal,
@@ -256,6 +262,7 @@ class DeliveryPipeline:
                 delivery_status=outcome.status,
                 transport=outcome.transport,
                 detail=outcome.detail or None,
+                draw_chart=is_in_book,
             )
         if outcome.status is not DeliveryStatus.UNKNOWN:
             self.pending_results[delivery_id] = outcome

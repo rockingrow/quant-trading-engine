@@ -357,7 +357,10 @@ def _doc_reference(args: argparse.Namespace) -> None:
         )
 
     if args.report is not None:
-        reference = reference_from_report_file(args.report)
+        try:
+            reference = reference_from_report_file(args.report)
+        except ValueError as refusal:
+            raise SystemExit(str(refusal)) from None
         if args.strategy and args.strategy != reference.strategy:
             raise SystemExit(f"{args.report} reports {reference.strategy}, not {args.strategy}")
         written = update_concept_document(reference.strategy, reference, documents=documents)

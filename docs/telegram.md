@@ -319,7 +319,9 @@ Four things are worth knowing before you use the acting commands:
   after a restart has arrived.
 * **`/flat` is an ordinary exit.** It goes out as a `FLAT` through the outbox,
   sized and audited like a strategy's own close, labelled `MANUAL_FLAT`. The
-  reply says what it closed and what it refused, per cycle. A command the
+  reply says what it closed and what it refused, per cycle. The question before it
+  also counts trades that ended here but may still run on a
+  [wider risk level](broker-contract.md#risk-levels). A command the
   runner cannot serve — an unknown action, or one that failed — is answered
   with an error rather than left to time out.
 * **`/warmup` and `/flush` are served by ingestion**, not by the bot reaching

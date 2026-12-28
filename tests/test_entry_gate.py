@@ -208,6 +208,7 @@ async def test_a_flat_waits_for_an_entry_still_being_delivered():
 
     runner.delivery.emit_intent = slow_entry
     runner.recovery.orphan_positions = _no_orphans
+    runner.recovery.orphan_wider_cycles = _no_orphans
 
     async def enter():
         async with slot.lock:
@@ -231,6 +232,7 @@ async def test_a_flat_reports_an_entry_whose_delivery_is_unknown():
     """It is in no book, and the broker may have taken it all the same."""
     runner, slot = _gated_runner()
     runner.recovery.orphan_positions = _no_orphans
+    runner.recovery.orphan_wider_cycles = _no_orphans
     runner.delivery.uncertain_pairs.add(slot.key)
     reply = await runner.control.flat_on_request({"everything": True})
     [refused] = reply["refused"]
@@ -240,6 +242,7 @@ async def test_a_flat_reports_an_entry_whose_delivery_is_unknown():
 async def test_a_busy_pair_holding_nothing_does_not_delay_a_close():
     runner, holding = _gated_runner()
     runner.recovery.orphan_positions = _no_orphans
+    runner.recovery.orphan_wider_cycles = _no_orphans
     await _next_bar(runner, holding)
     busy = _slot()
     busy.symbol = "EURUSD"
@@ -525,3 +528,31 @@ async def test_a_message_too_old_to_edit_acts_on_nothing(chat, monkeypatch):
     monkeypatch.setattr(handlers, "Message", int)
     await chat.press("Block, keep")
     assert ENTRY_GATE_FLAG not in chat.state.flags
+
+
+@pytest.mark.parametrize(
+    "wider, offered",
+    [([], False), ([{"symbol": "XAUUSD", "strategy": OTHER}], True), (None, True)],
+)
+async def test_a_flat_is_offered_for_what_only_a_wider_risk_level_holds(
+    chat, monkeypatch, wider, offered
+):
+    """Such a trade is in no table of open positions, and an unreadable one may exist."""
+
+    async def nothing_open():
+        return []
+
+    async def wider_level_cycles():
+        return wider
+
+    async def known_names(_engine):
+        return ["XAUUSD"], [STRATEGY], True
+
+    monkeypatch.setattr(handlers, "_known_names", known_names)
+    chat.engine.open_positions = nothing_open
+    chat.engine.wider_level_cycles = wider_level_cycles
+    asked = FakeMessage()
+    await handlers.ask_flat(asked, SimpleNamespace(args="all"), chat.engine, PageStore())
+    [answer] = asked.answers
+    assert ("Nothing is open" in answer.text) is not offered
+    assert ("wider risk level" in answer.text) is offered

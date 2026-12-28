@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ from qte_backtest.doc_reference import (
     apply_block,
     concept_documents,
     latest_audit,
+    record_report,
     reference_from_report_file,
     render_block,
     update_concept_document,
@@ -189,4 +191,13 @@ def test_a_file_that_is_not_a_report_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "notes.json"
     path.write_text(json.dumps({"something": "else"}), encoding="utf-8")
     with pytest.raises(ValueError, match="not a backtest report"):
+        reference_from_report_file(path)
+
+
+def test_a_run_at_a_risk_level_is_never_the_latest_evidence(tmp_path: Path) -> None:
+    result = SimpleNamespace(strategy=ALIAS, risk_level=5)
+    assert record_report(SimpleNamespace(result=result), [], strategies_dir=tmp_path) is None
+    path = tmp_path / "run.json"
+    path.write_text(json.dumps({"run": {"strategy": ALIAS, "risk_level": 5}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="risk level 5"):
         reference_from_report_file(path)

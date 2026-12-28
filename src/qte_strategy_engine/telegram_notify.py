@@ -677,8 +677,12 @@ class TelegramLifecycleNotifier:
         delivery_status: str,
         transport: str,
         detail: str | None = None,
+        draw_chart: bool = True,
     ) -> None:
         """Queue the message update for one emitted signal.
+
+        *draw_chart* is off for a close of a cycle that already has its closing
+        picture: a second one would show another exit for the same trade.
 
         The runner's single call site. Deliberately synchronous: it is called
         from the emit path, where awaiting anything that talks to Telegram
@@ -697,7 +701,7 @@ class TelegramLifecycleNotifier:
         event["symbol"] = signal.symbol
         event["timeframe"] = signal.timeframe
         event["signal_uxid"] = signal.signal_uxid
-        if self._charts is not None:
+        if self._charts is not None and draw_chart:
             self._charts.note(event)
         self.enqueue(event)
 

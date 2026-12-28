@@ -792,11 +792,13 @@ async def ask_flat(
         return
     positions = await engine.open_positions()
     matching = [row for row in positions if _matches(row, scope)]
-    if not matching:
+    wider = await engine.wider_level_cycles()
+    wider_count = None if wider is None else sum(_matches(row, scope) for row in wider)
+    if not matching and wider_count == 0:
         await message.answer(f"Nothing is open on {presenters.scope_text(scope)}.")
         return
     await message.answer(
-        presenters.flat_confirmation(scope, engine.namespace, len(matching)),
+        presenters.flat_confirmation(scope, engine.namespace, len(matching), wider_count),
         reply_markup=_flat_keyboard(scope),
     )
 

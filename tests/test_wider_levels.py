@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -15,11 +16,15 @@ from test_bracket_watch import (
     make_bar,
     watched_runner,
 )
+from test_runner_delivery import RecordingTelegram
 from test_weekend_flat import gold_policy, moment_at
 
 from qte_shared.config import settings
 from qte_shared.strategies.signal_serialization import signal_record
+from qte_strategy_engine.broker_sink import DeliveryResult
 from qte_strategy_engine.db.repository import SignalRepository, _as_wider_level_cycles
+from qte_strategy_engine.delivery_status import DeliveryStatus
+from qte_strategy_engine.settings import RunnerSettings
 
 FRIDAY_CUT_OFF = moment_at("2026-09-18 17:00")
 
@@ -84,8 +89,123 @@ async def test_a_flat_that_was_not_delivered_is_tried_again(monkeypatch):
     assert [each["signal_uxid"] for each in answer["refused"]] == [uxid]
     assert runner.wider_levels.cycles(slot) == (uxid,)
 
+    # Still in the outbox, which sends it itself: no second one on top.
     await runner.weekend.flatten(slot, 1995.0, FRIDAY_CUT_OFF)
+    assert sent_actions(runner) == ["LONG", "FLAT"]
+    assert runner.wider_levels.cycles(slot) == (uxid,)
+
+    runner.signals.rows[-1][1]["delivery_status"] = "failed"
+    await runner.weekend.flatten(slot, 1995.0, FRIDAY_CUT_OFF)
+    assert sent_actions(runner) == ["LONG", "FLAT", "FLAT"]
     assert runner.wider_levels.cycles(slot) == ()
+
+
+async def test_a_flat_the_outbox_confirms_later_is_not_sent_again(monkeypatch):
+    runner, slot, _ = await stopped_out()
+    runner.context.telegram = RecordingTelegram()
+
+    async def lost_answer(signal, delivery_id, *, shadow):
+        return DeliveryResult(status=DeliveryStatus.UNKNOWN, transport="nats")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(runner.delivery, "send_staged_signal", lost_answer)
+        await runner.weekend.flatten(slot, 1995.0, FRIDAY_CUT_OFF)
+    assert runner.signals.rows[-1][1]["delivery_status"] == "unknown"
+    await runner.delivery.recover_pending_deliveries()
+    assert runner.signals.rows[-1][1]["delivery_status"] == "shadow"
+
+    await runner.weekend.flatten(slot, 1995.0, FRIDAY_CUT_OFF)
+    assert sent_actions(runner) == ["LONG", "FLAT"]
+    assert runner.wider_levels.cycles(slot) == ()
+    # Neither the first answer nor the outbox drew a second closing picture.
+    assert runner.context.telegram.drawn == [False, False]
+
+
+async def test_the_flat_states_the_last_price_and_draws_no_second_exit():
+    runner, slot, _ = await stopped_out()
+    runner.context.telegram = RecordingTelegram()
+    slot.buffer.append(make_bar(ENTRY_DECIDED + BAR_SPAN, high=1996.0, low=1991.0))
+    await runner.weekend.flatten(slot, 1995.0, FRIDAY_CUT_OFF)
+    assert runner.signals.rows[-1][0].position.price == slot.buffer[-1].close != 2000.0
+    assert runner.context.telegram.drawn == [False]
+
+
+async def test_an_ordinary_close_still_draws_its_exit():
+    runner, slot = watched_runner()
+    runner.context.telegram = RecordingTelegram()
+    await enter_long(runner, slot)
+    await runner.control.flat_on_request({"everything": True})
+    assert runner.context.telegram.drawn == [True, True]
+
+
+async def unmapped(monkeypatch, mode="close"):
+    """A start after the pair was dropped from the mapping, its cycle stopped out."""
+    first, _, uxid = await stopped_out()
+    entry = first.signals.rows[0][0]
+    (stored,) = _as_wider_level_cycles(
+        [{"payload": signal_record(entry)}],
+        {uxid: ENTRY_DECIDED.isoformat()},
+        namespace=settings.state_scope.namespace,
+    )
+    runner, _ = watched_runner()
+    runner.slots.clear()
+    runner.context.declared_pairs = {("ANOTHER", "XAUUSD")}
+    runner.recovery._settings = RunnerSettings(close_orphan_positions=mode)
+
+    async def wider_level_cycles(strategy=None, symbol=None):
+        return [stored]
+
+    async def cycle_timeframes(cycle_ids):
+        return {uxid: entry.timeframe}
+
+    runner.signals.wider_level_cycles = wider_level_cycles
+    runner.signals.cycle_timeframes = cycle_timeframes
+    runner.context.telegram = RecordingTelegram()
+    return runner, uxid
+
+
+async def test_a_start_closes_the_wider_level_of_an_unmapped_pair(monkeypatch):
+    runner, uxid = await unmapped(monkeypatch)
+    await runner.recovery.settle_orphan_positions()
+    ((flat, _),) = runner.signals.rows
+    assert (flat.signal_uxid, flat.position.action.value) == (uxid, "FLAT")
+    assert flat.position.price is None, "no slot knows a price"
+    assert runner.context.telegram.drawn == [False]
+
+
+@pytest.mark.parametrize("mode", ["off", "warn"])
+async def test_a_start_only_reports_it_when_told_to(monkeypatch, mode):
+    runner, _ = await unmapped(monkeypatch, mode)
+    await runner.recovery.settle_orphan_positions()
+    assert runner.signals.rows == []
+
+
+@pytest.mark.parametrize(
+    "scope, reached", [({"everything": True}, 1), ({"symbol": "XAUUSD"}, 1), ({"symbol": "EU"}, 0)]
+)
+async def test_an_operators_flat_reaches_an_unmapped_pair(monkeypatch, scope, reached):
+    runner, _ = await unmapped(monkeypatch)
+    answer = await runner.control.flat_on_request(scope)
+    assert (len(answer["closed"]), len(runner.signals.rows)) == (reached, reached)
+
+
+async def test_a_pair_only_a_wider_level_holds_is_closed_before_an_empty_one():
+    runner, slot, uxid = await stopped_out()
+    empty = SimpleNamespace(
+        symbol="EURUSD",
+        strategy=SimpleNamespace(name="EMPTY"),
+        key=("EMPTY", "EURUSD"),
+        factory=SimpleNamespace(open_cycles=lambda _symbol: ()),
+        lock=asyncio.Lock(),
+    )
+    runner.slots.insert(0, empty)
+    async with empty.lock:
+        asked = asyncio.create_task(runner.control.flat_on_request({"everything": True}))
+        while sent_actions(runner) != ["LONG", "FLAT"]:
+            assert not asked.done()
+            await asyncio.wait({asked}, timeout=0.01)
+    answer = await asked
+    assert [each["signal_uxid"] for each in answer["closed"]] == [uxid]
 
 
 @pytest.mark.parametrize("bar", [BOTH_STOPS, BOTH_TARGETS])

@@ -282,6 +282,19 @@ class EngineClient:
             for position in positions
         ]
 
+    async def wider_level_cycles(self) -> list[dict[str, Any]] | None:
+        """Closed cycles a worker on a wider risk level may still hold.
+
+        They are in no table of open positions, and ``/flat`` closes them too.
+        ``None`` when the audit trail cannot be read.
+        """
+        try:
+            cycles = await self._signals.wider_level_cycles()
+        except Exception:
+            log.exception("Could not read the cycles a wider risk level may hold")
+            return None
+        return [{"symbol": cycle.symbol, "strategy": cycle.strategy} for cycle in cycles]
+
     async def closed_cycles(self, *, limit: int, offset: int) -> tuple[list[ClosedCycle], int]:
         return await self._signals.closed_cycles(limit=limit, offset=offset)
 

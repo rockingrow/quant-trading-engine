@@ -24,6 +24,8 @@ stays.
 
 Nothing is stored for it. On start the cycles are read back from the audit trail
 (a booked terminal fill, no close sent since) and walked over the bars Redis holds.
+Those of a pair no slot drives any more are read from there too, by
+:meth:`~qte_strategy_engine.recovery.PositionRecovery.orphan_wider_cycles`.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from qte_shared.logging_setup import get_logger
 from qte_shared.models import Candle, OpenPosition
 from qte_shared.strategies.brackets import apply_bar
 from qte_strategy_engine.db.repository import WIDER_LEVELS_FILLED_EVENT
+from qte_strategy_engine.delivery_status import DELIVERED, UNFINISHED
 from qte_strategy_engine.recovery import PositionRecovery
 from qte_strategy_engine.runner_context import SERVICE_NAME, RunnerContext
 from qte_strategy_engine.settings import RunnerSettings, runner_settings
@@ -133,13 +136,13 @@ class WiderLevelWatch:
     async def flatten(self, slot: StrategySlot, moment: datetime) -> dict[str, str | None]:
         """Send a ``FLAT`` for each of them. Uxid → why it was not closed, or ``None``.
 
-        One that was not confirmed stays, and the next call tries again.
+        One that was not confirmed stays, and the next call tries again. The price is
+        the last close the pair saw: the audit trail reads it, not the fill.
         """
+        price = slot.buffer[-1].close if slot.buffer else None
         outcomes: dict[str, str | None] = {}
         for uxid, followed in list(self._held.get(slot.key, {}).items()):
-            refusal = await self._recovery.flatten_orphan_cycle(
-                followed, moment, subject="a cycle only a wider risk level may hold"
-            )
+            refusal = await self._close(followed.model_copy(update={"price": price}), moment)
             outcomes[uxid] = refusal
             if refusal is None:
                 self._drop(slot, uxid)
@@ -152,6 +155,23 @@ class WiderLevelWatch:
                     refusal,
                 )
         return outcomes
+
+    async def _close(self, followed: OpenPosition, moment: datetime) -> str | None:
+        """Send one ``FLAT``, unless an earlier one arrived or is still under way.
+
+        The outbox settles an ambiguous send by itself, and nothing here hears of it:
+        a new ``FLAT`` on top would be a second close of the same trade.
+        """
+        try:
+            earlier = await self._context.signals.newest_close_status(followed.signal_uxid)
+        except Exception:
+            log.exception("Could not read the closes sent for uxid=%s", followed.signal_uxid)
+            return "the audit trail could not be read"
+        if earlier in DELIVERED:
+            return None
+        if earlier in UNFINISHED:
+            return "an earlier close of it is still being reconciled"
+        return await self._recovery.flatten_orphan_cycle(followed, moment, left_book=True)
 
     async def _advance(self, slot: StrategySlot, followed: OpenPosition, candle: Candle) -> bool:
         """Apply one bar to one cycle. Whether its widest level is done with it."""
