@@ -1,9 +1,12 @@
 """The same entry at risk levels 1 to 5 (:mod:`qte_shared.strategies.risk_levels`)."""
 
 from datetime import UTC, datetime
+from pathlib import Path
 
+import pandas as pd
 import pytest
 
+from qte_backtest import runner as backtest_runner
 from qte_shared.config import settings
 from qte_shared.models import SignalAction
 from qte_shared.strategies.risk_levels import RISK_LEVELS
@@ -92,10 +95,37 @@ def test_a_level_too_small_to_trade_is_left_out_and_the_entry_still_goes():
     assert position.risk_levels["5"].quantity >= 1
 
 
-def test_a_target_that_would_fall_below_zero_leaves_the_level_out():
+def test_a_level_without_a_bracket_of_its_own_is_offered_on_the_default_one():
+    # Left out, a worker would size it at a raw 5%, past the ceiling it cannot know.
     intent = _entry(SignalAction.SHORT, price=10.0, sl=11.0, tp=1.0)
-    levels = _build(intent, risk_percent=1.0).risk_levels
-    assert set(levels) == {"1"}
+    levels = _build(intent, risk_percent=1.0, level_ceiling=3.0).risk_levels
+    assert set(levels) == {"1", "2", "3", "4", "5"}
+    assert (levels["5"].sl, levels["5"].tp) == (11.0, 1.0)
+    assert (levels["5"].risk_percent, levels["5"].quantity) == (3.0, 30.0)
+
+
+@pytest.mark.parametrize("exponent", [0.0, 0.5, 1.0])
+def test_every_level_above_the_default_is_offered_within_the_ceiling(exponent):
+    """The levels a worker could overshoot the ceiling with are never missing."""
+    for entry_price, stop in ((10.0, 11.0), (2334.5, 2334.6), (0.5, 0.95)):
+        intent = _entry(SignalAction.SHORT, price=entry_price, sl=stop, tp=entry_price / 50)
+        levels = _build(
+            intent, risk_percent=1.5, level_ceiling=3.5, level_exponent=exponent, precision=2
+        ).risk_levels
+        assert {"2", "3", "4", "5"} <= set(levels)
+        assert all(level.risk_percent <= 3.5 for level in levels.values())
+
+
+@pytest.mark.parametrize(
+    ("default_risk", "stop"),
+    [(3.0, 2328.045), (5.0, None)],
+)
+def test_a_cycle_remembers_its_widest_level_when_that_is_wider(default_risk, stop):
+    factory = SignalFactory("PROBE", timeframe="M15", sizer=_sizer(risk_percent=default_risk))
+    factory.build(_entry(), symbol="XAUUSD", moment=MOMENT)
+    held = factory.open_position("XAUUSD")
+    assert held.widest_sl == (None if stop is None else pytest.approx(stop, abs=1e-3))
+    assert held.sl == 2329.5
 
 
 def test_small_prices_keep_their_digits():
@@ -122,6 +152,44 @@ def test_a_replay_at_a_level_trades_its_bracket_and_scales_the_closes():
     half = SignalIntent(action=SignalAction.TP1, price=2337.0, quantity=1.0)
     close = factory.build(half, symbol="XAUUSD", moment=MOMENT).position
     assert (close.quantity, close.risk_percent) == (2.0, 1.0)
+
+
+def test_a_replay_trades_the_default_bracket_where_a_worker_would():
+    intent = _entry(SignalAction.SHORT, price=10.0, sl=11.0, tp=1.0)
+    entry = _build(intent, risk_level=5, risk_percent=1.0)
+    assert (entry.sl, entry.tp, entry.risk_percent, entry.quantity) == (11.0, 1.0, 5.0, 50.0)
+
+
+async def test_a_persisted_run_states_its_risk_level(monkeypatch, tmp_path):
+    recorded = []
+
+    class RecordingRepository:
+        async def record_backtest(self, **row):
+            recorded.append(row)
+
+    bar_times = pd.date_range("2026-01-05", periods=400, freq="15min", tz="UTC")
+    close = [2000.0 + (index % 40) for index in range(len(bar_times))]
+    frame = pd.DataFrame({"open": close, "close": close, "volume": 1.0}, index=bar_times)
+    frame["high"], frame["low"] = frame["close"] + 2, frame["close"] - 2
+    frame.index.name = "open_time"
+    history = tmp_path / "history.parquet"
+    frame.to_parquet(history)
+    monkeypatch.setattr(backtest_runner, "BacktestRepository", RecordingRepository)
+    monkeypatch.setattr(settings.postgres, "enabled", True)
+    for level in (None, 5):
+        await backtest_runner.run_backtest(
+            backtest_runner.BacktestRequest(
+                strategy="QTE_EXAMPLE_EMA_ATR",
+                symbol="XAUUSD",
+                timeframe="M15",
+                history_file=history,
+                risk_level=level,
+                persist=True,
+                update_strategy_document=False,
+            ),
+            strategies_dir=Path(__file__).parents[1] / "examples" / "__strategies__",
+        )
+    assert [row["metrics"]["risk_level"] for row in recorded] == [None, 5]
 
 
 def test_a_replay_refuses_an_entry_its_level_cannot_trade():

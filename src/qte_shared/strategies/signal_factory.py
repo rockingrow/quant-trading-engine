@@ -57,7 +57,7 @@ from qte_shared.models import (
     SignalAction,
     new_uxid,
 )
-from qte_shared.strategies.risk_levels import RISK_LEVELS, build_risk_levels
+from qte_shared.strategies.risk_levels import RISK_LEVELS, build_risk_levels, widest_bracket
 from qte_shared.strategies.sizing import PositionSizer, resolve_use_equity_sizing
 from qte_shared.strategies.strategy_base import SignalIntent
 from qte_shared.strategies.strategy_settings import PORT_ONLY_PARAMS
@@ -268,6 +268,7 @@ class SignalFactory:
                 # was already committed but before the audit row was marked.
                 # Never reset that cycle's remaining size back to the entry.
                 return
+            widest = widest_bracket(block)
             cycles[signal.signal_uxid] = OpenPosition(
                 signal_uxid=signal.signal_uxid,
                 strategy=signal.strategy,
@@ -289,6 +290,8 @@ class SignalFactory:
                 is_scale_position=block.is_scale_position,
                 scale_strategy=block.scale_strategy,
                 scaling=block.scaling,
+                widest_sl=widest.sl,
+                widest_tp=widest.target,
                 scale=self._pending_scale.pop(symbol, 1.0),
                 applied_delivery_ids=[delivery_id] if delivery_id else [],
             )

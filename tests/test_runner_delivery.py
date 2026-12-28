@@ -117,6 +117,9 @@ class RecordingSignals:
     async def recent_exits(self, strategy, symbol, *, since):
         return []
 
+    async def wider_level_cycles(self, strategy, symbol):
+        return []
+
     @staticmethod
     def recovery_context(row):
         return row.inputs.get("__qte_outbox__", {})

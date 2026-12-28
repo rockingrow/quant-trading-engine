@@ -19,6 +19,7 @@ from qte_backtest.db.repository import BacktestRepository
 from qte_shared.db.base import Base
 from qte_shared.db.models import EngineEvent
 from qte_shared.db.repository import EventRepository
+from qte_shared.models import PositionBlock, RiskLevel, SignalAction
 from qte_strategy_engine.db.models import OpenPositionRow
 from qte_strategy_engine.db.repository import OpenPositionRepository, SignalRepository
 
@@ -164,3 +165,51 @@ async def test_the_outbox_only_records_moves_the_transition_table_allows(monkeyp
 
     with pytest.raises(ValueError):
         await broker_book.mark_delivery(delivery_id, status="delivered-ish")
+
+
+async def test_the_cycles_a_wider_risk_level_may_hold_are_read_from_the_audit_trail(
+    monkeypatch, database
+):
+    """One cycle per reason to list it or not, against the real tables."""
+    select_scope(monkeypatch, execution_mode="live")
+    signals, events = SignalRepository(database), EventRepository(database)
+    bar_open = "2026-05-04T10:15:00+00:00"
+
+    async def record(uxid, action, **levels):
+        signal = _signal().model_copy(deep=True)
+        signal.signal_uxid = uxid
+        signal.position = PositionBlock(action=action, price=2000.0, **levels)
+        delivery_id = await signals.stage_signal(signal, transport="nats", shadow=False)
+        for status in ("unknown", "sent_pending", "sent"):
+            assert await signals.mark_delivery(delivery_id, status=status)
+
+    async def note(uxid, event):
+        # Text, because SQLite reads a JSON true as 1 and PostgreSQL as "true".
+        payload = {
+            "strategy": _signal().strategy,
+            "symbol": "XAUUSD",
+            "signal_uxid": uxid,
+            "terminal": "true",
+            "bar_open_time": bar_open,
+            "filled_by": bar_open,
+            "action": "SL",
+        }
+        await events.record_event(service="example", event=event, payload=payload)
+
+    wider = RiskLevel(price=2000.0, quantity=1.0, sl=1980.0, tp=2060.0, risk_percent=5.0)
+    bracket = {"quantity": 1.0, "sl": 1990.0, "tp": 2030.0}
+    offered = {**bracket, "risk_levels": {"5": wider}}
+    listed, plain, still_open, settled, flattened = (f"{index:016X}" for index in range(1, 6))
+    for uxid in (listed, still_open, settled, flattened):
+        await record(uxid, SignalAction.LONG, **offered)
+    await record(plain, SignalAction.LONG, **bracket)
+    for uxid in (listed, plain, settled, flattened):
+        await note(uxid, "bracket_filled")
+    await note(settled, "wider_levels_filled")
+    await record(flattened, SignalAction.FLAT)
+
+    (found,) = await signals.wider_level_cycles(_signal().strategy, "XAUUSD")
+
+    assert (found.signal_uxid, found.widest_sl, found.widest_tp) == (listed, 1980.0, 2060.0)
+    assert found.bracket_checked_through.isoformat() == bar_open
+    assert await signals.wider_level_cycles("ANOTHER", "XAUUSD") == []

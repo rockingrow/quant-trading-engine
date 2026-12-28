@@ -404,6 +404,11 @@ class OpenPosition(BaseModel):
     is_scale_position: bool | None = None
     scale_strategy: str | None = None
     scaling: Scaling | None = None
+    #: Stop and final target of the widest risk level the entry offered, when that
+    #: is wider than this bracket: a worker may hold the cycle until one of them
+    #: fills — see :mod:`qte_strategy_engine.wider_levels`.
+    widest_sl: float | None = None
+    widest_tp: float | None = None
     #: QTE's entry size ÷ the strategy's proposed entry size.
     scale: float = 1.0
     tp1_filled: bool = False

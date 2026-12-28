@@ -57,6 +57,7 @@ from qte_strategy_engine.delivery import DeliveryPipeline
 from qte_strategy_engine.runner_context import SERVICE_NAME, RunnerContext
 from qte_strategy_engine.settings import RunnerSettings, runner_settings
 from qte_strategy_engine.slot import StrategySlot
+from qte_strategy_engine.wider_levels import WiderLevelWatch
 
 log = get_logger(__name__)
 
@@ -70,11 +71,14 @@ class BracketWatch:
         self,
         context: RunnerContext,
         delivery: DeliveryPipeline,
+        wider_levels: WiderLevelWatch,
         *,
         settings: RunnerSettings | None = None,
     ) -> None:
         self._context = context
         self._delivery = delivery
+        #: Where a cycle goes when its own bracket ends it and a wider one may not.
+        self._wider_levels = wider_levels
         #: Read at call time, so the kill switch reaches the next bar.
         self._settings = settings or runner_settings
         #: Outbox time of each restored cycle's entry, kept from the start-up walk
@@ -120,6 +124,7 @@ class BracketWatch:
         await self._apply_to_open_cycles(slot, candle)
 
     async def _apply_to_open_cycles(self, slot: StrategySlot, candle: Candle) -> None:
+        await self._wider_levels.apply_bar(slot, candle)
         for position in slot.factory.positions_for(slot.symbol):
             admits = first_bar_to_check(
                 position,
@@ -219,6 +224,9 @@ class BracketWatch:
         bar_close = bucket_close(candle.open_time, slot.timeframe)
         for bracket_fill in fills:
             await self._report(slot, position, bracket_fill, bar_close)
+        if finished:
+            # After the report: the event it writes is what a restart finds it by.
+            await self._wider_levels.begin(slot, position, candle)
         return finished
 
     def _note_inside_margin(

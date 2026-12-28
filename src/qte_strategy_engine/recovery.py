@@ -519,7 +519,9 @@ class PositionRecovery:
             orphans.append(position)
         return orphans
 
-    async def flatten_orphan_cycle(self, position: OpenPosition, moment: datetime) -> str | None:
+    async def flatten_orphan_cycle(
+        self, position: OpenPosition, moment: datetime, *, subject: str = "an unmapped strategy"
+    ) -> str | None:
         """Send the ``FLAT`` that ends a cycle this runner drives no strategy for.
 
         Built here rather than by a :class:`SignalFactory` because there is no
@@ -534,8 +536,10 @@ class PositionRecovery:
         could disagree. Without it no truthful payload exists, so the row is
         refused with that said rather than closed with a guess.
 
-        Both callers land here: the operator's ``/flat`` and, on start,
-        :meth:`settle_orphan_positions`.
+        Three callers land here: the operator's ``/flat``; on start,
+        :meth:`settle_orphan_positions`; and
+        :class:`~qte_strategy_engine.wider_levels.WiderLevelWatch`, for a cycle that
+        has left its strategy's factory. *subject* names the kind for the log.
 
         Local state is dropped only on a confirmed ``sent`` whose outbox
         checkpoint also landed. A failed or ambiguous delivery, or a checkpoint
@@ -589,7 +593,8 @@ class PositionRecovery:
             )
             return "the stored position cannot be expressed as a broker payload"
         log.warning(
-            "FLAT on an unmapped strategy: closing %s on %s uxid=%s",
+            "FLAT on %s: closing %s on %s uxid=%s",
+            subject,
             position.strategy,
             position.symbol,
             position.signal_uxid,
@@ -627,7 +632,7 @@ class PositionRecovery:
         )
         if outcome.status not in DELIVERED:
             log.error(
-                "FLAT for unmapped %s %s uxid=%s came back %s — the stored position is kept "
+                "FLAT for %s %s uxid=%s came back %s — the stored position is kept "
                 "until the broker confirms",
                 position.strategy,
                 position.symbol,
@@ -637,7 +642,7 @@ class PositionRecovery:
             return f"the broker did not confirm the close ({outcome.status})"
         if not (checkpointed and finalized):
             log.error(
-                "FLAT for unmapped %s %s uxid=%s was %s but its outbox row could not be "
+                "FLAT for %s %s uxid=%s was %s but its outbox row could not be "
                 "marked — the stored position is kept for reconciliation",
                 position.strategy,
                 position.symbol,

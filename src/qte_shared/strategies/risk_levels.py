@@ -25,6 +25,7 @@ less money on it. ``qte-backtest run --risk-level N`` measures it.
 from __future__ import annotations
 
 from math import floor, isclose, log10
+from typing import NamedTuple
 
 from qte_shared.logging_setup import get_logger
 from qte_shared.models import PositionBlock, RiskLevel, SignalAction
@@ -42,10 +43,14 @@ PRICE_DIGITS = 7
 def build_risk_levels(position: PositionBlock, sizer: PositionSizer) -> dict[str, RiskLevel] | None:
     """The levels of an entry whose default bracket and size are settled.
 
-    ``None`` when the entry has no stop, size or risk to scale from. A level the
-    account cannot trade (a size under one step, a stop that rounds onto the entry)
-    is left out: the default entry is complete without it. So is no level above the
-    account's ceiling; it is offered at the ceiling instead.
+    ``None`` when the entry has no stop, size or risk to scale from.
+
+    No level is offered above the account's ceiling, but at the ceiling instead. A
+    level whose own bracket cannot be traded (a target below zero, a stop that
+    rounds onto the entry) keeps the default one and changes the size alone. It has
+    to be offered: a worker that misses a level sizes the entry itself, and does not
+    know the ceiling. Left out is only a level too small to trade, which is below
+    the default and so below the ceiling.
     """
     if (
         position.price is None
@@ -60,14 +65,49 @@ def build_risk_levels(position: PositionBlock, sizer: PositionSizer) -> dict[str
         level_risk = float(level)
         if sizer.level_ceiling is not None:
             level_risk = min(level_risk, sizer.level_ceiling)
-        try:
-            levels[str(level)] = _at_risk(position, level_risk, sizer)
-        except ValueError as error:
-            log.info("%s risk level %s left out: %s", position.action.value, level, error)
+        for exponent in (sizer.level_exponent, 0.0):
+            try:
+                levels[str(level)] = _at_risk(position, level_risk, sizer, exponent)
+                break
+            except ValueError as error:
+                log.info(
+                    "%s risk level %s cannot be traded at exponent %s: %s",
+                    position.action.value,
+                    level,
+                    exponent,
+                    error,
+                )
     return levels or None
 
 
-def _at_risk(position: PositionBlock, level_risk: float, sizer: PositionSizer) -> RiskLevel:
+class WidestBracket(NamedTuple):
+    """The stop and final target of the level that leaves a trade last."""
+
+    sl: float | None = None
+    target: float | None = None
+
+
+def widest_bracket(position: PositionBlock) -> WidestBracket:
+    """The widest level's bracket, empty when none is wider than the default.
+
+    The levels are nested, so whoever trades one of them is out by the time the
+    widest one is.
+    """
+    if not position.risk_levels or position.price is None or position.sl is None:
+        return WidestBracket()
+    entry_price = position.price
+    widest = max(position.risk_levels.values(), key=lambda level: abs(level.sl - entry_price))
+    if abs(widest.sl - entry_price) <= abs(position.sl - entry_price):
+        return WidestBracket()
+    final_target = next(
+        (target for target in (widest.tp, widest.tp2, widest.tp1) if target is not None), None
+    )
+    return WidestBracket(widest.sl, final_target)
+
+
+def _at_risk(
+    position: PositionBlock, level_risk: float, sizer: PositionSizer, exponent: float
+) -> RiskLevel:
     if isclose(level_risk, position.risk_percent):
         # The default itself, not a recomputed copy that could differ by a rounding.
         return RiskLevel(
@@ -80,7 +120,7 @@ def _at_risk(position: PositionBlock, level_risk: float, sizer: PositionSizer) -
             risk_percent=position.risk_percent,
         )
 
-    factor = (level_risk / position.risk_percent) ** sizer.level_exponent
+    factor = (level_risk / position.risk_percent) ** exponent
     decimals = max(0, PRICE_DIGITS - 1 - floor(log10(position.price)))
 
     def scaled(default_level: float | None) -> float | None:
@@ -105,4 +145,4 @@ def _at_risk(position: PositionBlock, level_risk: float, sizer: PositionSizer) -
     )
 
 
-__all__ = ["RISK_LEVELS", "build_risk_levels"]
+__all__ = ["RISK_LEVELS", "WidestBracket", "build_risk_levels", "widest_bracket"]

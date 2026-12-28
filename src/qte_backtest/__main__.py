@@ -136,8 +136,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=RISK_LEVELS,
         default=None,
         help="Trade every entry at this risk level instead of the pair's default: "
-        "another stop, targets and size, as a worker with that level does. The "
-        "strategy sees the level's fills, where live it sees the default's",
+        "another stop, targets and size, as a worker with that level does. An entry "
+        "too small for the level at --equity counts as rejected. The strategy sees "
+        "the level's fills, where live it sees the default's",
     )
     run.add_argument("--persist", action="store_true", help="Write the run into Postgres")
     run.add_argument(

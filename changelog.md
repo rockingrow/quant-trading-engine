@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   picked it with `/risk` in the broker's bot or in its own `.env`. QTE's Telegram
   message lists all of them. `risk_level_exponent` in the mapping sets how far the
   bracket moves (0.5 by default), `QTE_ACCOUNT__MAX_RISK_PERCENT` caps every level,
-  and `qte-backtest run --risk-level N` replays one. Update the workers and the
+  and `qte-backtest run --risk-level N` replays one. When the default bracket is hit,
+  a worker on a wider level may still hold the trade: the weekend flat and `/flat`
+  close it there too, while the strategy sends no further exit for it. Update the workers and the
   broker first. A worker with `USE_CUSTOM_RISK_PERCENTAGE=true` and a whole
   `RISK_PERCENTAGE` from 1 to 5 takes that level's SL and TP as soon as this runs.
 - **The sample messages are the ones the broker and the ingester keep.** The files

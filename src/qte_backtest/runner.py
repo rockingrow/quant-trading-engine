@@ -184,6 +184,8 @@ async def run_backtest(
             params=result.params,
             metrics={
                 **result.metrics.to_dict(),
+                # Null for the pair's own bracket; else this run traded another one.
+                "risk_level": result.risk_level,
                 "diagnostics": [finding.to_dict() for finding in report.findings],
             },
             trades=result.trades_as_rows(),

@@ -151,13 +151,21 @@ one (`/risk` in the broker's bot, or the worker's own `.env`):
 - `quantity` is the rule above at the level's risk and stop.
 - `price` is the same on every level: workers fill at market.
 - A level equal to the default repeats it exactly. A level above
-  `QTE_ACCOUNT__MAX_RISK_PERCENT` is offered at that ceiling. One whose size is
-  below a step, or whose bracket collapses onto the entry, is left out.
+  `QTE_ACCOUNT__MAX_RISK_PERCENT` is offered at that ceiling. One whose own
+  bracket cannot be traded (a target below zero) keeps the default stop and targets
+  and changes the size alone. Only a level too small for one quantity step is left
+  out; the worker then sizes the default bracket at that percent itself.
 - `risk_levels` is `null` on a close, and on an entry that has no stop to size from.
-- **QTE follows the default bracket only.** When the default stop or target is hit,
-  QTE closes the cycle and sends no further exit, so a worker on a wider level has
-  from then on only the stop and target resting on its platform. On a narrower level
-  a later exit finds nothing left to close.
+- `TP1` names a quantity of the default entry. A worker that sizes the partial by it
+  must scale it by its own entry size, or level 1 would close nearly everything.
+- **The strategy follows the default bracket only.** When the default stop or target
+  is hit, the cycle leaves the book and the strategy sends no exit for it any more. A
+  worker on a wider level then has the stop and target resting on its platform. QTE
+  keeps following such a cycle until the widest level is hit too
+  (`src/qte_strategy_engine/wider_levels.py`), and sends a `FLAT` for it at the weekend
+  cut-off and on an operator's `/flat`. It is not counted against
+  `QTE_ACCOUNT__MAX_OPEN_POSITIONS`, and needs `QTE_RUNNER__BRACKET_WATCH=on`. On a
+  narrower level a later exit finds nothing left to close.
 
 A level is another bracket, not the tested trade with less money on it. Measure one
 with `qte-backtest run --risk-level N`. That run is an approximation: its strategy
