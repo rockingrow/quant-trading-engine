@@ -94,7 +94,9 @@ holds the newest bar each pair was fed. Closes published while the runner was
 down or still starting are the bars newer than it, and the runner replays them
 once subscribed — deciding only on those that closed within
 `QTE_RUNNER__CATCH_UP_MAX_AGE`, because a late entry trades a price the backtest
-never saw. `qte:<namespace>:history:provider` names the feed that wrote the candle state:
+never saw. An entry is held to the shorter `QTE_RUNNER__ENTRY_MAX_AGE` as well,
+right before it is sent, because the broker refuses a late one without saying so.
+`qte:<namespace>:history:provider` names the feed that wrote the candle state:
 before anything reads it back, ingestion discards candle lists, open bars and
 staged closes that another provider wrote, that no provider was recorded for,
 or that are dated after now. Positions are never part of that discard.
@@ -107,11 +109,28 @@ Every unfinished phase is revisited with keyset pagination, and its pair
 cannot decide again until all older rows are reconciled. Accepted rows only
 retry local persistence; they never resend to the broker.
 
-An ambiguous live result, including legacy `pending` rows, requires operator
-reconciliation by default. `QTE_RUNNER__DELIVERY_RETRY_MAX_AGE` can opt into
-retries only inside a verified broker deduplication horizon. It must leave room
-for the publish timeout and network latency; the engine does not infer a
-guarantee from an HTTP header or assume NATS retains message ids forever.
+An ambiguous live result, including legacy `pending` rows, is sent again with
+the stored payload unchanged, every `QTE_RUNNER__DELIVERY_RETRY_INTERVAL`. What
+makes that safe is `algo-trading-broker`, not the transport: it keys each signal
+by a digest of its whole payload, under a unique constraint it consults on every
+delivery, so the second copy resolves to the first one's row. JetStream's own
+duplicate window (120 seconds) only spares it the work. The two windows differ
+because the risks do:
+
+- **An entry** for `QTE_RUNNER__DELIVERY_RETRY_MAX_AGE` (60 seconds), and never
+  past `QTE_RUNNER__ENTRY_MAX_AGE` (45), because the broker refuses a late one
+  without saying so.
+- **Any close** for `QTE_RUNNER__CLOSE_RETRY_MAX_AGE` (one hour). The broker holds
+  a close to no age, and one that never arrived leaves a position open, so the
+  window has to outlast a broker redeploy. It is bounded because it relies on the
+  broker still having the first copy on record.
+
+Past its window a row stays `unknown` and its pair blocked, exits included, with
+an `ERROR` that names the row: the first copy may have been taken, so neither
+"sent" nor "failed" can be assumed. This is the state every ambiguous result used
+to land in at once. One lost acknowledgement of an exit then left the position
+without any further exit from QTE until somebody looked. A consumer that does not
+recognise a repeated payload needs both windows at zero.
 
 The runner also reconciles Redis before processing a new live close and every
 `QTE_RUNNER__HISTORY_SYNC_INTERVAL` seconds. Missing cached bars are replayed in
@@ -129,6 +148,17 @@ outstanding broker outcomes, then explicitly remove only that namespace's stale
 ownership key before restarting. Never clear it while an owner may still run.
 Redis persistence and retention of this key are required; do not flush or evict
 the trading namespace while runners are active.
+
+**Unreadable is not lost.** A claim that is read and belongs to somebody else
+stops the runner at once. A claim that cannot be read holds every caller where it
+stands, with shadow mode forced on, and is read again each second: no decision
+and no delivery happens without a fresh reading. Because the claim never expires,
+a Redis that is away cannot have handed it to another runner, so waiting risks
+nothing, while stopping used to throw away the decision under way over a single
+dropped connection. When Redis answers, shadow mode goes back to the *stored*
+switch, a held exit is sent, and a held entry is still subject to its age limit.
+`QTE_RUNNER__OWNERSHIP_READ_GRACE` (60 seconds, `0` for none) bounds the wait;
+past it the runner stops and the container restarts it.
 
 Three things keep that rule from turning every unclean exit into an outage:
 
@@ -263,7 +293,10 @@ piece of hot state whose loss is not merely slow to recover from: a runner that
 forgets a live cycle mints a fresh one on the next entry, and the position the
 broker is still carrying becomes a ghost nobody will ever close. An empty Redis
 cannot distinguish "flat" from "the cache was re-provisioned", so `open_positions`
-in Postgres answers that question and the runner re-seeds Redis from it. That
+in Postgres answers that question and the runner re-seeds Redis from it. Reading
+the table only then would miss the cache that lost one cycle of several, so boot
+reads both every time and settles each difference, and a periodic check keeps the
+two equal to memory while the runner is up. That
 table is the only mutable row QTE keeps — everything else there is append-only —
 which is exactly why it is a table of its own rather than a column on `signals`.
 
@@ -751,6 +784,19 @@ It is also why `/prevent` is not a substitute for `/flat`. It stops new
 decisions; it does nothing to a position that is already open, and a position
 nobody is deciding on is a position nobody is managing either.
 
+## Why stopping new positions is a second gate
+
+`/entries` and `/weekend` could have been narrower scopes of `/prevent`. They
+have their own record, `qte_shared.entry_gate`, because they act at another
+place. `/prevent` returns before the strategy is asked; this gate sits in
+`StrategyRunner.emit`, where entries and closes already part ways for the
+account ceiling. The strategy is therefore asked on every bar, and a blocked
+entry is dropped while every close passes. One record for both would also let
+`/allow all` lift a weekend block nobody meant to lift.
+
+Like the account ceiling, it has no replay counterpart: it is an operator's
+decision, and a backtest has no operator.
+
 ## Why symbol → strategy pairing lives in a file
 
 A strategy declaring `symbols = ("XAUUSD",)` is fine for one strategy and wrong
@@ -825,6 +871,33 @@ both the persisted flag and runtime controls and never permits live delivery.
 Relatedly, `NatsBus.connect` bounds the *initial* connect even though reconnects
 are unlimited: nats-py applies `max_reconnect_attempts` to both, so `-1` (what a
 live feed wants) would make a first connect against a dead server hang forever.
+
+## Why a closed NATS client is replaced in place
+
+"Reconnects are unlimited" covers a dropped socket, a stale connection and an
+expired login. Any other `-ERR` on an established connection, such as an
+authorization violation while logins are being changed, a connection limit or an
+oversized payload, makes nats-py close the client **for good**. It then discards
+its subscriptions and fails every publish. On the broker connection each later
+signal was `failed` as "not connected", exits included; the bot and the forecast
+service simply went deaf. The process stayed up, so nothing restarted it.
+
+`NatsBus(..., recover=True)` puts a `ConnectionKeeper`
+(`src/qte_shared/bus/connection_keeper.py`) behind such a connection. It opens a
+new client after 1 to 30 seconds, for as long as it takes, makes the same
+subscriptions again, drops the old JetStream context and runs the `on_reconnect`
+hooks. The runner's two connections, ingestion's bus and its ingester watch, the
+forecast service and the bot use it.
+
+Exiting so that the container restarts was the alternative, and it suits none of
+them. A restart dials with the same credentials, so while those are refused it is
+a crash loop, and the runner would lose what still works without its bus: it reads
+closed candles from Redis every few seconds. What a restart would repair is
+repaired anyway: that same Redis pass finds the closes the runner missed, staged
+candles wait in ingestion's outbox, and the forecast service catches up in its
+hook. Two owners do without the keeper because they already replace their own
+connection: the MT5 feed waits on `wait_closed()`, and the chart notifier
+reconnects with its next picture.
 
 ## Why the fill simulator is pessimistic
 
@@ -1141,8 +1214,8 @@ go unheard is one made while QTE's own NATS connection was down, and that is
 covered by checking once when the connection returns — which is why there is no
 timer anywhere in this path.
 
-The replayed-batch reader is still in `qte_ingestion.service`, so an older
-ingester that pushes a numbered window is understood and merged. It is kept for
+The replayed-batch reader is still there, in `qte_ingestion.warmup_batches`, so
+an older ingester that pushes a numbered window is understood and merged. It is kept for
 compatibility, not as a second mechanism: nothing in the current pair of
 services emits one.
 

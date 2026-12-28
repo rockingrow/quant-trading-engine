@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from qte_shared.config import settings
-from qte_shared.models import OpenPosition, SignalAction
+from qte_shared.models import TERMINAL_ACTIONS, OpenPosition, SignalAction
 from qte_shared.strategies.signal_factory import SignalFactory
 from qte_shared.strategies.signal_serialization import signal_record
 from qte_shared.strategies.sizing import PositionSizer
@@ -104,6 +104,30 @@ class RecordingSignals:
             and (after_cursor is None or (record.created_at, record.id) > after_cursor)
         ][:page_limit]
 
+    async def ended_cycles(self, cycle_ids):
+        """Which of them a delivered terminal close is on record for."""
+        return {
+            signal.signal_uxid
+            for signal, metadata in self.rows
+            if signal.signal_uxid in cycle_ids
+            and signal.position.action in TERMINAL_ACTIONS
+            and metadata["delivery_status"] in ("sent", "shadow")
+        }
+
+    async def recent_exits(self, strategy, symbol, *, since):
+        return []
+
+    async def wider_level_cycles(self, strategy=None, symbol=None):
+        return []
+
+    async def newest_close_status(self, signal_uxid):
+        closes = [
+            metadata["delivery_status"]
+            for signal, metadata in self.rows
+            if signal.signal_uxid == signal_uxid and signal.position.action in TERMINAL_ACTIONS
+        ]
+        return closes[-1] if closes else None
+
     @staticmethod
     def recovery_context(row):
         return row.inputs.get("__qte_outbox__", {})
@@ -132,8 +156,8 @@ class RecordingBus:
 async def test_failed_entry_delivery_does_not_create_a_ghost_live_cycle():
     runner = StrategyRunner(sink=FailedSink())
     runner.state = FakeState()
-    runner.state.owner_id = runner._owner_id
-    runner._ownership_acquired = True
+    runner.state.owner_id = runner.ownership.owner_id
+    runner.ownership.acquired = True
     runner.signals = RecordingSignals()
     runner.bus = RecordingBus()
     factory = SignalFactory("DELIVERY_PROBE", timeframe="M15", token="test")
@@ -250,6 +274,9 @@ class FakePositions:
         held = self.held.get((strategy, symbol))
         return [held] if held is not None else []
 
+    async def read_for(self, strategy, symbol):
+        return await self.list_for(strategy, symbol)
+
     async def upsert(self, position):
         self.held[(position.strategy, position.symbol)] = position
         return True
@@ -274,8 +301,8 @@ def _runner(state=None, positions=None, sink=None):
     runner.signals = RecordingSignals()
     runner.bus = RecordingBus()
     runner.state = state or FakeState()
-    runner.state.owner_id = runner._owner_id
-    runner._ownership_acquired = True
+    runner.state.owner_id = runner.ownership.owner_id
+    runner.ownership.acquired = True
     runner.positions = positions or FakePositions()
     return runner
 
@@ -400,9 +427,13 @@ class RecordingTelegram:
 
     def __init__(self) -> None:
         self.noted = []
+        self.drawn = []
 
-    def note_signal(self, signal, *, delivery_id, delivery_status, transport, detail=None):
+    def note_signal(
+        self, signal, *, delivery_id, delivery_status, transport, detail=None, draw_chart=True
+    ):
         self.noted.append((signal.position.action, delivery_status, delivery_id, detail))
+        self.drawn.append(draw_chart)
 
 
 async def test_every_delivered_action_is_handed_to_the_telegram_notifier():
@@ -643,7 +674,7 @@ class ClosingStub:
 async def test_a_shutdown_tells_the_chat_the_service_went_down():
     """`make stop` has to produce a message, not just a quiet container exit."""
     runner = _runner()
-    runner._ownership_acquired = False
+    runner.ownership.acquired = False
     runner.events = RecordingEvents()
     runner.status = RecordingStatus()
     runner.bus = ClosingStub()
@@ -667,7 +698,7 @@ async def test_the_announcement_survives_a_chat_that_cannot_be_reached():
             raise RuntimeError("Bot API is unreachable")
 
     runner = _runner()
-    runner._ownership_acquired = False
+    runner.ownership.acquired = False
     runner.events = RecordingEvents()
     runner.status = FailingStatus()
     runner.bus = ClosingStub()
@@ -697,7 +728,7 @@ class OwnedState(ClosingStub):
 
 def _shutdown_runner(sink=None):
     runner = _runner()
-    runner.state = OwnedState(runner._owner_id)
+    runner.state = OwnedState(runner.ownership.owner_id)
     runner.events = RecordingEvents()
     runner.status = RecordingStatus()
     runner.bus = ClosingStub()
@@ -713,7 +744,7 @@ async def test_a_clean_shutdown_releases_the_ownership_claim():
 
     await runner._close_resources(record_event=False)
 
-    assert runner.state.released == [runner._owner_id]
+    assert runner.state.released == [runner.ownership.owner_id]
     assert "ownership_retained" not in runner.events.recorded
 
 
@@ -738,5 +769,5 @@ async def test_a_failed_cleanup_keeps_the_claim_and_records_why(caplog):
     retained = [entry for entry in runner.events.details if entry["event"] == "ownership_retained"]
     assert retained, "the retained claim left no audit row"
     assert retained[0]["level"] == "WARNING"
-    assert retained[0]["payload"]["owner_id"] == runner._owner_id
+    assert retained[0]["payload"]["owner_id"] == runner.ownership.owner_id
     assert "qte-control owner clear" in caplog.text

@@ -23,7 +23,7 @@ COMMANDS = [
     BotCommand(command="strategies", description="Mounted strategy repos and their build"),
     BotCommand(command="mapping", description="Which strategies trade which symbols"),
     BotCommand(command="provider", description="What each data provider is asked to feed"),
-    BotCommand(command="forecast", description="Run forecasts: all | MODEL, all | SYMBOL"),
+    BotCommand(command="forecast", description="Run forecasts: pick a model, then a symbol"),
     BotCommand(command="models", description="Mounted forecast repos and their build"),
     BotCommand(command="broadcast", description="Public forecast feed: on | off"),
     BotCommand(command="broadcast_models", description="Models posted publicly: add | remove"),
@@ -31,6 +31,8 @@ COMMANDS = [
     BotCommand(command="positions", description="Open positions"),
     BotCommand(command="closed", description="Recently closed positions"),
     BotCommand(command="flat", description="Close positions: all | SYMBOL | STRATEGY"),
+    BotCommand(command="entries", description="Stop or resume new positions of one strategy"),
+    BotCommand(command="weekend", description="Weekend mode: stop or resume all new positions"),
     BotCommand(command="prevent", description="Stop deciding: all | SYMBOL | STRATEGY"),
     BotCommand(command="allow", description="Resume deciding: all | SYMBOL | STRATEGY"),
     BotCommand(command="warmup", description="Re-request warm-up bars: all | SYMBOL"),
@@ -47,13 +49,15 @@ HELP = """<b>QTE engine</b> — book <code>{namespace}</code>
 /strategies — each mounted strategy repository: the build deployed and what it publishes
 /mapping — the symbol to strategy table, and the parameters each pair runs with
 /provider — each data provider's plan: the symbols it feeds, and its own knobs
-/forecast <code>all | MODEL  all | SYMBOL</code> — run forecasts now; bare, it lists the models
+/forecast <code>all | MODEL  all | SYMBOL</code> — run forecasts now; bare, it offers buttons
 /models — each mounted forecast model repository: the build deployed and what it publishes
 /positions — what is open right now
 /closed — positions that are over, newest first
 
 <b>Act</b>
 /flat <code>all | SYMBOL | STRATEGY</code> — close positions (asks first)
+/entries — stop or resume new positions of one strategy, picked from a list
+/weekend — weekend mode: stop or resume new positions of every strategy
 /prevent <code>all | SYMBOL | STRATEGY</code> — stop deciding on closed bars
 /allow <code>all | SYMBOL | STRATEGY</code> — resume deciding
 /warmup <code>all | SYMBOL</code> — ask the vendor for the warm-up window again
@@ -78,8 +82,12 @@ named stays private, and so does every manual /forecast. The setting is kept in
 Redis and read again before each scheduled message, so it applies to the next
 one without a restart.
 
+<b>What /entries and /weekend do</b>
+Only new positions stop. Open ones are still managed to their own exit, unless
+you pick the button that also sends a FLAT. Both stay on until you turn them off.
+
 <b>What /prevent does not do</b>
 Bars keep arriving and keep filling the window; only the decision is skipped,
 so /allow resumes on the next bar with no hole behind it. It survives a runner
-restart, and it does not touch a position that is already open — use /flat.
+restart. An open position keeps only its resting stop and target meanwhile.
 """

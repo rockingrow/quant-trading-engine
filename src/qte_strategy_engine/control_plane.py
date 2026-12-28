@@ -2,10 +2,10 @@
 
 Request/reply over NATS rather than an HTTP endpoint, because this repository
 has no control-plane service to hang one on and does not want one — see
-:mod:`qte_strategy_engine.control`. Five actions, each a registered handler on a
+:mod:`qte_strategy_engine.control`. Six actions, each a registered handler on a
 :class:`~qte_shared.bus.ControlRouter`:
 
-``set_shadow_mode`` / ``set_bar_gate``
+``set_shadow_mode`` / ``set_bar_gate`` / ``set_entry_gate``
     Broadcasts. The caller already persisted the change in Redis; this only
     makes the running process re-read it, so a delayed broadcast can never
     overwrite a newer setting.
@@ -33,6 +33,7 @@ from qte_strategy_engine.delivery import DeliveryPipeline
 from qte_strategy_engine.recovery import PositionRecovery
 from qte_strategy_engine.runner_context import SERVICE_NAME, RunnerContext, RunnerHooks
 from qte_strategy_engine.slot import StrategySlot
+from qte_strategy_engine.wider_levels import WiderLevelWatch
 
 log = get_logger(__name__)
 
@@ -54,16 +55,19 @@ class ControlPlane:
         hooks: RunnerHooks,
         delivery: DeliveryPipeline,
         recovery: PositionRecovery,
+        wider_levels: WiderLevelWatch,
         identity: RunnerIdentity,
     ) -> None:
         self._context = context
         self._hooks = hooks
         self._delivery = delivery
         self._recovery = recovery
+        self._wider_levels = wider_levels
         self._identity = identity
         self._router = ControlRouter(SERVICE_NAME)
         self._router.register("set_shadow_mode", self._on_shadow_mode_changed)
         self._router.register("set_bar_gate", self._on_bar_gate_changed)
+        self._router.register("set_entry_gate", self._on_entry_gate_changed)
         self._router.register("ping", self._on_ping)
         self._router.register("status", self._on_status)
         self._router.register("flat", self._on_flat)
@@ -106,6 +110,18 @@ class ControlPlane:
         )
         return {"gate": self._context.bar_gate.to_payload()}
 
+    async def _on_entry_gate_changed(self, command: dict[str, Any]) -> dict[str, Any]:
+        await self._hooks.refresh_entry_gate()
+        entry_gate = self._context.entry_gate
+        log.warning("Entry gate changed - new positions blocked for %s", entry_gate.describe())
+        await self._context.events.record_event(
+            service=SERVICE_NAME,
+            event="entry_gate_changed",
+            level="WARNING",
+            payload=entry_gate.to_payload(),
+        )
+        return {"entry_gate": entry_gate.to_payload()}
+
     async def _on_ping(self, command: dict[str, Any]) -> dict[str, Any]:
         return self.ping_payload()
 
@@ -140,10 +156,12 @@ class ControlPlane:
         """
         await self._hooks.refresh_shadow_mode()
         await self._hooks.refresh_bar_gate()
+        await self._hooks.refresh_entry_gate()
         delivery_paused = not self._context.scope.is_paper and self._context.sink.shadow_mode
         strategies = []
         for slot in self._context.slots:
             gated = self._context.bar_gate.blocks(symbol=slot.symbol, strategy=slot.strategy.name)
+            entries_blocked = self._context.entry_gate.blocks(slot.strategy.name)
             uncertain = slot.key in self._delivery.uncertain_pairs
             strategies.append(
                 {
@@ -156,16 +174,22 @@ class ControlPlane:
                     "newest_bar": slot.buffer[-1].open_time.isoformat() if slot.buffer else None,
                     "open_cycles": list(slot.factory.open_cycles(slot.symbol)),
                     "gated": gated,
+                    "entries_blocked": entries_blocked,
                     "uncertain": uncertain,
-                    # What the chat actually asks: can this pair produce a
-                    # signal on its next closed bar, or is something holding it?
-                    "ready": slot.is_warm and not gated and not uncertain and not delivery_paused,
+                    # What the chat actually asks: can this pair open a trade
+                    # on its next closed bar, or is something holding it?
+                    "ready": slot.is_warm
+                    and not gated
+                    and not entries_blocked
+                    and not uncertain
+                    and not delivery_paused,
                 }
             )
         return {
             **self.ping_payload(),
             "started_at": self._started_at.isoformat(),
             "gate": self._context.bar_gate.to_payload(),
+            "entry_gate": self._context.entry_gate.to_payload(),
             "transport": self._context.sink.transport,
             "strategies": strategies,
         }
@@ -195,23 +219,33 @@ class ControlPlane:
         closed: list[dict[str, str]] = []
         refused: list[dict[str, str]] = []
         moment = datetime.now(UTC)
-        for slot in self._context.slots:
+
+        # Pairs known to hold something go first, so that waiting on a busy pair
+        # that holds nothing never delays a close.
+        def holds_nothing(slot: StrategySlot) -> bool:
+            return not (slot.factory.open_cycles(slot.symbol) or self._wider_levels.cycles(slot))
+
+        for slot in sorted(self._context.slots, key=holds_nothing):
             if not everything and slot.symbol != symbol and slot.strategy.name != strategy:
                 continue
-            if not slot.factory.open_cycles(slot.symbol):
-                continue
-            refusal = _flat_refusal(
-                slot,
-                self._delivery.uncertain_pairs,
-                self._context.sink.shadow_mode,
-                self._context.scope,
-            )
-            if refusal is not None:
-                refused.append(
-                    {"strategy": slot.strategy.name, "symbol": slot.symbol, "reason": refusal}
-                )
-                continue
+            # The lock first: an entry still being delivered is in no book yet, and
+            # a FLAT that looked before it landed would leave it open unmentioned.
             async with slot.lock:
+                # A pair with an unreconciled delivery is reported even when its book
+                # is empty: what is unknown may be an entry the broker did take.
+                if holds_nothing(slot) and slot.key not in self._delivery.uncertain_pairs:
+                    continue
+                refusal = _flat_refusal(
+                    slot,
+                    self._delivery.uncertain_pairs,
+                    self._context.sink.shadow_mode,
+                    self._context.scope,
+                )
+                if refusal is not None:
+                    refused.append(
+                        {"strategy": slot.strategy.name, "symbol": slot.symbol, "reason": refusal}
+                    )
+                    continue
                 for uxid in list(slot.factory.open_cycles(slot.symbol)):
                     position = slot.factory.open_position(slot.symbol, uxid)
                     price = (
@@ -235,14 +269,29 @@ class ControlPlane:
                         refused.append({**record, "reason": "the close was not delivered"})
                     else:
                         closed.append(record)
+                # Closed in this book, but a worker on a wider risk level may hold it.
+                for uxid, failure in (await self._wider_levels.flatten(slot, moment)).items():
+                    record = {
+                        "strategy": slot.strategy.name,
+                        "symbol": slot.symbol,
+                        "signal_uxid": uxid,
+                    }
+                    if failure is None:
+                        closed.append(record)
+                    else:
+                        refused.append({**record, "reason": failure})
 
-        for position in await self._recovery.orphan_positions(everything, symbol, strategy):
+        orphans = await self._recovery.orphan_positions(everything, symbol, strategy)
+        left_book = await self._recovery.orphan_wider_cycles(everything, symbol, strategy)
+        for position in (*orphans, *left_book):
             record = {
                 "strategy": position.strategy,
                 "symbol": position.symbol,
                 "signal_uxid": position.signal_uxid,
             }
-            refusal = await self._recovery.flatten_orphan_cycle(position, moment)
+            refusal = await self._recovery.flatten_orphan_cycle(
+                position, moment, left_book=position in left_book
+            )
             if refusal is None:
                 closed.append(record)
             else:

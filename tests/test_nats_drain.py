@@ -21,19 +21,21 @@ from qte_shared.config import NatsSettings
 
 
 class RecordingClient:
-    """Stands in for a connected ``nats.aio.client.Client``."""
+    """Stands in for ``nats.aio.client.Client`` and keeps the options of its dial."""
 
     is_connected = True
+
+    def __init__(self, captured: dict[str, object]) -> None:
+        self._captured = captured
+
+    async def connect(self, **keywords) -> None:
+        self._captured.clear()
+        self._captured.update(keywords)
 
 
 async def test_the_drain_timeout_reaches_the_client_options(monkeypatch):
     captured: dict[str, object] = {}
-
-    async def capture(**keywords):
-        captured.update(keywords)
-        return RecordingClient()
-
-    monkeypatch.setattr(nats_module.nats, "connect", capture)
+    monkeypatch.setattr(nats_module, "NATSClient", lambda: RecordingClient(captured))
     monkeypatch.setattr(nats_module.settings.nats, "drain_timeout", 5.0)
     bus = NatsBus(url="nats://engine-node:4222", token="tailnet-secret")
 

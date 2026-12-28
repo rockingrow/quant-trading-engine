@@ -296,7 +296,23 @@ class TelegramSink:
             return EditOutcome.FAILED
         payload = self._payload(target, message_text)
         payload["message_id"] = message_id
-        response = (await self._call("editMessageText", payload)).response
+        return await self._edit("editMessageText", target, payload)
+
+    async def edit_caption(self, target: ChatTarget, message_id: str, caption: str) -> EditOutcome:
+        """Rewrite the caption of a photo this bot sent, and leave the photo as it is."""
+        if not self._ready(target):
+            return EditOutcome.FAILED
+        payload = {
+            "chat_id": target.chat_id,
+            "message_id": message_id,
+            "caption": caption,
+            "parse_mode": "HTML",
+        }
+        return await self._edit("editMessageCaption", target, payload)
+
+    async def _edit(self, method: str, target: ChatTarget, payload: dict[str, Any]) -> EditOutcome:
+        """One JSON edit, read the way every edit is."""
+        response = (await self._call(method, payload)).response
         if response is None:
             return EditOutcome.FAILED
         if response.status_code == 200:
@@ -305,9 +321,10 @@ class TelegramSink:
         if "message is not modified" in body:
             return EditOutcome.OK
         log.error(
-            "Telegram editMessageText failed chat_id=%s message_id=%s: %s",
+            "Telegram %s failed chat_id=%s message_id=%s: %s",
+            method,
             target.label,
-            message_id,
+            payload["message_id"],
             response.text,
         )
         if any(marker in body for marker in MESSAGE_GONE_MARKERS):

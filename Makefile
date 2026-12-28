@@ -96,6 +96,9 @@ lock: ## Refresh uv.lock
 
 ##@ Quality
 
+lock-check: ## Fail if uv.lock is behind pyproject.toml
+	uv lock --check
+
 test: ## Run the test suite
 	uv run pytest -q
 
@@ -106,7 +109,7 @@ format: ## Ruff format + import sort
 	uv run ruff format .
 	uv run ruff check --fix .
 
-check: lint test ## Lint and test — what CI runs
+check: lock-check lint test ## Lockfile, lint and test — what CI runs
 
 ##@ Strategies
 

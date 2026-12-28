@@ -22,7 +22,8 @@ QTE emits the broker's `WebhookPayload` (`broker/schemas/webhook_schema.py`):
     "action": "LONG",
     "price": 2334.5, "quantity": 0.01,
     "sl": 2329.5, "tp1": 2340.0, "tp2": 2345.0,
-    "risk_percent": 3.0, "tp1_percent": 50.0, "move_sl_to_be": false,
+    "risk_percent": 3.0, "risk_levels": { "1": { … }, … "5": { … } },
+    "tp1_percent": 50.0, "move_sl_to_be": false,
     "use_equity_sizing": false,
     "is_running": null, "is_scale_position": false,
     "scale_strategy": null, "scaling": null
@@ -129,6 +130,49 @@ instead. Neither key reaches the payload's `inputs`, even when a strategy echoes
 its params there. A worker that sizes from `risk_percent` itself, and not from
 `quantity`, therefore lands on the same size QTE computed.
 
+### Risk levels
+
+The pair's `risk_percent` is the book's default. Every entry also offers itself at
+the levels 1 to 5, where level N risks N percent, for a worker whose owner picked
+one (`/risk` in the broker's bot, or the worker's own `.env`):
+
+```json
+"price": 2334.5, "quantity": 6.0, "sl": 2329.5, "tp": 2345.0, "risk_percent": 3.0,
+"risk_levels": {
+  "1": { "price": 2334.5, "quantity": 3.4638, "sl": 2331.613, "tp": 2340.562, "risk_percent": 1.0 },
+  "5": { "price": 2334.5, "quantity": 7.7459, "sl": 2328.045, "tp": 2348.055, "risk_percent": 5.0 }
+}
+```
+
+- The distances to the stop and to every target are the default's times
+  `(level / default) ^ risk_level_exponent`, so the reward-to-risk ratio stays. The
+  exponent is a mapping key of the pair, from `0` (only the size changes) to `1`
+  (only the bracket does); `0.5` when omitted. It does not reach `inputs`.
+- `quantity` is the rule above at the level's risk and stop.
+- `price` is the same on every level: workers fill at market.
+- A level equal to the default repeats it exactly. A level above
+  `QTE_ACCOUNT__MAX_RISK_PERCENT` is offered at that ceiling. One whose own
+  bracket cannot be traded (a target below zero) keeps the default stop and targets
+  and changes the size alone. Only a level too small for one quantity step is left
+  out; the worker then sizes the default bracket at that percent itself.
+- `risk_levels` is `null` on a close, and on an entry that has no stop to size from.
+- `TP1` names a quantity of the default entry. A worker that sizes the partial by it
+  must scale it by its own entry size, or level 1 would close nearly everything.
+- **The strategy follows the default bracket only.** When the default stop or target
+  is hit, the cycle leaves the book and the strategy sends no exit for it any more. A
+  worker on a wider level then has the stop and target resting on its platform. QTE
+  keeps following such a cycle until the widest level is hit too
+  (`src/qte_strategy_engine/wider_levels.py`), and sends a `FLAT` for it at the weekend
+  cut-off and on an operator's `/flat`. After a restart without that pair in the
+  mapping, `QTE_RUNNER__CLOSE_ORPHAN_POSITIONS=close` ends it like any other cycle of
+  an unmapped strategy, without a `price`. It is not counted against
+  `QTE_ACCOUNT__MAX_OPEN_POSITIONS`, and needs `QTE_RUNNER__BRACKET_WATCH=on`. On a
+  narrower level a later exit finds nothing left to close.
+
+A level is another bracket, not the tested trade with less money on it. Measure one
+with `qte-backtest run --risk-level N`. That run is an approximation: its strategy
+sees the level's fills, while live it sees the default's.
+
 The capital is **fixed** — it does not compound as the account moves. Sizing off
 running equity would make a backtest's later trades depend on its own earlier
 P&L, so two runs differing by one early trade would be sized differently for the
@@ -200,6 +244,39 @@ reconnects, and the worker drops any entry older than its retry window (60
 seconds by default) measured against this field. A signal stamped with its bar's
 open time is already one whole timeframe old when it is published, so on M15 or
 slower it could never be replayed.
+
+### How old an entry may be
+
+The broker holds a new `LONG`/`SHORT` to a limit measured on this field. When it
+first handles one, a `timestamp` more than `SIGNAL_MAX_AGE_SECONDS` (60 by
+default, `0` off) from its own clock, in either direction, gets the signal stored
+as `REJECTED`. No worker sees it. The broker's operator channel is told, **the
+producer is not**: on the NATS transport the publish was already acked, so QTE
+would record `sent` and open a cycle no account holds.
+
+| | Held to the limit |
+| --- | --- |
+| Entry published on `SIGNALS.<strategy>` (the `nats` transport) | always |
+| Entry through `POST /secret/webhook` (the `http` transport) | only with the broker's `SIGNAL_MAX_AGE_GATES_WEBHOOK=true` |
+| Any close | never for its age, but refused when its cycle's entry was `REJECTED` |
+| `SIGNALS_DEMO.<strategy>` | never |
+
+So QTE refuses a late entry itself. `QTE_RUNNER__ENTRY_MAX_AGE` (45 seconds by
+default, `0` off) is checked right before the send, on both transports and in the
+paper book, whichever way the entry got there: a bar caught up after a restart, a
+delayed tick, or a `prepared` outbox row recovered later. A refused entry is a
+`failed` row whose error names its age, it opens no cycle, and the pair trades
+again on its next bar. A close is sent at any age.
+
+It is QTE's **copy of a number it cannot read**: keep it below the broker's limit,
+with room for the publish and the broker's queue, and change the two together.
+An ambiguous entry past it is not resent even inside
+`QTE_RUNNER__DELIVERY_RETRY_MAX_AGE`; its pair stays blocked for reconciliation,
+because the first attempt may have been taken. See
+[when the answer is lost](#when-the-answer-is-lost).
+
+A replay decides every bar at its close and has no such delay, so an entry
+refused here is a trade the backtest took and live did not.
 
 ## The trade cycle
 
@@ -318,13 +395,37 @@ Two consequences worth stating plainly:
 
 - **The `token` field is not verified on this path.** Access to the NATS cluster
   is the authentication. Keep the broker's NATS private, or set a NATS token.
+  A broker running one login per role (its `NATS_USER=broker`) expects
+  `ALGO_BROKER__NATS_USER=engine` with its `NATS_ENGINE_TOKEN` as
+  `ALGO_BROKER__NATS_TOKEN`. That login may publish on `SIGNALS.>`,
+  `SIGNALS_DEMO.>` and `CHARTS.>`, subscribe to `CHART_REDRAW` and read the
+  `SIGNALS` stream's state, and nothing else: a new subject needs the broker's
+  `config/nats/users.base.conf` changed first. Replies to it arrive on
+  `_INBOX_engine.>`. **This mode needs QTE on its own NATS server**: when
+  `QTE_NATS__URL` (or the MT5 ingester) points at the broker's, QTE's bus has no
+  login there and QTE stops completely.
 - **QTE never creates or reconfigures the `SIGNALS` stream.** The broker owns
   it; editing another service's durability guarantees from here would be a bug.
 
 Each outbox row carries a stable `Nats-Msg-Id` across its retries. A confirmed
-send only retries local persistence. Ambiguous live sends require reconciliation
-unless `QTE_RUNNER__DELIVERY_RETRY_MAX_AGE` explicitly enables a bounded retry
-inside a verified broker duplicate window, including time for publication.
+send only retries local persistence.
+
+#### When the answer is lost
+
+A publish that times out may or may not have been stored. On both transports QTE
+sends the stored payload again, unchanged, and relies on the broker to recognise
+it: `signals.idempotency_key` is a digest of the whole payload except `token`,
+unique, and looked up on every delivery.
+
+| | Sent again for | Afterwards |
+| --- | --- | --- |
+| `LONG` / `SHORT` | `QTE_RUNNER__DELIVERY_RETRY_MAX_AGE` (60 s), in practice until `QTE_RUNNER__ENTRY_MAX_AGE` (45 s) | row stays `unknown`, pair blocked |
+| Any close | `QTE_RUNNER__CLOSE_RETRY_MAX_AGE` (3600 s) | row stays `unknown`, pair blocked |
+
+So **the broker must keep recognising a repeated payload for at least an hour**.
+A change there that deletes `signals` rows sooner, or puts something into the
+digest that differs between two copies, has to lower these windows first. Zero
+turns a window off.
 
 ### `http`
 
@@ -336,7 +437,8 @@ What comes back decides whether the outbox reconciles. A refused connection
 and a 4xx sent nothing the broker acted on, so they are `failed`. A timeout, a
 connection dropped after the request was written, and any 5xx — a proxy's 502
 or 504 says nothing about whether the broker took the signal — are `unknown`,
-and the pair stays blocked until the outbox settles it. The request carries the
+and the pair stays blocked until the outbox settles it by
+[sending it again](#when-the-answer-is-lost). The request carries the
 outbox row id as `Idempotency-Key`.
 
 The sink injects the current `ALGO_BROKER__TOKEN` for both transports at send
@@ -392,6 +494,10 @@ strategy state, signal, outbox row or local Telegram message.
 
 ## What QTE does not do
 
+- It does not need a worker. QTE and the broker together are a complete signal
+  service: the broker broadcasts accepted signals on Telegram whether or not
+  anything executes them. Workers are optional consumers, so a signal that none of
+  them takes is a normal outcome and not a delivery failure.
 - It does not subscribe to `{strategy}`, `ADMIN`, `SYSTEM` or `TRADE`. Those are
   the broker↔worker conversation; QTE is upstream of all of it.
 - The strategy loop receives no execution feedback. A worker's fills go to the broker's

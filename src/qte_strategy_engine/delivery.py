@@ -159,11 +159,19 @@ class DeliveryPipeline:
     async def send_staged_signal(
         self, signal: BrokerSignal, delivery_id: str, *, shadow: bool
     ) -> DeliveryResult | None:
-        """Record uncertainty before crossing the broker boundary."""
+        """Record uncertainty before crossing the broker boundary.
+
+        Every route to the broker passes here (a bar, a tick, a row the outbox
+        recovers), so this is where an entry too old to send is refused. The
+        paper book refuses it too, or it would hold cycles the live one does not.
+        """
         await self._hooks.check_ownership()
         await self._hooks.refresh_shadow_mode()
         if shadow != self._context.scope.is_paper:
             raise ValueError("Outbox execution mode does not match the state namespace")
+        refusal = self._refuse_late_entry(signal)
+        if refusal is not None:
+            return refusal
         if shadow:
             return DeliveryResult(
                 status=DeliveryStatus.SHADOW, transport=self._context.sink.transport
@@ -189,12 +197,43 @@ class DeliveryPipeline:
                 status=DeliveryStatus.UNKNOWN, transport=self._context.sink.transport
             )
 
+    def _refuse_late_entry(self, signal: BrokerSignal) -> DeliveryResult | None:
+        """``failed`` for an entry past ``QTE_RUNNER__ENTRY_MAX_AGE``, else ``None``.
+
+        The broker drops such an entry without telling the producer, and then
+        drops the closes of its cycle. Sent anyway, it would be recorded as
+        ``sent`` and leave the runner managing a position no account holds.
+        Closes are never held to an age: they still have something to close.
+        """
+        longest_age = self._settings.entry_max_age
+        if longest_age <= 0 or not signal.position.action.is_entry:
+            return None
+        entry_age = (datetime.now(UTC) - signal.timestamp).total_seconds()
+        if entry_age <= longest_age:
+            return None
+        detail = (
+            f"entry is {entry_age:.1f}s old, past the {longest_age:g}s of QTE_RUNNER__ENTRY_MAX_AGE"
+        )
+        log.warning(
+            "Refused %s for %s %s uxid=%s: %s",
+            signal.position.action.value,
+            signal.strategy,
+            signal.symbol,
+            signal.signal_uxid,
+            detail,
+        )
+        return DeliveryResult(
+            status=DeliveryStatus.FAILED, transport=self._context.sink.transport, detail=detail
+        )
+
     async def finish_delivery(
         self,
         strategy_slot: StrategySlot,
         signal: BrokerSignal,
         delivery_id: str,
         outcome: DeliveryResult,
+        *,
+        is_still_unknown: bool = False,
     ) -> bool:
         """Checkpoint broker acceptance separately from local state persistence.
 
@@ -207,14 +246,24 @@ class DeliveryPipeline:
         delivery id, so a send that was first reported as ambiguous and later
         confirmed updates its own line in the message instead of appending a
         second one. Queuing only, so Telegram is never in front of the next bar.
+        *is_still_unknown* is a resend that settled nothing: the chat already says
+        so, and one is tried every few seconds for up to an hour.
         """
-        self._context.telegram.note_signal(
-            signal,
-            delivery_id=delivery_id,
-            delivery_status=outcome.status,
-            transport=outcome.transport,
-            detail=outcome.detail or None,
+        # A close of a cycle this book is done with is the FLAT for the workers on a
+        # wider risk level. Its closing picture is the one its bracket fill drew.
+        is_in_book = (
+            signal.position.action.is_entry
+            or strategy_slot.factory.open_position(signal.symbol, signal.signal_uxid) is not None
         )
+        if not is_still_unknown:
+            self._context.telegram.note_signal(
+                signal,
+                delivery_id=delivery_id,
+                delivery_status=outcome.status,
+                transport=outcome.transport,
+                detail=outcome.detail or None,
+                draw_chart=is_in_book,
+            )
         if outcome.status is not DeliveryStatus.UNKNOWN:
             self.pending_results[delivery_id] = outcome
         try:
@@ -304,6 +353,7 @@ class DeliveryPipeline:
         strategy_slot.factory.restore_pending_delivery_context(
             strategy_slot.symbol, self._context.signals.recovery_context(pending_row)
         )
+        was_ambiguous = stored_status in AMBIGUOUS
         outcome = self.pending_results.get(delivery_id)
         if outcome is None and stored_status in {
             DeliveryStatus.SENT_PENDING,
@@ -319,15 +369,19 @@ class DeliveryPipeline:
                 return False
             if not pending_row.shadow and stored_status is not DeliveryStatus.PREPARED:
                 elapsed = (datetime.now(UTC) - pending_row.created_at).total_seconds()
-                retry_horizon = self._settings.delivery_retry_max_age
+                retry_horizon = (
+                    self._settings.delivery_retry_max_age
+                    if signal.position.action.is_entry
+                    else self._settings.close_retry_max_age
+                )
                 if retry_horizon <= 0 or not 0 <= elapsed < retry_horizon:
                     log.error(
-                        "Delivery id=%s requires broker reconciliation: outside the configured "
-                        "deduplication horizon; no automatic resend",
+                        "Delivery id=%s (%s) requires broker reconciliation: outside the "
+                        "configured deduplication horizon; no automatic resend",
                         delivery_id,
+                        signal.position.action.value,
                     )
                     return False
-            was_ambiguous = stored_status in AMBIGUOUS
             outcome = await self.send_staged_signal(signal, delivery_id, shadow=pending_row.shadow)
             if outcome is not None and outcome.status is DeliveryStatus.FAILED and was_ambiguous:
                 # Rejecting a retry does not disprove acceptance of the first
@@ -339,7 +393,13 @@ class DeliveryPipeline:
                 )
         if outcome is None:
             return False
-        return await self.finish_delivery(strategy_slot, signal, delivery_id, outcome)
+        return await self.finish_delivery(
+            strategy_slot,
+            signal,
+            delivery_id,
+            outcome,
+            is_still_unknown=was_ambiguous and outcome.status is DeliveryStatus.UNKNOWN,
+        )
 
     async def retry_loop(self) -> None:
         """Continuously reconcile ambiguous sends without requiring a restart."""

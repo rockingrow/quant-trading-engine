@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 import nats.errors
 import pytest
 from ingestion_support import bare_ingestion_service
-from nats.js.errors import NotFoundError
+from nats.js.errors import FetchTimeoutError, NotFoundError
 from pydantic import ValidationError
 
 from qte_ingestion.service import IngestionService
@@ -34,6 +34,7 @@ from qte_shared.models import Candle
 from qte_shared.providers import create_provider, get_provider_class
 from qte_shared.providers.mt5 import Mt5Provider, Mt5Settings, protocol
 from qte_shared.providers.mt5.feed import ACCEPTED_REPLY, BUSY_REPLY, IngesterBarFeed
+from qte_shared.providers.mt5.history import IngesterHistorySource
 from qte_shared.providers.mt5.protocol import IngesterPayloadError, decode_bar_closed
 
 EXAMPLE_PLAN = "config/data_providers/mt5.example.toml"
@@ -151,6 +152,40 @@ def test_a_blank_server_falls_back_to_qtes_own_bus(monkeypatch):
 
     own = Mt5Settings(nats_url="nats://ingester:4222", nats_token="ingester-token")
     assert (own.server_url, own.server_token) == ("nats://ingester:4222", "ingester-token")
+
+
+def test_qtes_login_name_goes_with_qtes_token_only(monkeypatch):
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    monkeypatch.setattr(settings.nats, "token", "qte-password")
+    shared = Mt5Settings()
+    assert (shared.server_user, shared.server_token) == ("qte", "qte-password")
+
+    own = Mt5Settings(nats_url="nats://ingester:4222", nats_token="ingester-token")
+    assert (own.server_user, own.server_token) == ("", "ingester-token")
+
+
+def test_qtes_password_is_never_lent_to_another_server(monkeypatch):
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    monkeypatch.setattr(settings.nats, "token", "qte-password")
+    other = Mt5Settings(nats_url="nats://ingester:4222")
+    assert (other.server_user, other.server_token) == ("", "")
+
+
+def test_a_leftover_token_does_not_replace_qtes_login_on_its_own_server(monkeypatch):
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    monkeypatch.setattr(settings.nats, "token", "qte-password")
+    for address in ("", settings.nats.url):
+        leftover = Mt5Settings(nats_url=address, nats_token="old-shared-token")
+        assert (leftover.server_user, leftover.server_token) == ("qte", "qte-password")
+
+
+def test_the_feed_and_the_history_source_log_in_alike(monkeypatch):
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    monkeypatch.setattr(settings.nats, "token", "qte-password")
+    feed = IngesterBarFeed({"XAUUSD": ("M15",)}, None, Mt5Settings())
+    history = IngesterHistorySource(Mt5Settings())
+    for bus in (feed._default_bus(), history._default_bus()):
+        assert (bus._user, bus._token) == ("qte", "qte-password")
 
 
 def test_the_token_never_shows_in_a_repr():
@@ -420,15 +455,20 @@ class FakeMessage:
 
 
 class FakePullSubscription:
-    def __init__(self, messages: list[FakeMessage]) -> None:
+    def __init__(
+        self,
+        messages: list[FakeMessage],
+        idle_error: type[Exception] = nats.errors.TimeoutError,
+    ) -> None:
         self.pending = list(messages)
+        self.idle_error = idle_error
         self.batches: list[int] = []
 
     async def fetch(self, batch: int = 1, timeout: float | None = 5) -> list[FakeMessage]:
         self.batches.append(batch)
         if not self.pending:
             await asyncio.sleep(0.01)
-            raise nats.errors.TimeoutError
+            raise self.idle_error
         taken, self.pending = self.pending[:batch], self.pending[batch:]
         return taken
 
@@ -562,10 +602,70 @@ async def test_a_full_queue_stops_the_pull_instead_of_refusing_what_it_took():
         await feed.stop()
 
 
+@pytest.mark.parametrize("idle_error", [TimeoutError, nats.errors.TimeoutError, FetchTimeoutError])
+async def test_an_idle_window_keeps_the_connection_whichever_timeout_it_raises(idle_error):
+    """nats-py 2.15 and 2.16 raise the bare built-in class on some idle windows.
+
+    It is not a subclass of the library's own, so it used to reach the reconnect
+    loop: a drop logged with no reason, and a new connection for a quiet market.
+    """
+    subscription = FakePullSubscription([], idle_error)
+    shared_bus = FakeBus(FakeJetStream(subscription))
+    connections: list[FakeBus] = []
+
+    def connect_once_more() -> FakeBus:
+        connections.append(shared_bus)
+        return shared_bus
+
+    async def engine(candle: Candle) -> None:
+        return None
+
+    bar_feed = IngesterBarFeed(
+        {"XAUUSD": ("M15",)}, engine, Mt5Settings(), bus_factory=connect_once_more
+    )
+    bar_feed.start()
+    try:
+        await wait_until(lambda: len(subscription.batches) >= 3)
+        subscription.pending.extend(bars(1))
+        await wait_until(lambda: bar_feed.bars_delivered == 1)
+        assert len(connections) == 1 and not shared_bus.closed
+    finally:
+        await bar_feed.stop()
+
+
 async def test_a_missing_stream_is_reported_not_created():
     feed = feed_for(FakeBus(FakeJetStream(FakePullSubscription([]), stream_exists=False)), None)
     with pytest.raises(ProviderError, match="NATS_JETSTREAM_ENABLED"):
         await feed._consume_stream(feed._bus_factory())
+
+
+@pytest.mark.parametrize("jetstream", [True, False])
+async def test_with_a_login_per_role_qte_creates_the_missing_stream(monkeypatch, jetstream):
+    """The ingester's login may not: whoever creates it picks its republish target."""
+    monkeypatch.setattr(settings.nats, "user", "qte")
+    asked: dict = {}
+
+    async def ensure_stream(name, subjects, **options):
+        asked.update(name=name, subjects=subjects, **options)
+
+    # The stream stays missing under the misconfigured name QTE reads.
+    bus = FakeBus(FakeJetStream(FakePullSubscription([]), stream_exists=False))
+    bus.ensure_stream = ensure_stream
+    feed = feed_for(bus, None, jetstream=jetstream, stream="MISTYPED")
+    if jetstream:
+        with pytest.raises(ProviderError, match="QTE_MT5__STREAM"):
+            await feed._consume_stream(bus)
+    else:
+        bus._closed_event.set()
+        await feed._consume_core(bus)
+
+    # The ingester's own defaults, so a stream made here is the one it would make.
+    assert asked == {
+        "name": "INGESTER",
+        "subjects": ["INGESTER.>"],
+        "duplicate_window": 120.0,
+        "max_age": 604800.0,
+    }
 
 
 async def test_a_core_request_gets_its_200_before_the_engine_runs():
@@ -683,7 +783,7 @@ def test_a_bar_provider_is_asked_for_bar_feeds_with_whole_subscriptions():
     assert on_bar == service._handle_closed_bar
     # The warm-up sink is wired at the same time: a provider that replays its
     # window has somewhere to put it without a second round of configuration.
-    assert on_warmup == service._handle_warmup_bar
+    assert on_warmup == service.warmups.handle_warmup_bar
 
 
 async def test_a_closed_bar_is_staged_as_it_arrives(monkeypatch):

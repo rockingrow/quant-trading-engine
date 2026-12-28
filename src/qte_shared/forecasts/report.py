@@ -44,6 +44,30 @@ class ForecastTrigger(str, Enum):
     REQUEST = "REQUEST"
 
 
+class ForecastTarget(BaseModel):
+    """What has to happen for a line's probability to have come true.
+
+    The model states it, because only the model knows the question it was trained
+    on, and an answer graded by any other rule is worthless as a training label.
+    Bars are counted from the first one after ``as_of``.
+    """
+
+    model_config = ConfigDict(
+        frozen=True, from_attributes=True, allow_inf_nan=False, extra="forbid"
+    )
+
+    #: The level at the ``as_of`` bar.
+    price: float
+    #: How much the level moves with every later bar; a sloped neckline has one.
+    slope_per_bar: float = 0.0
+    #: ``touch``: a bar trades at the level. ``close``: a bar closes beyond it.
+    basis: Literal["touch", "close"] = "touch"
+    #: A trade beyond this price, on the other side, ends the question with a no.
+    limit: float | None = None
+    #: Bars after which the answer is no.
+    horizon_bars: int = Field(ge=1, le=2000)
+
+
 class ForecastLine(BaseModel):
     """One finding: a zone, a pattern, a level."""
 
@@ -61,6 +85,16 @@ class ForecastLine(BaseModel):
     #: The same probability for any level at the same distance.
     baseline: float | None = Field(default=None, ge=0, le=1)
     detail: str = Field(default="", max_length=400)
+    #: How the service tells whether it came true. Without one it is stored, never graded.
+    target: ForecastTarget | None = None
+    #: The numbers the model read, by name: kept beside the answer to train on again.
+    features: dict[str, float] = Field(default_factory=dict, max_length=64)
+
+    @model_validator(mode="after")
+    def _target_has_a_direction(self) -> ForecastLine:
+        if self.target is not None and self.direction is None:
+            raise ValueError(f"{self.label!r} has a target, so it must say UP or DOWN")
+        return self
 
     @model_validator(mode="after")
     def _probability_has_a_baseline(self) -> ForecastLine:
@@ -138,6 +172,7 @@ __all__ = [
     "ForecastReport",
     "ForecastResult",
     "ForecastState",
+    "ForecastTarget",
     "ForecastTrigger",
     "SymbolForecast",
 ]

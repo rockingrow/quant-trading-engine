@@ -59,7 +59,7 @@ def serve_directory(monkeypatch, loaded, disabled: dict[str, Path] | None = None
     from qte_shared.strategies.plugin_loader import StrategyDirectory
 
     monkeypatch.setattr(
-        "qte_strategy_engine.runner.read_strategy_directory",
+        "qte_strategy_engine.slot_builder.read_strategy_directory",
         lambda *a, **k: StrategyDirectory(loaded=list(loaded), disabled=dict(disabled or {})),
     )
 
@@ -83,7 +83,7 @@ def build(runner, monkeypatch, mapping_file: Path | None):
     monkeypatch.setattr(
         settings.engine, "mapping_file", mapping_file or Path("does-not-exist.toml")
     )
-    runner._build_slots()
+    runner.slot_builder.build()
     return {(slot.strategy.name, slot.symbol) for slot in runner.slots}
 
 
@@ -245,7 +245,7 @@ def test_the_mapped_symbols_reach_the_signal_factory(runner, monkeypatch, tmp_pa
     slot = runner.slots[0]
     assert slot.symbol == "BTCUSDT", "the table may be lower case; the wire is not"
     assert slot.key == ("GOLD_SCALP", "BTCUSDT")
-    assert runner._by_subject[("BTCUSDT", "M15")] == [slot]
+    assert runner.decisions.by_subject[("BTCUSDT", "M15")] == [slot]
 
 
 def test_an_empty_mapping_object_is_falsy_but_a_read_one_is_not():

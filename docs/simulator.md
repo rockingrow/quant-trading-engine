@@ -112,6 +112,8 @@ QTE_NATS__SUBJECT_PREFIX=QTE
 # ── Broker delivery: built and audited, never sent ────────────────────
 ALGO_BROKER__TRANSPORT=nats
 ALGO_BROKER__NATS_URL=
+# With QTE_NATS__USER=qte the sink no longer borrows QTE's login: name it here,
+# ALGO_BROKER__NATS_USER=qte and the value of QTE_NATS__TOKEN, or it refuses to start.
 ALGO_BROKER__NATS_TOKEN=
 ALGO_BROKER__HTTP_URL=http://127.0.0.1:8080
 ALGO_BROKER__TOKEN=

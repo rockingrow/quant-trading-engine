@@ -125,7 +125,11 @@ class BrokerSink:
                 self._bus = NatsBus(
                     url=settings.broker_nats_url,
                     token=settings.broker_nats_token,
+                    user=settings.broker.nats_user,
                     name="qte-broker-sink",
+                    # Without it one refused login would fail every later
+                    # signal as "not connected" until somebody restarts.
+                    recover=True,
                 )
             await self._bus.connect()
         else:

@@ -161,6 +161,7 @@ class BacktestReport:
                 "risk_percent": result.risk_percent,
                 "dynamic_risk": result.dynamic_risk,
                 "max_risk_percent": result.max_risk_percent,
+                "risk_level": result.risk_level,
                 "strategy_meta": result.strategy_meta,
             },
             "data": {
@@ -422,6 +423,8 @@ def _closed(positions: Sequence[SimulatedPosition]) -> list[SimulatedPosition]:
 def _risk_summary(result: BacktestResult) -> str:
     """How entries were risked, for the Markdown header line."""
     base_risk = _fmt(result.risk_percent, "{:.2f}%")
+    if result.risk_level is not None:
+        return f"risk level {result.risk_level} on every entry (default {base_risk})"
     if not result.dynamic_risk:
         return f"{base_risk} risk per entry"
     ceiling = _fmt(result.max_risk_percent, "{:.2f}%", "uncapped")

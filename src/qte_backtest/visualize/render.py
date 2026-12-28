@@ -20,7 +20,7 @@ from qte_backtest.visualize.view import build_view
 
 #: Bumped when the embedded view object changes shape, so a stale asset paired
 #: with a fresh view is a visible mismatch rather than a blank panel.
-VIEW_VERSION = "1"
+VIEW_VERSION = "2"
 
 
 def render_html(report: dict[str, Any], *, title: str | None = None) -> str:

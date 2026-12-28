@@ -5,6 +5,8 @@ positions — is described as a :class:`Paginator`: a headline, some
 :class:`Section` s and a footer. The paginator cuts it into pages that each fit
 one iPhone 14 Pro screen, and a :class:`PageStore` serves them behind Prev/Next
 buttons in a single message. A new list command needs no paging code of its own.
+A reply the operator picks from is a :class:`ChoiceMenu`, the same thing with a
+button for each choice.
 
 Pages are measured in the lines a phone actually draws, not in rows or
 characters: a long strategy name or a wide table row wraps, and counts for
@@ -30,7 +32,7 @@ import unicodedata
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any
 
@@ -315,6 +317,10 @@ class Paginator:
         heading = section.titled(continued=continued)
         return f"{heading}\n{content}" if heading else content
 
+    def choice_rows(self, number: int) -> list[list[InlineKeyboardButton]]:
+        """The buttons page *number* carries above Prev/Next; a plain list has none."""
+        return []
+
     def render_whole(self) -> str:
         """Everything in one message, however tall, for a reply its source pages.
 
@@ -331,6 +337,69 @@ class Paginator:
         if len(self.page_texts) == 1:
             return self.page_texts[0]
         return f"{self.page_texts[number]}\n{page_mark(number, len(self.page_texts))}"
+
+
+@dataclass(frozen=True)
+class Choice:
+    """One button: what it says, and the callback data it sends."""
+
+    label: str
+    callback_data: str
+
+
+#: Rows of choices on one page, and the text lines each takes from the screen.
+CHOICE_ROWS_PER_PAGE = 7
+LINES_PER_CHOICE_ROW = 2
+
+
+class ChoiceMenu(Paginator):
+    """A reply whose choices are buttons, a page of them at a time.
+
+    ``pinned`` stay on every page, one a row, above the rest. The text and the
+    choices are paged separately, so the shorter one keeps showing its last page.
+    """
+
+    def __init__(
+        self,
+        headline: str = "",
+        sections: Sequence[Section] = (),
+        *,
+        choices: Sequence[Choice],
+        pinned: Sequence[Choice] = (),
+        columns: int = 1,
+        footer: str = "",
+        screen: Screen = IPHONE_14_PRO,
+    ) -> None:
+        self._pinned = [[choice] for choice in pinned]
+        rows = [
+            list(choices[begins : begins + columns]) for begins in range(0, len(choices), columns)
+        ]
+        self._choice_pages = [
+            rows[begins : begins + CHOICE_ROWS_PER_PAGE]
+            for begins in range(0, len(rows), CHOICE_ROWS_PER_PAGE)
+        ] or [[]]
+        tallest = len(self._pinned) + len(self._choice_pages[0])
+        super().__init__(
+            headline,
+            sections,
+            footer=footer,
+            screen=replace(screen, line_budget=screen.line_budget - LINES_PER_CHOICE_ROW * tallest),
+        )
+
+    @cached_property
+    def page_texts(self) -> list[str]:
+        texts = super().page_texts
+        return texts + texts[-1:] * (len(self._choice_pages) - len(texts))
+
+    def choice_rows(self, number: int) -> list[list[InlineKeyboardButton]]:
+        shown = self._choice_pages[min(number, len(self._choice_pages) - 1)]
+        return [
+            [
+                InlineKeyboardButton(text=choice.label, callback_data=choice.callback_data)
+                for choice in row
+            ]
+            for row in (*self._pinned, *shown)
+        ]
 
 
 def page_mark(number: int, page_count: int) -> str:
@@ -389,11 +458,13 @@ class PageStore:
     @staticmethod
     def _rendered(reply_token: str, paginator: Paginator, number: int) -> dict[str, Any]:
         number = min(max(0, number), len(paginator.page_texts) - 1)
-        return {
-            "text": paginator.render_page(number),
-            "reply_markup": page_keyboard(
-                number,
-                len(paginator.page_texts),
-                lambda target: f"{CALLBACK_PREFIX}:{reply_token}:{target}",
-            ),
-        }
+        keyboard = page_keyboard(
+            number,
+            len(paginator.page_texts),
+            lambda target: f"{CALLBACK_PREFIX}:{reply_token}:{target}",
+        )
+        choice_rows = paginator.choice_rows(number)
+        if choice_rows:
+            page_rows = keyboard.inline_keyboard if keyboard else []
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[*choice_rows, *page_rows])
+        return {"text": paginator.render_page(number), "reply_markup": keyboard}

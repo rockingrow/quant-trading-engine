@@ -346,6 +346,16 @@ def test_nats_serves_the_tailnet_token_and_refuses_to_render_without_one(render_
     assert "QTE_NATS__TOKEN" in refusal
 
 
+def test_the_nats_logins_reach_the_server_and_are_off_by_default(render_compose):
+    server = render_compose()["services"]["nats"]["environment"]
+    assert (server["QTE_NATS__USER"], server["QTE_NATS__INGESTER_TOKEN"]) == ("", "")
+
+    server = render_compose({"QTE_NATS__USER": "qte", "QTE_NATS__INGESTER_TOKEN": "second"})
+    environment = server["services"]["nats"]["environment"]
+    assert environment["QTE_NATS__USER"] == "qte"
+    assert environment["QTE_NATS__INGESTER_TOKEN"] == "second"
+
+
 # ── Tailscale ─────────────────────────────────────────────────────────────
 #
 # Three files describe one setup and nothing this repository runs validates
@@ -567,9 +577,8 @@ FORECAST_WITHHELD = {
     "ALGO_BROKER__NATS_TOKEN": "broker-nats-secret",
     "QTE_BOT__TELEGRAM_TOKEN": "bot-secret",
     "QTE_DATA_PROVIDER_API_KEY": "vendor-secret",
-    "QTE_CONTAINER_POSTGRES_DSN": "postgresql+asyncpg://u:database-secret@db/audit",
-    "POSTGRES_PASSWORD": "postgres-secret",
     "QTE_MT5__NATS_TOKEN": "ingester-secret",
+    "QTE_NATS__INGESTER_TOKEN": "ingester-login-secret",
     "TAILSCALE_AUTHKEY": "tailnet-secret",
     # An address may carry a login, and no model has a reason to reach the broker.
     "ALGO_BROKER__NATS_URL": "nats://user:first-login@broker:4222",
@@ -597,12 +606,35 @@ def test_the_forecast_container_is_given_no_credential_it_does_not_use(render_co
     assert environment["QTE_TELEGRAM__BOT_TOKEN"] == "telegram"
 
 
+def test_the_forecast_container_reaches_the_database_the_engine_uses(render_compose):
+    """Forecasts are kept there; under any other name the login stays withheld."""
+    document = render_compose(
+        {
+            "POSTGRES_PASSWORD": "postgres-secret",
+            "QTE_CONTAINER_POSTGRES_DSN": "postgresql+asyncpg://u:p@db/audit",
+        },
+        profiles=("forecast",),
+    )
+    services = document["services"]
+    environment = services["qte-forecast"]["environment"]
+    runner = services["strategy-runner"]["environment"]
+    for variable in ("QTE_POSTGRES__DSN", "QTE_POSTGRES__PASSWORD", "QTE_POSTGRES__HOSTNAME"):
+        assert environment[variable] == runner[variable] != "", variable
+    assert environment["POSTGRES_PASSWORD"] == ""
+    assert environment["QTE_CONTAINER_POSTGRES_DSN"] == ""
+
+
 def test_the_forecast_service_is_fenced_off_from_the_trading_stack(render_compose):
     services = render_compose(profiles=("forecast",))["services"]
     forecast = services["qte-forecast"]
     for service_name, definition in services.items():
         assert "qte-forecast" not in definition.get("depends_on", {}), service_name
-    assert set(forecast["depends_on"]) == {"redis-cache", "nats"}
+    assert set(forecast["depends_on"]) == {
+        "redis-cache",
+        "nats",
+        "postgres-audit",
+        "db-migrate",
+    }
     assert int(forecast["mem_limit"]) <= 512 * 1024 * 1024
     assert float(forecast["cpus"]) <= 1
     mounts = {volume["target"]: volume for volume in forecast["volumes"]}
@@ -672,6 +704,8 @@ def test_a_new_secret_in_env_example_must_be_withheld_or_claimed_by_the_forecast
     used = {"QTE_NATS__TOKEN", "QTE_TELEGRAM__BOT_TOKEN", "QTE_TELEGRAM__LOG_BOT_TOKEN"}
     # Not a credential: the provider list, joined.
     used.add("QTE_STATE__PROVIDER_KEY")
+    # The engine's own database, where the forecasts are kept.
+    used |= {"QTE_POSTGRES__DSN", "QTE_POSTGRES__PASSWORD"}
     environment = render_compose(profiles=("forecast",))["services"]["qte-forecast"]["environment"]
     assert secrets - used
     for variable in secrets - used:

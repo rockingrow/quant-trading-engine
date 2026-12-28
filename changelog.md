@@ -5,6 +5,193 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-28
+
+### Added
+
+- **The README opens with a picture of the ecosystem**: the services around QTE and what
+  passes between them (`docs/assets/ecosystem-landscape.png`).
+- **Every entry carries the same trade at risk levels 1 to 5.** The pair's
+  `risk_percent` stays the default and fills the same fields as before; the new
+  `position.risk_levels` holds price, quantity, SL and TP for each level, nearer to
+  the entry below the default and wider above it. A worker takes one when its owner
+  picked it with `/risk` in the broker's bot or in its own `.env`. QTE's Telegram
+  message lists all of them. `risk_level_exponent` in the mapping sets how far the
+  bracket moves (0.5 by default), `QTE_ACCOUNT__MAX_RISK_PERCENT` caps every level,
+  and `qte-backtest run --risk-level N` replays one. When the default bracket is hit,
+  a worker on a wider level may still hold the trade: the weekend flat and `/flat`
+  close it there too, while the strategy sends no further exit for it. That holds for
+  a pair since dropped from the mapping as well. `/flat` in the bot counts these
+  trades separately. A run with `--risk-level` does not become the "Latest artefacts"
+  of the strategy's concept document. Update the workers and the
+  broker first. A worker with `USE_CUSTOM_RISK_PERCENTAGE=true` and a whole
+  `RISK_PERCENTAGE` from 1 to 5 takes that level's SL and TP as soon as this runs.
+- **The sample messages are the ones the broker and the ingester keep.** The files
+  under `examples/algo-trading-broker/` and `examples/nats/` now match theirs
+  exactly, chart and drill messages included, and a test fails when QTE sends a
+  field no sample shows. No message changed.
+- **QTE's own NATS can run one login per role** (`QTE_NATS__USER=qte`, blank by
+  default). The ingester then logs in as `ingester` with
+  `QTE_NATS__INGESTER_TOKEN` and may only publish bars and answer history
+  requests: a password leaked from its machine no longer sends the engine a
+  `FLAT`, switches shadow mode, reads other clients' messages or deletes a stream.
+  It can still publish false bars. In this mode QTE creates the ingester's stream,
+  `ALGO_BROKER__NATS_TOKEN` is no longer borrowed from `QTE_NATS__TOKEN` (nor
+  once `ALGO_BROKER__NATS_USER` is set), and NATS does not start on a missing,
+  reused or unusable password. Needs the ingester version that knows `NATS_USER`;
+  the switching steps and the way back are in `docs/mt5-ingester.md`. Blank
+  changes nothing.
+- **New positions can be stopped while the open ones run on.** `/entries` lists
+  every strategy and stops or resumes one; `/weekend` switches weekend mode, which
+  stops them all, crypto included, until it is switched off. Exits still leave as
+  usual, unlike under `/prevent`. Both offer to send a `FLAT` for what is open.
+  Restart the runner and the bot together: an older runner ignores the block.
+- **`/forecast` is picked with buttons**: all models or one, then all symbols or
+  one. The typed form still works. A bare `/forecast` no longer prints every
+  model's parameters; choosing the model does.
+
+- **The engine can log in to the broker's NATS by name**
+  (`ALGO_BROKER__NATS_USER`, blank by default). A broker that runs one login per
+  role expects `engine` here, with its `NATS_ENGINE_TOKEN` as
+  `ALGO_BROKER__NATS_TOKEN`; that login can hand in signals and charts but not
+  command workers. Blank keeps the shared token, so deploy this version first and
+  set the variable when the broker switches. QTE's own NATS is unchanged.
+- **Every section and tab of the backtest dashboard explains its own numbers.** A
+  footer says what each figure measures, whether higher or lower is better, and
+  what a high and a low value mean. One button folds all of them.
+- **The dashboard scores how strong a strategy is.** A new "Strategy strength"
+  section holds 24 figures, among them daily Sharpe and Sortino, Calmar, Ulcer
+  index, SQN, expected shortfall and probabilistic Sharpe. 21 of them carry a
+  verdict and its threshold. Its Robustness tab redraws the trades at random to show the
+  drawdown bad luck could bring, and follows expectancy through the run. There is
+  also a year-by-month return grid, and results by weekday and entry hour. The
+  JSON is unchanged: `qte-backtest chart <file>.json` adds all of it to an old
+  report. See `docs/backtest-report.md`.
+- **Coding agents can read an optional knowledge vault kept outside this
+  repository.** `AGENTS.md` now says when to consult it and that code, `docs/`
+  and the repository's own rules win over it. Its path comes from the
+  `QTE_KNOWLEDGE_DIR` environment variable of the person running the agent; when
+  that is unset nothing changes. No service reads the variable, so it does not
+  belong in `.env` and an operator has nothing to do.
+- **A forecast is kept and followed until the market has answered it.** Every
+  scheduled forecast is stored in Postgres, graded at each close of its timeframe
+  and marked with how each of its lines ended: reached, invalidated or expired,
+  after how many bars, and how far price went both ways. The rule is the one the
+  model states in the new optional `target` of a line, so an outcome is the label
+  its training would have given it; `features` keeps what the model read. See
+  `docs/forecasts.md`.
+- **The message of a forecast shows what happened.** Once a level has its answer
+  the picture is replaced, in the private chats and the public channels, by one
+  that runs on past the forecast with the outcome marked, and the text shrinks to
+  a row for each level. Nothing new is posted.
+- **A position chart shows the forecasts alive on its symbol**, faintly behind the
+  candles and only as far as they were known at its last bar. The broker and the
+  broadcast chats get a picture with only the models `/broadcast` makes public.
+  `QTE_CHART__SHOW_FORECASTS=false` switches it off.
+
+### Changed
+
+- **The ecosystem picture in the README is redrawn.** Every service has a torch logo in its own
+  colour, QTE and the broker are the largest, and MT5 and Binance are two separate paths into
+  the ingester and out of the worker (`docs/assets/ecosystem-landscape.png`).
+- **The docs say that no worker is needed.** QTE and the broker are a complete
+  signal service whose signals are read on Telegram, so a signal that no worker
+  takes is a normal outcome. Nothing in the engine changed.
+- **The strategy runner and the ingestion service are split by responsibility.**
+  Slot building, the decision path, the gates, the weekend flat and ownership now
+  have their own modules in `qte_strategy_engine`, and the candle outbox, vendor
+  history, warm-up batches and operator control in `qte_ingestion`. No behaviour
+  or log message changed; lines from the moved code carry their new logger name.
+- **The instructions for coding agents cost about half as many tokens.**
+  `AGENTS.md` and `CLAUDE.md` are loaded on every request, so they now hold only
+  what an agent would otherwise get wrong, with one list of the actions that need
+  the user's word. The table of which file owns what moved to the new
+  `docs/code-map.md`, which is searched when it is needed. No rule in `AUDIT.md`
+  changed, and an operator has nothing to do.
+- **The forecast container now holds the engine's Postgres login** and waits for
+  the migrations. Run `make db-upgrade`, then rebuild every service together: a
+  runner or a bot from before this version refuses a result that has a `target`.
+
+### Removed
+
+- **The unused `orjson` dependency is gone.** No code imported it, and releases up
+  to 3.13.0, the newest, have four open security advisories without a fix.
+  Rebuild the images to drop it from them.
+
+### Fixed
+
+- **A lost acknowledgement no longer blocks a pair until somebody acts.** One timed-out
+  send left its row `unknown` and the strategy unasked, so an open position got no
+  further exit from QTE. The outbox now sends the stored signal again, unchanged: an
+  entry for `QTE_RUNNER__DELIVERY_RETRY_MAX_AGE` (now 60 seconds, was 0) and never past
+  `QTE_RUNNER__ENTRY_MAX_AGE`, a close for the new `QTE_RUNNER__CLOSE_RETRY_MAX_AGE`
+  (one hour). `algo-trading-broker` recognises the copy by its content and opens no
+  second trade. Past the window the pair stays blocked, as before. **Check `.env`**: a
+  `DELIVERY_RETRY_MAX_AGE=0` copied from the old example still turns it off for
+  entries; set both to `0` if the consumer is not `algo-trading-broker`.
+- **One failed Redis read no longer stops the runner.** An ownership claim that could
+  not be read was treated as one that was lost. The runner now holds every decision and
+  delivery until it can be read, for at most `QTE_RUNNER__OWNERSHIP_READ_GRACE` (60
+  seconds), then goes on where it stood with the stored shadow switch. A claim that
+  another runner holds still stops it at once.
+- **A NATS connection the server closed with an error is opened again.** The client
+  gives up for good on errors such as a refused login or a connection limit, and the
+  runner, ingestion, the forecast service and the bot then ran on without NATS; on the
+  broker connection every signal failed. Each now opens a new connection and restores
+  its subscriptions. See `docs/operations.md`.
+- **A NATS that stays away no longer repeats the same error on every attempt.** With
+  `QTE_TELEGRAM__LOG_ERRORS_ENABLED` on, each service sent it to Telegram about once a
+  minute. It is now an `ERROR` once and then every five minutes, a `WARNING` in between.
+- **A NATS connection attempt that fails closes its socket.** Against a server that
+  accepts connections and does not answer, each attempt left one open for a while.
+- **Starting the stack no longer rewrites `uv.lock`.** The lockfile still recorded
+  1.0.1 after the 1.1.0 version bump, so `uv run` relocked it in every checkout.
+  `make check` now runs `make lock-check` first and fails on a stale lockfile.
+
+- **`/entries` can block a strategy while the runner is down, whatever the mount
+  record holds.** The bot offered only the strategies the last
+  `make strategy-mount` had recorded, so without that record a button was refused
+  as out of date and the block was not stored. It now offers the mapped ones too.
+- **A position opened before a restart can be managed again by its strategy.**
+  After a restart the runner told a strategy only the ids of its open cycles, so
+  one that keeps its own record of a trade no longer closed on its own conditions;
+  the broker's stop and target were all that was left. `StrategyContext` now
+  carries `open_positions` (levels and sizes, on every decision, live and in a
+  backtest) and `recent_exits` (what ended inside the window, on the first live
+  decision). Both are additive: a strategy that ignores them behaves as before,
+  and one that keeps its own record has to read them to benefit.
+- **A restart no longer loses a position that only one store kept.** The runner
+  read Postgres only when Redis was completely empty, so a cache that had lost one
+  of several cycles went unnoticed. It now reads both, settles every difference and
+  writes the result back. It refuses to start when Postgres cannot be read.
+- **Redis and Postgres are kept equal to the running book.** A new check compares
+  them every `QTE_RUNNER__BOOK_CHECK_INTERVAL` seconds (300; 0 turns it off) and
+  rewrites the one where a write had failed.
+- **A backtest reports the stop a first target moved.** The strategy and the signal
+  factory were still holding the original one.
+- **The dashboard no longer understates max drawdown.** The percentage under the
+  headline figure was taken of the highest equity of the whole run instead of the
+  peak the fall started from, so an early drawdown shrank with every later profit.
+  It now matches `metrics.max_drawdown_pct`. Re-render a kept page to correct it.
+- **Smaller dashboard faults**: the equity area no longer slopes to zero after the
+  last trade, a direction without winners no longer shows a loss as its largest
+  profit, charts no longer block scrolling on a phone, and printing includes every
+  tab and the whole trade list.
+- **An entry too old for the broker is no longer recorded as sent.** The broker
+  refuses a `LONG`/`SHORT` stamped more than 60 seconds from its clock and does
+  not tell the producer, while the runner could still send one decided up to 120
+  seconds after its bar closed, on a delayed tick, or from an outbox row recovered
+  later. It then managed a position no account held. An entry older than the new
+  `QTE_RUNNER__ENTRY_MAX_AGE` (45 seconds by default, `0` off) is now recorded as
+  `failed` with its age and opens no cycle, on both transports and in the paper
+  book. Closes go out at any age, and backtests are unchanged. If you changed the
+  broker's `SIGNAL_MAX_AGE_SECONDS`, keep this below it. See
+  `docs/broker-contract.md`.
+- **A quiet market no longer drops the MT5 ingester feed under older nats-py.**
+  Versions 2.15 and 2.16 end some idle fetches with Python's own `TimeoutError`,
+  which the feed took for a lost connection and reconnected, logging a drop with
+  no reason. The locked 2.17.0 no longer does this; the feed now accepts either.
+
 ## [1.1.0] - 2026-12-22
 
 ### Changed

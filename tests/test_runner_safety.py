@@ -126,7 +126,7 @@ async def test_a_second_runner_cannot_restore_or_subscribe_to_the_same_book(monk
         with pytest.raises(RuntimeError, match="ownership is already held"):
             await second_runner.start()
         assert second_runner.bus.handlers == {}
-        assert candle_store.owner_id == first_runner._owner_id
+        assert candle_store.owner_id == first_runner.ownership.owner_id
     finally:
         await first_runner.stop()
     assert candle_store.owner_id is None
@@ -148,8 +148,8 @@ class RecordedEvents:
 
 def as_container_main_process(runner, instance_token):
     """What ``__init__`` sets up when the runner is a container's PID 1."""
-    runner._instance_token = instance_token
-    runner._owner_id = f"{instance_token}:{uuid4()}"
+    runner.ownership.instance_token = instance_token
+    runner.ownership.owner_id = f"{instance_token}:{uuid4()}"
     runner.events = RecordedEvents()
 
 
@@ -160,7 +160,7 @@ async def test_a_restarted_container_reclaims_the_claim_its_crash_left_behind(mo
     as_container_main_process(runner, "container-one")
     await runner.start()
     try:
-        assert candle_store.owner_id == runner._owner_id
+        assert candle_store.owner_id == runner.ownership.owner_id
         assert "ownership_reclaimed" in runner.events.names()
         assert runner.bus.handlers
     finally:
@@ -193,7 +193,7 @@ async def test_a_runner_without_an_instance_token_never_reclaims(monkeypatch):
     candle_store = CandleStore(completed_bars(2))
     candle_store.owner_id = "container-one:crashed-process"
     runner, _, _ = build_runner(monkeypatch, candle_store)
-    assert runner._instance_token is None
+    assert runner.ownership.instance_token is None
     with pytest.raises(RuntimeError, match="ownership is already held"):
         await runner.start()
     assert candle_store.owner_id == "container-one:crashed-process"
@@ -205,15 +205,16 @@ async def test_the_instance_token_is_read_only_when_reclaiming_is_enabled(
 ):
     monkeypatch.setattr(runner_settings, "reclaim_own_claim", reclaim_enabled)
     monkeypatch.setattr(
-        "qte_strategy_engine.runner.container_instance_token", lambda instance_file: "container-one"
+        "qte_strategy_engine.ownership.container_instance_token",
+        lambda instance_file: "container-one",
     )
     runner, _, _ = build_runner(monkeypatch, CandleStore([]))
     if reclaim_enabled:
-        assert runner._instance_token == "container-one"
-        assert runner._owner_id.startswith("container-one:")
+        assert runner.ownership.instance_token == "container-one"
+        assert runner.ownership.owner_id.startswith("container-one:")
     else:
-        assert runner._instance_token is None
-        assert ":" not in runner._owner_id
+        assert runner.ownership.instance_token is None
+        assert ":" not in runner.ownership.owner_id
 
 
 async def test_ownership_loss_blocks_the_next_order_and_requests_shutdown():
@@ -313,7 +314,8 @@ async def test_restart_reconciles_a_confirmed_partial_exactly_once(monkeypatch):
 
 
 @pytest.mark.parametrize("status", ["pending", "unknown"])
-async def test_legacy_or_unknown_live_delivery_is_not_blindly_resent(status):
+async def test_legacy_or_unknown_live_delivery_is_not_blindly_resent(monkeypatch, status):
+    monkeypatch.setattr(runner_settings, "delivery_retry_max_age", 0)
     runner, strategy_slot = _runner(), _slot()
     runner.slots = [strategy_slot]
     runner.signals = RecordingSignals([pending_signal(strategy_slot, status=status)])
@@ -352,7 +354,8 @@ async def test_a_rejected_retry_does_not_disprove_the_original_ambiguous_send(mo
     assert strategy_slot.key in runner.delivery.uncertain_pairs
 
 
-async def test_blocked_first_page_does_not_starve_later_pairs():
+async def test_blocked_first_page_does_not_starve_later_pairs(monkeypatch):
+    monkeypatch.setattr(runner_settings, "delivery_retry_max_age", 0)
     runner, blocked_slot = _runner(), _slot()
     blocked_rows = [pending_signal(blocked_slot, status="unknown") for _ in range(105)]
     later_slot = _slot()
@@ -368,7 +371,8 @@ async def test_blocked_first_page_does_not_starve_later_pairs():
     assert runner.sink.delivery_ids == []
 
 
-async def test_unfinished_older_row_blocks_later_row_of_the_same_pair():
+async def test_unfinished_older_row_blocks_later_row_of_the_same_pair(monkeypatch):
+    monkeypatch.setattr(runner_settings, "delivery_retry_max_age", 0)
     runner, strategy_slot = _runner(), _slot()
     earlier = pending_signal(strategy_slot, status="unknown")
     later_row = pending_signal(strategy_slot, shadow=True)

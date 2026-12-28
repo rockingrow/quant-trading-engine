@@ -66,6 +66,8 @@ function byKind(value, kind) {
     case "percent": return pct(value);
     case "ratio": return num(value, 3);
     case "r": return rMultiple(value);
+    case "points": return value === null ? NA : money(value, 1) + " pts";
+    case "times": return value === null ? NA : num(value, 1) + "×";
     case "count": return value === null ? NA : num(value, Number.isInteger(value) ? 0 : 1);
     default: return num(value);
   }
@@ -442,6 +444,8 @@ function performanceChart(container, view, enabled) {
     if (enabled.cum) {
       const path = series.map((row) => [x(row.t), y(row.cum)]);
       path.unshift([x(from), y(0)]);
+      // Nothing closed after the last trade, so the balance stays where it was.
+      path.push([x(to), y(series[series.length - 1].cum)]);
       const positive = series[series.length - 1].cum >= 0;
       const paint = signGradient(svg, plot, y, lo, hi);
       svg.appendChild(
@@ -691,7 +695,7 @@ function priceChart(container, view) {
   const readout = h("span", { class: "hint muted" });
   add(toolbar, [h("span", { class: "hint muted", text: "Timeframe" }), buttons, reset, readout]);
 
-  const box = h("div", { class: "chart" });
+  const box = h("div", { class: "chart pannable" });
   container.appendChild(toolbar);
   container.appendChild(box);
 
@@ -1178,7 +1182,8 @@ function histogramChart(container, distribution) {
       svg.appendChild(
         svgEl("line", { class: klass, "stroke-width": 1, "stroke-dasharray": "3 3", x1: at, x2: at, y1: plot.y0, y2: plot.y1 })
       );
-      svg.appendChild(svgEl("text", { class: "axis-text mid", x: at, y: plot.y0 - 6, text: `${text} ${label(value)}` }));
+      const textAt = Math.min(Math.max(at, plot.x0 + 42), plot.x1 - 42);
+      svg.appendChild(svgEl("text", { class: "axis-text mid", x: textAt, y: plot.y0 - 6, text: `${text} ${label(value)}` }));
     }
 
     const every = Math.max(1, Math.ceil(bins.length / 7));
@@ -1373,7 +1378,119 @@ function scatterChart(container, points, opts) {
   });
 }
 
+/**
+ * Lines over trade numbers, with an optional band between two of them.
+ *
+ * `lines` are `{ key, class, dash }`; `band` names the keys of its two edges.
+ */
+function lineChart(container, rows, opts) {
+  const keys = opts.lines.map((line) => line.key).concat(opts.band || []);
+  const [lowest, highest] = extentOf(rows.flatMap((row) => keys.map((key) => row[key])));
+  const [lo, hi] = padDomain(Math.min(0, lowest), Math.max(0, highest));
+  const first = rows[0].x;
+  const last = rows[rows.length - 1].x;
+
+  mount(container, 240, (svg, width, height) => {
+    const { plot, y } = frame(svg, width, height, { domain: [lo, hi], yTicks: 5, format: opts.format || compact });
+    const x = scale(first, last, plot.x0, plot.x1);
+    const path = (key) => rows.map((row) => [x(row.x), y(row[key])]);
+    if (opts.band) {
+      const [lower, upper] = opts.band;
+      svg.appendChild(
+        svgEl("path", { class: "fill-blue-soft", d: linePath(path(upper).concat(path(lower).reverse())) + " Z" })
+      );
+    }
+    for (const line of opts.lines) {
+      svg.appendChild(
+        svgEl("path", { class: line.class, "stroke-width": 1.5, "stroke-dasharray": line.dash, d: linePath(path(line.key)) })
+      );
+    }
+    xLabels(
+      svg,
+      plot,
+      niceTicks(first, last, 6).filter(Number.isInteger).map((value) => [x(value), "#" + value])
+    );
+    hover(
+      svg,
+      plot,
+      (px) => {
+        const target = first + ((px - plot.x0) / (plot.w || 1)) * (last - first);
+        let best = rows[0];
+        for (const row of rows) if (Math.abs(row.x - target) < Math.abs(best.x - target)) best = row;
+        return { row: best, x: x(best.x), y: y(best[opts.lines[0].key]) };
+      },
+      (event, found) => showTip(event, opts.head(found.row), opts.tip(found.row))
+    );
+  });
+}
+
+/* ── The guide under every section ───────────────────────────────────
+ *
+ * What each figure measures and which way is good, from `guide.py`. Open by
+ * default, because a reader who needs it does not know to look for it; one
+ * button in the header folds every one of them for a reader who does not.
+ */
+
+const GUIDE_BADGES = {
+  higher: ["↑ higher is better", "up"],
+  lower: ["↓ lower is better", "lower"],
+  balance: ["↔ depends", ""],
+  context: ["context", ""],
+};
+let guidesOpen = true;
+try {
+  guidesOpen = localStorage.getItem("qte-guides") !== "closed";
+} catch (error) {
+  /* Private windows refuse storage; the guides simply start open. */
+}
+
+function guideFooter(key) {
+  const entries = (VIEW.guide || {})[key] || [];
+  if (!entries.length) return null;
+  return h(
+    "details",
+    { class: "guide metric-guide", open: guidesOpen ? "" : null },
+    h("summary", { text: "How to read these numbers" }),
+    h(
+      "div",
+      { class: "metric-rows", role: "table" },
+      h(
+        "div",
+        { class: "metric-row head", role: "row" },
+        ...["Metric", "What it measures", "When it is high", "When it is low"].map((text) =>
+          h("span", { role: "columnheader", text })
+        )
+      ),
+      ...entries.map((entry) => {
+        const [text, klass] = GUIDE_BADGES[entry.better];
+        return h(
+          "div",
+          { class: "metric-row", role: "row" },
+          h("div", { role: "cell" }, h("strong", { text: entry.term }), h("span", { class: "better " + klass, text })),
+          h("div", { role: "cell", text: entry.meaning }),
+          h("div", { role: "cell", "data-label": "High: ", text: entry.high }),
+          h("div", { role: "cell", "data-label": "Low: ", text: entry.low })
+        );
+      })
+    )
+  );
+}
+
+function setGuides(open) {
+  guidesOpen = open;
+  document.querySelectorAll(".metric-guide").forEach((node) => (node.open = open));
+}
+
 /* ── Page furniture ──────────────────────────────────────────────────── */
+
+/** Put the guide `key` under a finished panel. */
+function withGuide(node, key) {
+  add(node, [guideFooter(key)]);
+  return node;
+}
+
+/** One function per tabbed section that lays out its hidden tabs, for print. */
+const tabbedSections = [];
 
 function panel(title, hint, extra) {
   const body = h("div", { class: "body" });
@@ -1383,9 +1500,11 @@ function panel(title, hint, extra) {
 }
 
 /** Pill tabs that swap one body for another, TradingView's own navigation. */
-function tabbed(section, tabs, hint) {
-  const bar = h("div", { class: "tabs" });
-  const body = h("div", { class: "body" });
+function tabbed(section, tabs) {
+  const bar = h("div", { class: "tabs", role: "tablist" });
+  const body = h("div", { class: "body", role: "tabpanel" });
+  let current = 0;
+  let footer = null;
   const buttons = tabs.map((tab, index) =>
     h("button", {
       class: "tab",
@@ -1394,18 +1513,44 @@ function tabbed(section, tabs, hint) {
       "aria-selected": String(index === 0),
       text: tab.label,
       onclick: () => select(index),
+      onkeydown: (event) => {
+        const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+        if (!step) return;
+        event.preventDefault();
+        select((current + step + tabs.length) % tabs.length);
+        buttons[current].focus();
+      },
     })
   );
   function select(index) {
-    buttons.forEach((button, position) => button.setAttribute("aria-selected", String(position === index)));
+    current = index;
+    buttons.forEach((button, position) => {
+      button.setAttribute("aria-selected", String(position === index));
+      button.tabIndex = position === index ? 0 : -1;
+    });
     body.textContent = "";
     tabs[index].render(body);
+    if (footer) footer.remove();
+    footer = guideFooter(tabs[index].guide);
+    if (footer) body.after(footer);
   }
   add(bar, buttons);
   section.node.insertBefore(bar, section.body);
   section.node.replaceChild(body, section.body);
   section.body = body;
   select(0);
+  tabbedSections.push(() =>
+    tabs
+      .filter((tab, index) => index !== current)
+      .map((tab) => {
+        const inner = h("div", { class: "body" });
+        const copy = h("div", {}, h("h3", { class: "print-title", text: tab.label }), inner);
+        // Attached before it is drawn: a chart takes its width from the page.
+        section.node.appendChild(copy);
+        tab.render(inner);
+        return withGuide(copy, tab.guide);
+      })
+  );
   return section;
 }
 
@@ -1547,14 +1692,48 @@ function masthead(view) {
       ? h("span", { class: "chip warn", text: `${critical} critical finding${critical > 1 ? "s" : ""}` })
       : h("span", { class: "chip ok", text: "no critical findings" }),
     h("span", { class: "chip mono", text: `schema ${meta.schema_version}` }),
+    guideButton(),
     h("button", { class: "icon-btn", type: "button", text: "Theme", onclick: toggleTheme }),
     h("button", { class: "icon-btn", type: "button", text: "Print", onclick: () => window.print() })
   );
   return bar;
 }
 
-function statTiles(view) {
+function guideButton() {
+  const label = () => (guidesOpen ? "Hide guides" : "Show guides");
+  const button = h("button", {
+    class: "icon-btn",
+    type: "button",
+    text: label(),
+    title: "Fold or unfold the explanation under every section",
+    onclick: () => {
+      setGuides(!guidesOpen);
+      button.textContent = label();
+      try {
+        localStorage.setItem("qte-guides", guidesOpen ? "open" : "closed");
+      } catch (error) {
+        /* The button still works for this visit. */
+      }
+    },
+  });
+  return button;
+}
+
+/** Links to every section, in reach however far down the page the reader is. */
+function sectionNav(sections) {
   return h(
+    "nav",
+    { class: "section-nav", "aria-label": "Sections" },
+    ...sections.map((node) => {
+      const title = node.querySelector("h2").textContent;
+      node.id = title.toLowerCase().replace(/[^a-z]+/g, "-");
+      return h("a", { href: "#" + node.id, text: title });
+    })
+  );
+}
+
+function statTiles(view) {
+  const tiles = h(
     "div",
     { class: "stats" },
     ...view.headline.map((stat) =>
@@ -1570,6 +1749,7 @@ function statTiles(view) {
       )
     )
   );
+  return withGuide(h("section", { class: "panel" }, tiles), "headline");
 }
 
 function performancePanel(view) {
@@ -1582,7 +1762,119 @@ function performancePanel(view) {
   section.body.appendChild(bar);
   section.body.appendChild(box);
   performanceChart(box, view, state);
-  return section.node;
+  return withGuide(section.node, "performance");
+}
+
+/* ── Strategy strength ───────────────────────────────────────────────── */
+
+function strengthPanel(view) {
+  const counts = view.strength.counts;
+  const section = panel(
+    "Strategy strength",
+    `${counts.strong} strong, ${counts.fair} fair, ${counts.weak} weak` +
+      (view.strength.small_sample ? " — fewer than 30 trades, so none of it is proven" : "")
+  );
+  return tabbed(section, [
+    { label: "Scorecard", guide: "scorecard", render: (body) => scorecardTab(body, view) },
+    { label: "Robustness", guide: "robustness", render: (body) => robustnessTab(body, view) },
+  ]).node;
+}
+
+function scorecardTab(body, view) {
+  const rows = view.strength.rows;
+  const groups = [...new Set(rows.map((row) => row.group))];
+  body.appendChild(
+    h(
+      "div",
+      { class: "score-groups" },
+      ...groups.map((group) =>
+        h(
+          "div",
+          {},
+          h("div", { class: "chart-title", text: group }),
+          ...rows
+            .filter((row) => row.group === group)
+            .map((row) =>
+              h(
+                "div",
+                { class: "score-row" },
+                h("div", {}, h("div", { text: row.label }), h("div", { class: "yardstick", text: row.yardstick })),
+                h("span", { class: "score-value", text: byKind(row.value, row.kind) }),
+                h("span", { class: "verdict " + (row.verdict || ""), text: row.verdict || "—" })
+              )
+            )
+        )
+      )
+    )
+  );
+  body.appendChild(
+    h("p", {
+      class: "hint muted",
+      text: "Verdicts are common rules of thumb on past data, not a forecast. If this version was picked from many tried ones, read every verdict a step lower.",
+    })
+  );
+}
+
+function robustnessTab(body, view) {
+  const boot = view.strength.bootstrap;
+  const rolling = view.strength.rolling;
+  if (!boot.available) {
+    body.appendChild(h("p", { class: "empty", text: "Too few trades to resample: at least 10 are needed." }));
+  } else {
+    body.appendChild(
+      kpis([
+        ["Median drawdown", pct(boot.drawdown_median)],
+        ["Bad-luck drawdown (95%)", pct(boot.drawdown_p95), "down"],
+        ["Bad-luck result (5%)", money(boot.final_p5), tone(boot.final_p5)],
+        ["Chance of a losing run", pct(boot.loss_chance, 1)],
+        ["Chance of halving the account", pct(boot.halving_chance, 1)],
+      ])
+    );
+    const fan = h("div", { class: "chart" });
+    body.appendChild(
+      h("div", {
+        class: "chart-title",
+        style: "margin-top:10px",
+        text: `Range of outcomes: ${num(boot.runs, 0)} random redraws of this run's own trades`,
+      })
+    );
+    body.appendChild(fan);
+    lineChart(fan, boot.fan, {
+      band: ["low", "high"],
+      lines: [
+        { key: "actual", class: "stroke-up" },
+        { key: "middle", class: "stroke-blue", dash: "4 3" },
+      ],
+      head: (row) => `After ${row.x} trades`,
+      tip: (row) => [
+        ["This run", money(row.actual), tone(row.actual)],
+        ["Top of the band", money(row.high)],
+        ["Median redraw", money(row.middle)],
+        ["Bottom of the band", money(row.low)],
+      ],
+    });
+    body.appendChild(
+      h("p", {
+        class: "hint muted",
+        text: "Green: this run. Dashed: the median redraw. Band: 90% of redraws. Trades are drawn independently, so losses that cluster in one market regime can go deeper than shown.",
+      })
+    );
+  }
+  body.appendChild(
+    h("div", { class: "chart-title", style: "margin-top:12px", text: `Rolling expectancy: average R of the last ${rolling.window} trades` })
+  );
+  const box = h("div", { class: "chart" });
+  body.appendChild(box);
+  if (!rolling.available) {
+    box.appendChild(h("p", { class: "empty", text: "Too few trades with an R-multiple for a moving window." }));
+    return;
+  }
+  lineChart(box, rolling.points, {
+    lines: [{ key: "value", class: "stroke-blue" }],
+    format: (value) => num(value, 2) + "R",
+    head: (row) => `Trades ${row.x - rolling.window + 1} to ${row.x}`,
+    tip: (row) => [["Expectancy", rMultiple(row.value), tone(row.value)]],
+  });
 }
 
 function pricePanel(view) {
@@ -1604,17 +1896,18 @@ function pricePanel(view) {
   const box = h("div", {});
   section.body.appendChild(box);
   priceChart(box, view);
-  return section.node;
+  return withGuide(section.node, "price");
 }
 
 function performanceAnalysis(view) {
   const section = panel("Performance analysis");
   const tabs = [
-    { label: "Breakdown", render: (body) => breakdownTab(body, view) },
-    { label: "Periodical", render: (body) => periodicalTab(body, view) },
+    { label: "Breakdown", guide: "breakdown", render: (body) => breakdownTab(body, view) },
+    { label: "Periodical", guide: "periodical", render: (body) => periodicalTab(body, view) },
   ];
-  if (view.benchmarking.available) tabs.push({ label: "Benchmarking", render: (body) => benchmarkTab(body, view) });
-  if (view.growth.available) tabs.push({ label: "Growth and decline", render: (body) => growthTab(body, view) });
+  if (view.monthly.available) tabs.push({ label: "Monthly returns", guide: "monthly", render: (body) => monthlyTab(body, view) });
+  if (view.benchmarking.available) tabs.push({ label: "Benchmarking", guide: "benchmarking", render: (body) => benchmarkTab(body, view) });
+  if (view.growth.available) tabs.push({ label: "Growth and decline", guide: "growth", render: (body) => growthTab(body, view) });
   return tabbed(section, tabs).node;
 }
 
@@ -1626,6 +1919,7 @@ function breakdownTab(body, view) {
       ["Gross loss", money(-data.gross_loss), "down"],
       ["Profit factor", num(data.profit_factor, 3)],
       ["Commission load", pct(data.commission_load)],
+      ["Total cost share", pct(data.cost_share)],
       ["Net P&L", money(data.net_pnl), tone(data.net_pnl)],
     ])
   );
@@ -1650,8 +1944,9 @@ function periodicalTab(body, view) {
     kpis([
       ["Annualised return (CAGR)", pct(data.cagr), tone(data.cagr)],
       ["Total return", pct(data.total_return_pct), tone(data.total_return_pct)],
-      ["Sharpe (per trade)", num(data.sharpe, 3)],
-      ["Sortino (per trade)", num(data.sortino, 3)],
+      ["Sharpe ratio (daily)", num(data.sharpe_daily, 3)],
+      ["Sortino ratio (daily)", num(data.sortino_daily, 3)],
+      ["Sharpe (from trades)", num(data.sharpe, 3)],
     ])
   );
   const box = h("div", { class: "chart" });
@@ -1709,6 +2004,54 @@ function periodicalTab(body, view) {
   );
 }
 
+function monthlyTab(body, view) {
+  const data = view.monthly;
+  const percent = data.unit === "percent";
+  const show = percent ? signedPct : money;
+  const digits = percent ? 1 : 0;
+  body.appendChild(
+    kpis([
+      ["Best month", show(data.best), tone(data.best)],
+      ["Worst month", show(data.worst), tone(data.worst)],
+      ["Average month", show(data.average), tone(data.average)],
+      ["Profitable months", pct(data.winning_pct)],
+    ])
+  );
+  const names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const reach = Math.max(Math.abs(data.best), Math.abs(data.worst)) || 1;
+  const cell = (value) => {
+    if (value === null) return h("td", {});
+    // The number carries the sign; the tint only says how large it is.
+    const share = Math.round(8 + 42 * Math.sqrt(Math.abs(value) / reach));
+    const colour = value > 0 ? "var(--up)" : value < 0 ? "var(--down)" : "transparent";
+    return h("td", {
+      class: "num",
+      style: `background:color-mix(in srgb, ${colour} ${share}%, transparent)`,
+      text: money(value, digits),
+    });
+  };
+  body.appendChild(
+    h("div", {
+      class: "chart-title",
+      style: "margin-top:10px",
+      text: percent ? "Monthly return (% of starting equity)" : "Monthly P&L",
+    })
+  );
+  const rows = data.years.map((row) =>
+    h(
+      "tr",
+      {},
+      h("td", { text: String(row.year) }),
+      ...row.months.map(cell),
+      h("td", { class: "num total " + tone(row.total), text: row.total === null ? "" : money(row.total, digits) })
+    )
+  );
+  const head = h("tr", {}, ...["Year", ...names, "Total"].map((text) => h("th", { text })));
+  body.appendChild(
+    h("div", { class: "table-wrap" }, h("table", { class: "data months" }, h("thead", {}, head), h("tbody", {}, ...rows)))
+  );
+}
+
 function benchmarkTab(body, view) {
   const data = view.benchmarking;
   body.appendChild(
@@ -1748,6 +2091,7 @@ function growthTab(body, view) {
     kpis([
       ["Average run-up duration", data.runup.avg_days === null ? NA : `${num(data.runup.avg_days, 1)} days`],
       ["Average drawdown duration", data.drawdown.avg_days === null ? NA : `${num(data.drawdown.avg_days, 1)} days`],
+      ["Longest time under water", data.underwater_days === null ? NA : `${num(data.underwater_days, 0)} days`],
       ["Max drawdown", `${money(-(data.drawdown.max_amount || 0))} · ${pct(data.drawdown.max_pct)}`, "down"],
       ["Growth and decline periods", `${data.runup.count} up / ${data.drawdown.count} down`],
     ])
@@ -1810,9 +2154,9 @@ function growthTab(body, view) {
 function tradesAnalysis(view) {
   const section = panel("Trades analysis");
   return tabbed(section, [
-    { label: "Distribution", render: (body) => distributionTab(body, view) },
-    { label: "Streaks", render: (body) => streaksTab(body, view) },
-    { label: "Trades analysis details", render: (body) => detailsTab(body, view) },
+    { label: "Distribution", guide: "distribution", render: (body) => distributionTab(body, view) },
+    { label: "Streaks", guide: "streaks", render: (body) => streaksTab(body, view) },
+    { label: "Trades analysis details", guide: "details", render: (body) => detailsTab(body, view) },
   ]).node;
 }
 
@@ -1965,7 +2309,7 @@ function excursionPanel(view) {
       })
     );
   }
-  return section.node;
+  return withGuide(section.node, "excursion");
 }
 
 function diagnosticsPanel(view) {
@@ -1978,7 +2322,7 @@ function diagnosticsPanel(view) {
   const section = panel("Diagnostics", summary || "every rule passed on this run");
   if (!findings.length) {
     section.body.appendChild(h("p", { class: "empty", text: "No findings. Every rule passed on this run." }));
-    return section.node;
+    return withGuide(section.node, "diagnostics");
   }
   for (const finding of findings) {
     section.body.appendChild(
@@ -1998,7 +2342,7 @@ function diagnosticsPanel(view) {
       )
     );
   }
-  return section.node;
+  return withGuide(section.node, "diagnostics");
 }
 
 function tradesPanel(view) {
@@ -2081,7 +2425,7 @@ function tradesPanel(view) {
       })
     );
   }
-  return section.node;
+  return withGuide(section.node, "trades");
 }
 
 function contextPanel(view) {
@@ -2117,6 +2461,7 @@ function contextPanel(view) {
       )
     )
   );
+  withGuide(section.node, "context");
   const guide = Object.entries(view.reading_guide || {});
   if (guide.length) {
     section.node.appendChild(
@@ -2153,14 +2498,41 @@ function toggleTheme() {
   document.documentElement.setAttribute("data-theme", saved || (prefersLight ? "light" : "dark"));
 })();
 
+/* ── Printing ────────────────────────────────────────────────────────
+ *
+ * Paper has no tabs to click and no scrolling list, so the hidden tabs are laid
+ * out below the visible one, the guides open, and the page turns light for the
+ * duration. The trade list prints whole for the same reason.
+ */
+
+let undoPrint = null;
+window.addEventListener("beforeprint", () => {
+  if (undoPrint) return;
+  const theme = document.documentElement.getAttribute("data-theme");
+  const guides = [...document.querySelectorAll(".metric-guide")].map((node) => [node, node.open]);
+  const wereOpen = guidesOpen;
+  document.documentElement.setAttribute("data-theme", "light");
+  setGuides(true);
+  const copies = tabbedSections.flatMap((layOut) => layOut());
+  undoPrint = () => {
+    copies.forEach((copy) => copy.remove());
+    guidesOpen = wereOpen;
+    guides.forEach(([node, open]) => (node.open = open));
+    document.documentElement.setAttribute("data-theme", theme);
+  };
+});
+window.addEventListener("afterprint", () => {
+  if (undoPrint) undoPrint();
+  undoPrint = null;
+});
+
 /* ── Boot ────────────────────────────────────────────────────────────── */
 
 (function main() {
   const app = document.getElementById("app");
-  add(app, [
-    masthead(VIEW),
-    statTiles(VIEW),
+  const sections = [
     performancePanel(VIEW),
+    VIEW.strength.available ? strengthPanel(VIEW) : null,
     pricePanel(VIEW),
     performanceAnalysis(VIEW),
     tradesAnalysis(VIEW),
@@ -2168,6 +2540,12 @@ function toggleTheme() {
     diagnosticsPanel(VIEW),
     VIEW.trades.length ? tradesPanel(VIEW) : null,
     contextPanel(VIEW),
+  ].filter(Boolean);
+  add(app, [
+    masthead(VIEW),
+    sectionNav(sections),
+    statTiles(VIEW),
+    sections,
     h("footer", { class: "foot" },
       h("span", { text: `qte-backtest · report schema ${VIEW.meta.schema_version}` }),
       h("span", { text: "Every figure here is derived from the JSON this page was rendered from." })

@@ -25,7 +25,12 @@ from qte_backtest.replay import BacktestEngine
 from qte_shared.config import settings
 from qte_shared.models import SignalAction
 from qte_shared.strategies.signal_factory import SignalFactory
-from qte_shared.strategies.sizing import DYNAMIC_RISK_KEY, MAX_RISK_PERCENT_KEY, PositionSizer
+from qte_shared.strategies.sizing import (
+    DYNAMIC_RISK_KEY,
+    MAX_RISK_PERCENT_KEY,
+    RISK_LEVEL_EXPONENT_KEY,
+    PositionSizer,
+)
 from qte_shared.strategies.strategy_base import SignalIntent, candles_to_frame
 from qte_shared.strategies.strategy_settings import (
     PORT_ONLY_PARAMS,
@@ -34,8 +39,10 @@ from qte_shared.strategies.strategy_settings import (
     describe_warmup,
     resolve_warmup,
 )
+from qte_strategy_engine import decision as decision_module
 from qte_strategy_engine import history_sync as history_module
 from qte_strategy_engine import runner as runner_module
+from qte_strategy_engine import weekend_sweep as sweep_module
 from qte_strategy_engine.runner import StrategySlot
 
 SYMBOL = "XAUUSD"
@@ -141,7 +148,7 @@ def mapped_runner(monkeypatch, tmp_path):
     from qte_shared.strategies.plugin_loader import LoadedStrategy, StrategyDirectory
 
     monkeypatch.setattr(
-        "qte_strategy_engine.runner.read_strategy_directory",
+        "qte_strategy_engine.slot_builder.read_strategy_directory",
         lambda *args, **kwargs: StrategyDirectory(
             loaded=[LoadedStrategy(name=Edge.name, cls=Edge, source=tmp_path / "edge.py")],
             disabled={},
@@ -171,7 +178,7 @@ def test_the_strategies_table_sets_the_warmup_for_every_symbol(
         ),
     )
 
-    mapped_runner._build_slots()
+    mapped_runner.slot_builder.build()
 
     assert [slot.warmup for slot in mapped_runner.slots] == [25, 25]
     assert all(slot.strategy.warmup == 10 for slot in mapped_runner.slots), (
@@ -201,7 +208,7 @@ def test_a_pair_can_restate_the_warmup_for_one_symbol(mapped_runner, monkeypatch
         ),
     )
 
-    mapped_runner._build_slots()
+    mapped_runner.slot_builder.build()
 
     assert {(slot.symbol, slot.warmup) for slot in mapped_runner.slots} == {
         ("XAUUSD", 25),
@@ -228,7 +235,7 @@ def test_an_unusable_warmup_stops_the_start_and_names_the_pair(
     )
 
     with pytest.raises(ValueError, match="GOLD_M15 on XAUUSD"):
-        mapped_runner._build_slots()
+        mapped_runner.slot_builder.build()
 
 
 # ── Both drivers, one number ──────────────────────────────────────────
@@ -247,9 +254,9 @@ async def test_the_override_moves_the_first_decision_in_both_drivers(monkeypatch
         def now(cls, timezone=None):
             return cls.current_time.astimezone(timezone)
 
-    # The runner reads the clock, and so does the history sync it delegates
-    # catch-up to; both have to see the market's time.
-    for clocked_module in (runner_module, history_module):
+    # The runner and the collaborators it delegates to read the clock; all of
+    # them have to see the market's time.
+    for clocked_module in (runner_module, history_module, decision_module, sweep_module):
         monkeypatch.setattr(clocked_module, "datetime", MarketClock)
     runner, strategy_slot, live_strategy = build_runner(
         monkeypatch, CandleStore([]), provider="simulator"
@@ -305,5 +312,6 @@ def test_the_payload_carries_the_pairs_params_but_not_the_warmup():
     assert WARMUP_PARAM not in signal.inputs
     assert signal.inputs["risk_percent"] == 1.0
     assert PORT_ONLY_PARAMS == (
-        {WARMUP_PARAM, DYNAMIC_RISK_KEY, MAX_RISK_PERCENT_KEY} | RETIRED_CYCLE_PARAMS
+        {WARMUP_PARAM, DYNAMIC_RISK_KEY, MAX_RISK_PERCENT_KEY, RISK_LEVEL_EXPONENT_KEY}
+        | RETIRED_CYCLE_PARAMS
     )

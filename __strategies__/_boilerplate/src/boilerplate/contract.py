@@ -106,12 +106,49 @@ class SignalIntent:
     reason: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class HeldCycle:
+    """One of this strategy's own open cycles, as the engine's book holds it.
+
+    Sizes are in the strategy's units. ``price`` and ``sl`` are ``None`` only for
+    a cycle the engine restored from a record that held nothing but its id.
+    """
+
+    signal_uxid: str
+    #: ``1`` for a long, ``-1`` for a short.
+    direction: int
+    #: When the entry was decided: the close of its bar.
+    opened_at: datetime
+    price: float | None = None
+    quantity: float | None = None
+    remaining: float | None = None
+    #: The stop as it stands, after a first target moved it.
+    sl: float | None = None
+    tp1: float | None = None
+    tp2: float | None = None
+    tp: float | None = None
+    tp1_percent: float | None = None
+    tp1_filled: bool = False
+    move_sl_to_be: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EndedCycle:
+    """One of this strategy's own cycles that is over, and why it ended."""
+
+    signal_uxid: str
+    #: The close of the bar that ended it.
+    closed_at: datetime
+    reason: str
+    opened_at: datetime | None = None
+
+
 @dataclass(slots=True)
 class StrategyContext:
     """Everything a strategy is allowed to know about the world around it.
 
-    Deliberately small: a strategy that needs an account balance or an open-
-    position list is reaching past the boundary that keeps backtest and live
+    Deliberately small: its own cycles and nothing else. A strategy that needs an
+    account balance is reaching past the boundary that keeps backtest and live
     identical.
 
     The engine passes *its* context object, not this one. Only the attribute
@@ -131,6 +168,13 @@ class StrategyContext:
     #: Every cycle open on this pair, oldest first. Empty when flat. Nothing
     #: caps its length: a strategy may stack as many cycles as it fires.
     open_uxids: tuple[str, ...] = ()
+    #: The same cycles with their levels and sizes. The runner restarts and this
+    #: object does not remember: a strategy that keeps its own record of a trade
+    #: rebuilds it from here.
+    open_positions: tuple[HeldCycle, ...] = ()
+    #: Cycles that ended inside the window, oldest first — on the live runner's
+    #: first decision only, and always empty in a backtest.
+    recent_exits: tuple[EndedCycle, ...] = ()
 
     @property
     def is_live(self) -> bool:

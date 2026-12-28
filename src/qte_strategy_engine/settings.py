@@ -49,6 +49,12 @@ class RunnerSettings(BaseSettings):
     #: recreated container, another host or a host process is still refused.
     #: See :mod:`qte_strategy_engine.instance`.
     reclaim_own_claim: bool = True
+    #: Seconds the ownership claim may stay unreadable before the runner stops.
+    #: Nothing is decided or sent meanwhile: each caller waits for a reading. The
+    #: claim has no expiry, so a Redis that does not answer cannot have given it
+    #: to another runner. A claim that is read and is not ours still stops the
+    #: runner at once. Zero stops it on the first failed read.
+    ownership_read_grace: float = Field(default=60.0, ge=0)
     #: Where that container keeps its identity. It must stay on the container's
     #: own writable layer — never on a mounted volume another container shares.
     instance_file: str = "/tmp/qte-runner.instance"
@@ -58,10 +64,29 @@ class RunnerSettings(BaseSettings):
     #: Seconds between retries of broker deliveries whose acknowledgement
     #: timed out. The durable row keeps every attempt on the same delivery ID.
     delivery_retry_interval: float = Field(default=5.0, gt=0)
-    #: Retry ambiguous live sends only inside a verified broker deduplication
-    #: horizon. Zero requires operator reconciliation; never assume that an
-    #: HTTP Idempotency-Key or a NATS message id is retained indefinitely.
-    delivery_retry_max_age: float = Field(default=0.0, ge=0)
+    #: Seconds after it was staged within which an *entry* whose outcome is not
+    #: known is sent again. The payload goes out unchanged, and
+    #: algo-trading-broker recognises it by its content for as long as it keeps
+    #: the signal, so a second copy opens no second trade. That is the broker's
+    #: guarantee and not the transport's: with a consumer that does not make it,
+    #: set this and ``close_retry_max_age`` to zero. An entry stops at
+    #: ``entry_max_age`` below, however long this is. Past the window the pair
+    #: stays blocked until an operator settles the row, because the first copy
+    #: may have been taken. Zero never resends one.
+    delivery_retry_max_age: float = Field(default=60.0, ge=0)
+    #: The same window for every other action. Longer, because the broker holds a
+    #: close to no age and an unsent one leaves a position open: it has to outlast
+    #: a broker redeploy, not only a lost acknowledgement. Bounded, because it
+    #: relies on the broker still having the first copy on record.
+    close_retry_max_age: float = Field(default=3600.0, ge=0)
+    #: Seconds after the moment an entry is stamped with (its bar's close, or its
+    #: tick) within which it may still be sent. An older one is recorded as
+    #: ``failed`` and opens no cycle; a close goes out at any age. It is QTE's
+    #: copy of a number it cannot read: the broker refuses an entry more than
+    #: ``SIGNAL_MAX_AGE_SECONDS`` (60 by default) from its clock and does not
+    #: tell the producer, so keep this below that limit, with room for the
+    #: publish and the broker's own queue. Zero turns the check off.
+    entry_max_age: float = Field(default=45.0, ge=0)
     #: Reconcile Redis history even if the last NATS close was lost entirely.
     history_sync_interval: float = Field(default=5.0, gt=0)
     #: Level for the ``numba`` logger tree, independent of QTE_LOG_LEVEL. JIT
@@ -71,8 +96,13 @@ class RunnerSettings(BaseSettings):
     #: Seconds after a bar closed within which the runner still decides on a
     #: close it missed — one published while it was down or still starting. An
     #: older missed bar joins the window as history only: an entry decided
-    #: minutes late would go out at a price the backtest never traded.
+    #: minutes late would go out at a price the backtest never traded. Longer
+    #: than ``entry_max_age`` on purpose: a close decided late is still sent.
     catch_up_max_age: float = Field(default=120.0, ge=0)
+    #: Seconds between checks that Redis and Postgres both hold the book this
+    #: process holds. Every transition writes both, so a difference is a write
+    #: that failed; it is repaired from memory and logged. Zero turns it off.
+    book_check_interval: float = Field(default=300.0, ge=0)
     #: Seconds between sweeps that flatten an open position whose strategy's
     #: declared weekend window has opened, with no candle close to trigger it.
     #: Bar-driven flattening is the path the backtest also takes, but it leaves

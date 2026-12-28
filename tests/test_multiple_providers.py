@@ -270,7 +270,7 @@ async def test_a_provider_that_starts_no_feed_fails_the_start(two_vendors, monke
     monkeypatch.setattr(service.state, "claim_service", _claim_succeeds)
     monkeypatch.setattr(service.state, "release_service", _claim_succeeds)
     monkeypatch.setattr(ingestion_service, "discard_foreign_candle_state", _guard_passes)
-    monkeypatch.setattr(service, "_drain_candle_outbox", _no_op)
+    monkeypatch.setattr(service.outbox, "drain", _no_op)
     monkeypatch.setattr(service, "_restore_open_candles", _no_op)
     monkeypatch.setattr(service, "_build_repairer", lambda: None)
     monkeypatch.setattr(ingestion_service, "HistoryBackfiller", _SilentBackfiller)

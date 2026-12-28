@@ -21,12 +21,14 @@ from qte_shared.forecasts.forecast_base import (
     ForecastLike,
     implements_forecast_contract,
 )
+from qte_shared.forecasts.outcome import ForecastOutcome, OutcomeState
 from qte_shared.forecasts.report import (
     RESULT_SCHEMA_VERSION,
     ForecastLine,
     ForecastReport,
     ForecastResult,
     ForecastState,
+    ForecastTarget,
     ForecastTrigger,
     SymbolForecast,
 )
@@ -42,10 +44,13 @@ __all__ = [
     "ForecastContext",
     "ForecastLike",
     "ForecastLine",
+    "ForecastOutcome",
     "ForecastReport",
     "ForecastResult",
     "ForecastState",
+    "ForecastTarget",
     "ForecastTrigger",
+    "OutcomeState",
     "SymbolForecast",
     "implements_forecast_contract",
 ]

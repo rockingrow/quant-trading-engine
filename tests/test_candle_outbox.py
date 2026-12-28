@@ -69,9 +69,9 @@ async def test_nothing_is_popped_while_nats_is_disconnected(caplog):
     service = outbox_service(bus)
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.WARNING, logger="qte_ingestion.service"):
-        await service._drain_candle_outbox()
-        await service._drain_candle_outbox()
+    with caplog.at_level(logging.WARNING, logger="qte_ingestion.candle_outbox"):
+        await service.outbox.drain()
+        await service.outbox.drain()
 
     assert await service.state.peek_pending_candle() is not None
     assert bus.confirmed == []
@@ -79,7 +79,7 @@ async def test_nothing_is_popped_while_nats_is_disconnected(caplog):
     assert len(outage_lines) == 1, "an outage is logged once, not on every flush interval"
 
     bus.is_connected = True
-    await service._drain_candle_outbox()
+    await service.outbox.drain()
 
     assert await service.state.peek_pending_candle() is None
     assert len(bus.confirmed) == 1
@@ -92,8 +92,8 @@ async def test_an_undecodable_head_is_moved_aside_and_the_rest_go_out(caplog):
     await service.state.client.rpush(outbox_key, "{not a candle")
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.ERROR, logger="qte_ingestion.service"):
-        await service._drain_candle_outbox()
+    with caplog.at_level(logging.ERROR, logger="qte_ingestion.candle_outbox"):
+        await service.outbox.drain()
 
     assert len(bus.confirmed) == 1
     assert await service.state.peek_pending_candle() is None
@@ -112,7 +112,7 @@ async def test_a_foreign_scope_head_is_moved_aside_rather_than_blocking():
     await service.state.client.rpush(outbox_key, foreign.model_dump_json())
     await service.state.stage_closed_candle(closed_candle("BTCUSDT"))
 
-    await service._drain_candle_outbox()
+    await service.outbox.drain()
 
     assert len(bus.confirmed) == 1
     assert "BTCUSDT" in bus.confirmed[0]
@@ -162,7 +162,7 @@ async def test_a_batch_of_closes_is_confirmed_with_one_round_trip():
     for symbol in ("XAUUSD", "BTCUSDT", "EURUSD"):
         await service.state.stage_closed_candle(closed_candle(symbol))
 
-    await service._drain_candle_outbox()
+    await service.outbox.drain()
 
     assert len(bus.confirmed) == 3
     assert bus.flushes == 1
@@ -176,25 +176,25 @@ async def test_a_flush_that_times_out_leaves_the_batch_staged_without_raising():
     service = outbox_service(bus)
     await service.state.stage_closed_candle(closed_candle())
 
-    await service._drain_candle_outbox()
+    await service.outbox.drain()
 
     assert await service.state.peek_pending_candle() is not None
     bus.flush_fails = False
-    await service._drain_candle_outbox()
+    await service.outbox.drain()
     assert await service.state.peek_pending_candle() is None
 
 
 async def test_an_outage_with_nothing_staged_does_not_mute_the_next_one(caplog):
     bus = ConfirmingBus(connected=False)
     service = outbox_service(bus)
-    await service._drain_candle_outbox()  # nothing staged: nothing to say
+    await service.outbox.drain()  # nothing staged: nothing to say
     bus.is_connected = True
-    await service._drain_candle_outbox()
+    await service.outbox.drain()
     bus.is_connected = False
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.WARNING, logger="qte_ingestion.service"):
-        await service._drain_candle_outbox()
+    with caplog.at_level(logging.WARNING, logger="qte_ingestion.candle_outbox"):
+        await service.outbox.drain()
 
     assert any("stay in the outbox" in record.message for record in caplog.records)
 
@@ -239,15 +239,15 @@ async def test_a_held_outbox_keeps_reporting_itself(caplog):
     way; logging only the first would leave an engine delivering no candles at
     all looking healthy.
     """
-    from qte_ingestion.service import OUTBOX_HOLD_LOG_EVERY
+    from qte_ingestion.candle_outbox import OUTBOX_HOLD_LOG_EVERY
 
     bus = ConfirmingBus(connected=True, flush_fails=True)
     service = outbox_service(bus)
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.WARNING, logger="qte_ingestion.service"):
+    with caplog.at_level(logging.WARNING, logger="qte_ingestion.candle_outbox"):
         for _ in range(OUTBOX_HOLD_LOG_EVERY + 1):
-            await service._drain_candle_outbox()
+            await service.outbox.drain()
 
     held = [record for record in caplog.records if "stay in the outbox" in record.message]
     assert len(held) == 2, "the first hold and one reminder a minute later"
@@ -259,10 +259,10 @@ async def test_a_hold_for_a_new_reason_is_reported_at_once(caplog):
     service = outbox_service(bus)
     await service.state.stage_closed_candle(closed_candle())
 
-    with caplog.at_level(logging.WARNING, logger="qte_ingestion.service"):
-        await service._drain_candle_outbox()
+    with caplog.at_level(logging.WARNING, logger="qte_ingestion.candle_outbox"):
+        await service.outbox.drain()
         bus.is_connected = False
-        await service._drain_candle_outbox()
+        await service.outbox.drain()
 
     held = [
         record.getMessage() for record in caplog.records if "stay in the outbox" in record.message

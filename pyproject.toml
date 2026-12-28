@@ -1,6 +1,6 @@
 [project]
 name = "quant-trading-engine"
-version = "1.1.0"
+version = "1.1.1"
 description = "Data-driven quant trading engine for backtesting and executing proprietary strategies via integrated data providers (Tiingo first), featuring full trade lifecycle management and external signal routing."
 readme = "README.md"
 # Pinned to 3.13, and the reason is not this repo's own dependencies — they are
@@ -22,7 +22,6 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0",
     "asyncpg>=0.29",
     "alembic>=1.13",
-    "orjson>=3.10",
     # Every glyph a reader sees is named rather than pasted in, in
     # qte_shared.emoji_constants — the same table algo-trading-broker keeps, so
     # one trade looks the same in both services' messages. Core rather than an

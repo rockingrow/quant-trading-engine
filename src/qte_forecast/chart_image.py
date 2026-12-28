@@ -5,6 +5,10 @@ longest timeframe on top. Everything right of the vertical line is hypothetical,
 so. The picture is often forwarded without its message, so it carries the moment, the
 model and its verdict, and the baseline beside every percentage.
 
+A forecast that has its answer is drawn again with the candles that followed: what was
+expected fades, and what happened is marked. The window before it stays the one it was
+made on, so the two pictures can be compared.
+
 Pure and synchronous: results and their candles in, PNG bytes out. It draws through
 matplotlib's ``Figure`` and never through ``pyplot``, whose state is global, so it
 needs no lock in the worker thread it runs in. matplotlib comes with the ``charts``
@@ -27,7 +31,9 @@ from qte_shared.forecasts import (
     ChartPoint,
     ChartScenario,
     ForecastChart,
+    ForecastOutcome,
     ForecastResult,
+    OutcomeState,
 )
 from qte_shared.models import Candle
 from qte_shared.price_column import (
@@ -63,6 +69,15 @@ CANDLE_COLOR = "#4a4a4a"
 HYPOTHETICAL_FILL = "#f4f4f4"
 #: The first scenario, and with it the pattern it belongs to; then the second.
 SCENARIO_COLORS = ("#257de0", "#f47230")
+
+#: How each outcome is marked: colour, and the word beside it.
+OUTCOME_STYLES = {
+    OutcomeState.REACHED: ("#2e9d4f", "Reached"),
+    OutcomeState.INVALIDATED: ("#d32f2f", "Broken"),
+    OutcomeState.EXPIRED: ("#7a7a7a", "Expired"),
+}
+#: How much of an arrow is left once the market has answered.
+FADED = 0.4
 
 #: Inches, on its own and as one of several. The type keeps its size in both, so it
 #: is larger beside the candles on a board, which a phone shows much smaller.
@@ -119,10 +134,7 @@ def render_forecast_board(answers: Sequence[ModelAnswer], display_zone: tzinfo =
     cell_width, cell_height = LONE_CELL if len(answers) == 1 else BOARD_CELL
     # Worked out once, here, because the widest window decides the cell every column
     # is drawn in, and each cell then draws the window it asked for.
-    shown_counts = [
-        [_candles_to_show(answer.result.chart, answer.candles) for answer in column]
-        for column in columns
-    ]
+    shown_counts = [[_window_of(answer) for answer in column] for column in columns]
     widest = max(max(column) for column in shown_counts)
     cell_width *= min(max(widest / CANDLES_PER_CELL, 1.0), MOST_CANDLES / CANDLES_PER_CELL)
     price_column = min(PRICE_COLUMN / cell_width, MOST_PRICE_COLUMN)
@@ -178,6 +190,7 @@ def _draw_cell(
     result, chart = answer.result, answer.result.chart
     assert chart is not None
     shown = answer.candles[-shown_count:]
+    after_count = _bars_after(answer)
     axes = figure.add_axes(
         (
             left + 0.075 * width,
@@ -186,7 +199,8 @@ def _draw_cell(
             0.775 * height,
         )
     )
-    _Drawing(axes, chart, answer.candles, shown_count, display_zone).draw(result)
+    drawing = _Drawing(axes, chart, answer.candles, shown_count, display_zone, after_count)
+    drawing.draw(result, answer.outcomes)
     keep_labels_inside(figure, axes, left)
     figure.text(
         left + 0.075 * width,
@@ -202,7 +216,8 @@ def _draw_cell(
         f"{moment:%Y-%m-%d %H:%M %Z}",
         result.provider,
         model_name,
-        result.note,
+        # Answered, the picture is what there is to read.
+        "" if any(answer.outcomes) else result.note,
     )
     figure.text(
         left + 0.075 * width,
@@ -248,6 +263,28 @@ def _candles_to_show(chart: ForecastChart, candles: Window) -> int:
     return min(max(wanted), MOST_CANDLES)
 
 
+def _bars_after(answer: ModelAnswer) -> int:
+    """Candles that followed the forecast; none when it has just been made."""
+    as_of = answer.result.as_of
+    if as_of is None or not answer.outcomes:
+        return 0
+    # One at least is kept to draw the forecast from.
+    return min(sum(candle.open_time >= as_of for candle in answer.candles), len(answer.candles) - 1)
+
+
+def _window_of(answer: ModelAnswer) -> int:
+    """Candles one cell draws: those the forecast was drawn on, and those after it."""
+    chart = answer.result.chart
+    assert chart is not None
+    after_count = _bars_after(answer)
+    before = answer.candles[: len(answer.candles) - after_count]
+    # Where both do not fit, the oldest give way: the answer is what is being shown.
+    before_count = min(
+        _candles_to_show(chart, before), max(MOST_CANDLES - after_count, LEAD_CANDLES)
+    )
+    return before_count + after_count
+
+
 def _position(candles: Window, moment: datetime) -> int:
     """The candle open at *moment*; before the first one, a negative position.
 
@@ -272,6 +309,7 @@ class _Drawing:
         candles: Window,
         shown_count: int,
         display_zone: tzinfo,
+        after_count: int = 0,
     ) -> None:
         shown = candles[-shown_count:]
         self._axes = axes
@@ -280,12 +318,19 @@ class _Drawing:
         self._hidden_count = len(candles) - len(shown)
         self._shown = shown
         self._zone = display_zone
-        self._last = len(shown) - 1
-        self._close = shown[-1].close
+        #: The candle the forecast was made on. Those after it are the answer.
+        self._last = len(shown) - 1 - after_count
+        self._newest = len(shown) - 1
+        self._close = shown[self._last].close
+        self._is_answered = after_count > 0
         asked = max((scenario.bars_ahead or 0 for scenario in chart.scenarios), default=0)
         #: Room on the right for the arrows, and for a label beyond them.
-        room = max(min(round(len(shown) * 0.28), MOST_MARGIN_CANDLES), round(asked * 2.6), 4)
+        before_count = self._last + 1
+        room = max(min(round(before_count * 0.28), MOST_MARGIN_CANDLES), round(asked * 2.6), 4)
         self._edge = self._last + room
+        if self._is_answered:
+            # Room for the label of an outcome on the newest candle.
+            self._edge = max(self._edge, self._newest + max(round(len(shown) * 0.08), 4))
         #: Where an arrow ends when its model does not mind.
         self._reach = round(room * 0.4)
         #: Levels to write against the price axis, in the order they were drawn.
@@ -293,7 +338,7 @@ class _Drawing:
         #: takes the colour from the band it points at.
         self._tagged: list[tuple[float, str]] = []
 
-    def draw(self, result: ForecastResult) -> None:
+    def draw(self, result: ForecastResult, outcomes: Sequence[ForecastOutcome | None] = ()) -> None:
         self._frame(result.as_of)
         draw_watermark(self._axes)
         self._candles()
@@ -303,6 +348,7 @@ class _Drawing:
         self._path()
         for scenario, color in zip(self._chart.scenarios, SCENARIO_COLORS, strict=False):
             self._scenario(scenario, color)
+        self._outcomes(outcomes)
         self._price_column()
 
     def _place_of(self, moment: datetime) -> int:
@@ -346,8 +392,11 @@ class _Drawing:
         axes.tick_params(length=0, labelsize=TICK_LABEL_SIZE, labelcolor=SECONDARY_INK)
 
         ticks = sorted({0, last // 3, 2 * last // 3, last})
+        if self._newest - last > 0.15 * self._edge:
+            # Nearer than that the two dates would print over each other.
+            ticks.append(self._newest)
         moments = [self._shown[tick].open_time for tick in ticks]
-        moments[-1] = as_of or moments[-1]
+        moments[ticks.index(last)] = as_of or self._shown[last].open_time
         axes.set_xticks(
             ticks,
             [
@@ -358,7 +407,8 @@ class _Drawing:
         axes.axvspan(last + 0.5, self._edge, color=HYPOTHETICAL_FILL, linewidth=0, zorder=0.4)
         axes.axvline(last + 0.5, color=SECONDARY_INK, linewidth=1, zorder=1.5)
         # Above the frame, where no price can reach it.
-        self._text("hypothetical →", (last + 0.5, axes.get_ylim()[1]), (0, 5), ha="left")
+        said = "after the forecast →" if self._is_answered else "hypothetical →"
+        self._text(said, (last + 0.5, axes.get_ylim()[1]), (0, 5), ha="left")
 
     def _candles(self) -> None:
         from matplotlib.collections import LineCollection, PolyCollection
@@ -413,14 +463,16 @@ class _Drawing:
             # about them would be lost among the rest.
             if zone.label:
                 self._tagged.append((near_edge, color))
-            self._level_label(zone.label, near_edge, is_above=is_above)
+            if not self._is_answered:
+                # Its price is in the column, and the room is the outcome's now.
+                self._level_label(zone.label, near_edge, is_above=is_above)
 
     def _level_label(self, written: str, price: float, *, is_above: bool) -> None:
         """What a level is called, clear of the arrow, which comes from the near side."""
         arrow = next(
             (entry for entry in self._chart.scenarios if math.isclose(entry.price, price)), None
         )
-        if arrow is None:
+        if arrow is None or self._is_answered:
             anchor, offset, side = (self._edge, price), (-6, -5 if is_above else 5), "right"
             is_over = not is_above
         else:
@@ -528,11 +580,15 @@ class _Drawing:
                 "color": color,
                 "linewidth": 2,
                 "linestyle": (0, (4, 2.4)),
+                "alpha": FADED if self._is_answered else 1,
                 "shrinkA": 0,
                 "shrinkB": 0,
             },
             zorder=5,
         )
+        if self._is_answered:
+            # What it was worth beforehand is no longer the question.
+            return
         is_above = scenario.price >= self._close
         # The number first, then what it has to be compared with.
         rows = [
@@ -550,6 +606,40 @@ class _Drawing:
                 color=ink,
                 fontsize=size,
                 fontweight=weight,
+            )
+
+    # ── What did come ─────────────────────────────────────────────────
+
+    def _outcomes(self, outcomes: Sequence[ForecastOutcome | None]) -> None:
+        """A dot where each line was settled, and in a word how."""
+        placed: set[tuple[int, float]] = set()
+        for outcome in outcomes:
+            if outcome is None or outcome.price is None or outcome.state not in OUTCOME_STYLES:
+                continue
+            color, said = OUTCOME_STYLES[outcome.state]
+            place = (self._last + outcome.bars, outcome.price)
+            if place in placed or place[0] > self._newest:
+                continue
+            placed.add(place)
+            self._axes.scatter(
+                [place[0]],
+                [place[1]],
+                s=110,
+                color=color,
+                edgecolors="white",
+                linewidths=2,
+                zorder=7,
+            )
+            is_above = outcome.price >= self._close
+            self._text(
+                f"{said} · {outcome.bars} bar{'' if outcome.bars == 1 else 's'}",
+                place,
+                (0, 11 if is_above else -11),
+                ha="center",
+                va="bottom" if is_above else "top",
+                color=color,
+                fontsize=11.5,
+                fontweight="bold",
             )
 
     # ── The price column ──────────────────────────────────────────────
@@ -572,7 +662,7 @@ class _Drawing:
         # the two round to the same number: the named one has more to say.
         tags.add(highest, EXTREME_COLOR)
         tags.add(lowest, EXTREME_COLOR)
-        tags.add(self._close, INK)
+        tags.add(self._shown[-1].close, INK)
         for price, color in self._tagged:
             tags.add(price, color)
         gap = label_gap(axes)

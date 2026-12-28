@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "strategy": "EXAMPLE_GOLD_M15_V1",
+  "symbol": "XAUUSD",
+  "timeframe": "M15",
+  "signal_uxid": "9F2C4B7E18A3D605",
+  "kind": "entry",
+  "action": "LONG",
+  "created_at": "2026-12-05T10:15:00+00:00",
+  "caption": "XAUUSD · M15 · LONG\nEntry 2345.10 | SL 2338.40 | TP1 2351.80 | TP2 2358.50",
+  "demo": false,
+  "image_png": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+}

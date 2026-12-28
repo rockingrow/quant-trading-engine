@@ -421,7 +421,10 @@ async def _deliver_to_broker(
 ) -> None:
     """Entry signal + chart, pause, exit signal + chart, on the broker's NATS."""
     bus = NatsBus(
-        url=settings.broker_nats_url, token=settings.broker_nats_token, name="qte-demo-chart"
+        url=settings.broker_nats_url,
+        token=settings.broker_nats_token,
+        user=settings.broker.nats_user,
+        name="qte-demo-chart",
     )
     try:
         await bus.connect()

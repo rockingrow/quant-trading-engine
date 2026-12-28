@@ -22,6 +22,11 @@ Quantity: 0.05 | Risk: 1%
 SL: 2330 | TP1: 2350 | TP2: 2360
 2026-10-08 12:00:00 UTC
 -----------
+Risk options:
+L1 1% (default) | SL: 2330 | TP1: 2350 | TP2: 2360 | Qty: 0.05
+L2 2% | SL: 2325.858 | TP1: 2354.142 | TP2: 2368.284 | Qty: 0.0707
+…
+-----------
 Actions:
 -----------
 🎯 TP1
@@ -29,6 +34,11 @@ Price: 2350 | Quantity: 0.025
 2026-10-08 12:30:00 UTC
 -----------
 ```
+
+*Risk options* lists the entry at every [risk level](broker-contract.md#risk-levels)
+a worker's owner may pick. The broker lists them in its private chats too; its
+public broadcast shows the default alone. A cycle
+too long for one Telegram message drops this list first.
 
 A single-target entry (`tp`) shows `SL: 2330 | TP: 2360` instead, and its
 close is a `🚀 TP` action that flips the header to `CLOSED`.
@@ -103,6 +113,10 @@ runs on its own worker and in a thread, never on the signal path; a picture
 that is ready before its message waits and retries
 (`QTE_CHART__REPLY_RETRY_SECONDS`). The runner image needs the `charts` extra
 (mplfinance). Settings: `QTE_CHART__*` in `.env.example`.
+
+The forecasts alive on the symbol are drawn faintly behind the candles
+(`QTE_CHART__SHOW_FORECASTS`); the broadcast chats and the broker see only the models
+`/broadcast` makes public. See [forecasts](forecasts.md#on-a-trades-chart).
 
 `make demo-chart` fakes a position over synthetic bars and sends both charts
 everywhere a real cycle's go — the PNGs, a DEMO card in QTE's chats with the
@@ -212,8 +226,10 @@ because only one process may poll `getUpdates` for a token at a time.
 | `/broadcast_channels add \| remove CHAT_ID` | Where they are posted: `-100…`, `-100…_TOPIC` or `@channel`. Bare, it lists them |
 | `/positions` | What is open: symbol, timeframe, strategy, `signal_uxid`, opened |
 | `/closed` | Positions that are over, newest first, paged |
-| `/forecast MODEL SYMBOL` | Runs a [forecast](forecasts.md#asking-by-hand) now. Use `all` in either position for the enabled selection. Bare `/forecast` lists models, symbols and parameters. |
+| `/forecast` | Runs a [forecast](forecasts.md#asking-by-hand) now: pick all models or one, then all symbols or one. `/forecast MODEL SYMBOL` typed out does the same, with `all` in either position |
 | `/flat all \| SYMBOL \| STRATEGY` | Closes positions, after a confirmation |
+| `/entries` | Lists every strategy as a button. Pick one to stop or resume its new positions, on every symbol it trades. `/entries STRATEGY` goes straight to it |
+| `/weekend` | Weekend mode: stops or resumes new positions of every strategy |
 | `/prevent all \| SYMBOL \| STRATEGY` | Stops deciding — on closed bars and on ticks |
 | `/allow all \| SYMBOL \| STRATEGY` | Resumes deciding |
 | `/warmup all \| SYMBOL` | Asks the vendor for the warm-up window again |
@@ -247,7 +263,7 @@ build from its [`BUNDLE_VERSION.json`](forecasts.md#which-build-is-deployed-bund
 and the models the last `make forecast-mount` recorded for it, each marked as passing or
 failing its audit; a repository whose `manifest.py` would not import says that instead of
 "none published". It reads the disk too, so after a deploy it shows the build that is
-there, and `/forecast` bare shows what the service has loaded.
+there, and a bare `/forecast` offers what the service has loaded.
 For example, `/forecast all all` requests each enabled pairing. A disabled
 symbol stays excluded even if the provider still feeds it. A model with no
 enabled symbols stays listed and idle.
@@ -278,18 +294,34 @@ simply declined every regime, which is ordinary and still gets a synthetic
 payload so the path is proven. Two notes before `/demo all`: it puts one card
 per strategy into the channel, and one bot runs one drill at a time.
 
-Three things are worth knowing before you use the acting commands:
+Four things are worth knowing before you use the acting commands:
+
+* **`/entries` and `/weekend` stop new positions and nothing else.** The strategy
+  still decides on every bar and tick, so an open position keeps its targets, its
+  moved stop and its own exit until the cycle ends. Blocking offers a second
+  button that also sends a `FLAT`: for that strategy, or for the whole book under
+  weekend mode. The block is stored first, and the `FLAT` is sent only once the
+  runner has confirmed it. An entry already on its way to the broker when you
+  press still completes, and so does one the outbox is still reconciling; the
+  `FLAT` waits for the first and lists the second as not closed. Both are kept in Redis and survive a restart. Weekend
+  mode covers every symbol, crypto included, and **stays on until you turn it
+  off**; `/runner` shows it. The two are independent of each other and of
+  `/prevent`: `/allow all` lifts neither. Restart the runner and the bot together
+  when you deploy this, because an older runner does not know the block.
 
 * **`/prevent` does not drop bars.** They keep arriving and keep filling the
   window; only the decision is skipped, so `/allow` resumes on the next bar
   with no hole behind it. A strategy that also decides on ticks (`on_tick`) is
   not asked about them either while its pair is paused. It is stored in Redis,
-  so it survives a runner restart, and it does not touch a position that is
-  already open — that is what `/flat` is for, and `/flat` works even before the
-  first bar after a restart has arrived.
+  so it survives a runner restart. It skips the strategy's exits too, so an open
+  position is left with its resting stop and target: use `/entries` to stop only
+  new positions, or `/flat` to close. `/flat` works even before the first bar
+  after a restart has arrived.
 * **`/flat` is an ordinary exit.** It goes out as a `FLAT` through the outbox,
   sized and audited like a strategy's own close, labelled `MANUAL_FLAT`. The
-  reply says what it closed and what it refused, per cycle. A command the
+  reply says what it closed and what it refused, per cycle. The question before it
+  also counts trades that ended here but may still run on a
+  [wider risk level](broker-contract.md#risk-levels). A command the
   runner cannot serve — an unknown action, or one that failed — is answered
   with an error rather than left to time out.
 * **`/warmup` and `/flush` are served by ingestion**, not by the bot reaching

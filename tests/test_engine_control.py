@@ -464,11 +464,11 @@ async def test_a_prevented_pair_is_not_asked_about_ticks():
         return SimpleNamespace(data=event.model_dump_json().encode())
 
     runner._bar_gate = BarGate().prevent(symbol="XAUUSD")
-    await runner._on_tick_message(tick_message(2341.0))
+    await runner.decisions.on_tick_message(tick_message(2341.0))
     assert ticks_seen == []
 
     runner._bar_gate = BarGate()
-    await runner._on_tick_message(tick_message(2342.0))
+    await runner.decisions.on_tick_message(tick_message(2342.0))
     assert ticks_seen == [2342.0]
 
 

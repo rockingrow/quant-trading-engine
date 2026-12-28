@@ -33,7 +33,7 @@ things follow from *where* it runs rather than from what it checks:
 ``strict``
     Refuse on warnings too, matching ``qte-strategy-audit --strict``.
 
-The audit imports the plugin modules and ``_build_slots`` then imports them
+The audit imports the plugin modules and ``SlotBuilder.build`` then imports them
 again — the loader execs by file path rather than consulting ``sys.modules``,
 so module-level code in a strategy file runs twice per start. Deliberate, and
 the reason this is not on by default in ``strict``: the alternative is handing

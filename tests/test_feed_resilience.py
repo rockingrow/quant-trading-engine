@@ -160,7 +160,7 @@ async def test_a_failed_publish_costs_one_cycle_not_the_flush_loop(monkeypatch):
         return None
 
     service._emit_candles = emit
-    service._drain_candle_outbox = drain
+    service.outbox.drain = drain
 
     import qte_ingestion.service as service_module
 
@@ -270,7 +270,7 @@ async def test_a_failed_candle_publish_remains_in_the_durable_outbox():
     assert service.state.staged == [closed]
 
     service.bus.fail = False
-    await service._drain_candle_outbox()
+    await service.outbox.drain()
 
     assert service.state.pending == []
     assert len(service.bus.published) == 1
@@ -304,7 +304,7 @@ async def test_concurrent_feeds_cannot_ack_a_candle_another_feed_has_not_publish
         ]
     )
 
-    await asyncio.gather(service._drain_candle_outbox(), service._drain_candle_outbox())
+    await asyncio.gather(service.outbox.drain(), service.outbox.drain())
 
     assert service.state.pending == []
     assert [payload["symbol"] for _, payload in service.bus.published] == [

@@ -365,7 +365,10 @@ async def _probe_broker_stream() -> LinkReport:
     endpoint = _endpoint(settings.broker_nats_url)
     stream_name = settings.broker.stream
     broker_bus = NatsBus(
-        url=settings.broker_nats_url, token=settings.broker_nats_token, name="qte-status"
+        url=settings.broker_nats_url,
+        token=settings.broker_nats_token,
+        user=settings.broker.nats_user,
+        name="qte-status",
     )
     try:
         await broker_bus.connect()

@@ -32,9 +32,13 @@ the tailnet only.
    TAILSCALE_AUTHKEY=tskey-auth-...
    TAILSCALE_HOSTNAME=qte-engine                 # this engine's tailnet name
    TAILSCALE_BROKER_HOSTNAME=algo-trading-broker # the broker's TAILSCALE_HOSTNAME
-   ALGO_BROKER__NATS_TOKEN=...                   # the broker's NATS_TOKEN
+   ALGO_BROKER__NATS_TOKEN=...                   # the broker's NATS_TOKEN, or its
+                                                 # NATS_ENGINE_TOKEN together with
+                                                 # ALGO_BROKER__NATS_USER=engine
    ```
 
+   `QTE_NATS__TOKEN` in the table is what the ingester sends by default; with
+   [one login per role](mt5-ingester.md#one-login-per-role) it has its own.
    The `QTE_*_PORT` variables stay bare port numbers — the bind address comes
    from the switch.
 3. **Start the stack** (`make start` / `make start-prod`) and check the node:

@@ -61,6 +61,7 @@ def test_payload_carries_every_field_the_broker_validates():
         "tp2",
         "tp",
         "risk_percent",
+        "risk_levels",
         "tp1_percent",
         "move_sl_to_be",
         "use_equity_sizing",

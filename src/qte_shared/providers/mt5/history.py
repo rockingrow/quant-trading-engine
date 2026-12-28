@@ -155,7 +155,10 @@ class IngesterHistorySource(HistorySource):
         return NatsBus(
             url=self._config.server_url,
             token=self._config.server_token,
+            user=self._config.server_user,
             name=f"qte-{self._config.gateway}-history",
+            # The online watch is subscribed once for the life of the process.
+            recover=True,
         )
 
     async def fetch(self, request: HistoryRequest) -> pd.DataFrame:
