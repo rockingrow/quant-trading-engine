@@ -1,3 +1,5 @@
+![Trading ecosystem: Ingester, QTE, Broker and Worker, with Strategies, Forecast and TradingView](docs/assets/ecosystem-landscape.png)
+
 # Quant Trading Engine (QTE)
 
 An event-driven framework for developing, backtesting and running quantitative

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The README opens with a picture of the ecosystem**: the services around QTE and what
+  passes between them (`docs/assets/ecosystem-landscape.png`).
 - **Every entry carries the same trade at risk levels 1 to 5.** The pair's
   `risk_percent` stays the default and fills the same fields as before; the new
   `position.risk_levels` holds price, quantity, SL and TP for each level, nearer to
