@@ -4,6 +4,7 @@
     "symbol": "XAUUSD",
     "timeframe": "15",
     "timestamp": "2026-06-02T10:15:00Z",
+    "exit_reason": null,
     "signal_uxid": "A1B2C3D4E5F60718",
     "position": {
       "action": "LONG",

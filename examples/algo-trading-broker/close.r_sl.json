@@ -4,6 +4,7 @@
   "timeframe": "5",
   "timestamp": "2026-04-11T16:15:00Z",
   "signal_uxid": "9f2c4b7e18a3d605",
+  "exit_reason": "H6_RED_CANDLE",
   "position": {
     "action": "R_SL",
     "price": 2350.00,
