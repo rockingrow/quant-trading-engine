@@ -351,6 +351,7 @@ class SignalFactory:
             uxid = self._prepare_entry(intent, target_symbol)
         else:
             uxid = self._prepare_close(intent, target_symbol)
+            _normalize_strategy_exit(intent)
 
         if intent.use_equity_sizing is None:
             intent.use_equity_sizing = self.use_equity_sizing
@@ -370,6 +371,7 @@ class SignalFactory:
             timeframe=to_broker_timeframe(self.timeframe),
             timestamp=moment,
             signal_uxid=uxid,
+            exit_reason=intent.reason if intent.action.is_close and intent.reason else None,
             position=position,
             indicators={**(indicators or {}), **intent.indicators},
             inputs=_without_port_only({**self.inputs, **intent.inputs}),
@@ -552,6 +554,22 @@ class SignalFactory:
             intent.quantity = position.share(intent.tp1_percent or position.tp1_percent)
             return
         intent.quantity = remaining
+
+
+def _normalize_strategy_exit(intent: SignalIntent) -> None:
+    """Keep replay fills and live signals on the same action for managed exits.
+
+    Resting bracket fills are booked separately. A strategy can also report a
+    target or a close through its stop. Preserve those labels and legacy exits
+    without a trigger. Never turn a partial or a flatten directive into R_SL.
+    """
+    reason = (intent.reason or "").strip()[:128]
+    if intent.action in {SignalAction.TP, SignalAction.TP2, SignalAction.SL} and reason:
+        if reason.upper() not in {"TP", "TP2", "SL", "CLOSE_ABOVE_SL", "CLOSE_BELOW_SL"}:
+            intent.action = SignalAction.R_SL
+    if intent.action is SignalAction.R_SL and not reason:
+        reason = "STRATEGY_EXIT"
+    intent.reason = reason
 
 
 def _still_running(intent: SignalIntent, position: OpenPosition) -> bool | None:

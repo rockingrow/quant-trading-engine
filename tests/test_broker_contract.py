@@ -47,6 +47,7 @@ def test_payload_carries_every_field_the_broker_validates():
         "timeframe",
         "timestamp",
         "signal_uxid",
+        "exit_reason",
         "position",
         "indicators",
         "inputs",

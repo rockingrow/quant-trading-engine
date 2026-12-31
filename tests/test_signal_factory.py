@@ -39,12 +39,73 @@ def test_a_terminal_close_releases_the_cycle():
         symbol="XAUUSD",
         moment=NOW,
     )
-    factory.build(
-        SignalIntent(action=SignalAction.TP2, price=2020.0, quantity=1.0),
+    closed = factory.build(
+        SignalIntent(action=SignalAction.TP2, price=2020.0, quantity=1.0, reason="H6_RED_CANDLE"),
         symbol="XAUUSD",
         moment=NOW,
     )
+    assert closed.position.action is SignalAction.R_SL
+    assert closed.to_envelope()["payload"]["exit_reason"] == "H6_RED_CANDLE"
     assert factory.open_cycle("XAUUSD") is None
+
+
+@pytest.mark.parametrize("price", [1995.0, 2000.0, 2005.0])
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        (SignalAction.TP, "H6_RED_CANDLE"),
+        (SignalAction.TP2, "H6_GREEN_CANDLE"),
+        (SignalAction.TP, "STOCH_PEAK"),
+        (SignalAction.SL, "CUSTOM_TRIGGER"),
+        (SignalAction.R_SL, "ATR_COLLAPSE"),
+        (SignalAction.R_SL, " "),
+    ],
+)
+def test_managed_exit_is_r_sl_at_any_profit(price, action, reason):
+    factory = _factory()
+    entry = factory.build(
+        SignalIntent(action=SignalAction.LONG, price=2000.0, quantity=1.0, sl=1990.0),
+        symbol="XAUUSD",
+        moment=NOW,
+    )
+    intent = SignalIntent(action=action, price=price, reason=reason)
+    closed = factory.build(intent, symbol="XAUUSD", moment=NOW, commit=False)
+    assert intent.action is closed.position.action is SignalAction.R_SL
+    assert closed.exit_reason == (reason.strip() or "STRATEGY_EXIT")
+    assert closed.signal_uxid == entry.signal_uxid
+    assert closed.position.quantity == entry.position.quantity
+    assert closed.position.is_running is False
+    factory.commit(closed)
+    assert factory.open_cycle("XAUUSD") is None
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        (SignalAction.TP, "TP"),
+        (SignalAction.TP2, "TP2"),
+        (SignalAction.TP, ""),
+        (SignalAction.SL, "CLOSE_ABOVE_SL"),
+        (SignalAction.SL, "CLOSE_BELOW_SL"),
+        (SignalAction.TP1, "FIRST_TARGET"),
+        (SignalAction.FLAT, "WEEKEND_FLAT"),
+    ],
+)
+def test_brackets_partial_and_flat_keep_their_action(action, reason):
+    factory = _factory()
+    factory.build(
+        SignalIntent(action=SignalAction.LONG, price=2000.0, quantity=1.0, sl=1990.0),
+        symbol="XAUUSD",
+        moment=NOW,
+    )
+    result = factory.build(
+        SignalIntent(action=action, price=2010.0, quantity=0.5, reason=reason),
+        symbol="XAUUSD",
+        moment=NOW,
+    )
+    assert result.position.action is action
+    assert result.exit_reason == (reason or None)
+    assert (factory.open_cycle("XAUUSD") is not None) == (action is SignalAction.TP1)
 
 
 def test_tp1_keeps_the_cycle_open_because_part_of_the_position_remains():

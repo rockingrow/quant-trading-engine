@@ -237,6 +237,7 @@ class BrokerSignal(BaseModel):
     timestamp: datetime = Field(default_factory=utcnow)
     signal_uxid: str = Field(default_factory=new_uxid)
     position: PositionBlock
+    exit_reason: str | None = None
     indicators: dict[str, Any] = Field(default_factory=dict)
     inputs: dict[str, Any] = Field(default_factory=dict)
     token: str = ""

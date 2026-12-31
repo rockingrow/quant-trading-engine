@@ -532,3 +532,18 @@ strategy state, signal, outbox row or local Telegram message.
   a cycle no longer open or a second `TP1`, in the replay and live alike.
   Where the inference can be wrong, and what
   it cannot see: [architecture notes](architecture.md#why-the-runner-infers-bracket-fills).
+
+
+## Strategy exit explanation
+
+On close signals the factory copies a nonblank intent reason into the optional
+top-level `exit_reason` field, trimmed to 128 characters. HTTP and NATS carry
+the same field. For example, `H6_RED_CANDLE` identifies a strong bearish
+six-hour candle. A full strategy-triggered early exit always reports `R_SL`,
+whether the position gained, broke even or lost. A bare `R_SL` carries
+`STRATEGY_EXIT` when no more specific reason is available.
+
+Resting bracket fills, partial `TP1` and `FLAT` keep their own actions.
+For explicit strategy reports of bracket fills, use the action name as the
+reason or `CLOSE_ABOVE_SL` / `CLOSE_BELOW_SL` for stop backstops. Legacy
+untagged target and stop reports keep their actions.
